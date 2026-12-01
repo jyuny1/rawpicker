@@ -140,6 +140,9 @@ pub struct FocusParams {
     pub frame_min_valid_cells: usize,
     /// Whether per-image steps may use internal rayon parallelism.
     pub parallel_inner: bool,
+    /// Fixed noise model `(a, b)`; skips the noise fit (SE = 0, eps = 0, not equalized).
+    /// For tests and diagnostics only.
+    pub noise_override: Option<(f64, f64)>,
 }
 
 impl Default for FocusParams {
@@ -164,6 +167,7 @@ impl Default for FocusParams {
             z_thresh: 3.0,
             frame_min_valid_cells: 20,
             parallel_inner: true,
+            noise_override: None,
         }
     }
 }
@@ -195,6 +199,8 @@ pub struct AfBox {
 pub enum NoiseFitKind {
     Flat,
     Envelope,
+    /// Fixed `(a, b)` from `FocusParams::noise_override` (tests and diagnostics only).
+    Override,
 }
 
 impl NoiseFitKind {
@@ -202,6 +208,7 @@ impl NoiseFitKind {
         match self {
             NoiseFitKind::Flat => "flat",
             NoiseFitKind::Envelope => "envelope",
+            NoiseFitKind::Override => "override",
         }
     }
 }
@@ -1001,14 +1008,27 @@ fn fit_wls_huber(points: &[(f64, f64)], default_s2: f64) -> Result<(f64, f64, f6
     let mut a = sxy / sxx;
     let mut b = my - a * mx;
 
+    // v_floor = 0.5 * min_i(y_i) over y_i > 0. It replaces the 1e-6 floor on v_pred, so a
+    // negative OLS intercept cannot give weights 1/v_pred^2 ~ 1e12 to the lowest-mu tiles.
+    let y_min = points
+        .iter()
+        .map(|&(_, y)| y)
+        .filter(|&y| y.is_finite() && y > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    if !y_min.is_finite() {
+        return Err("noise model failed".to_string());
+    }
+    let v_floor = 0.5 * y_min;
+
     let mut weights = vec![1.0_f64; n];
     let mut resids = vec![0.0_f64; n];
     let mut abs_resids = vec![0.0_f64; n];
 
     // 3 IRLS iterations with base weight 1 / v_pred^2 and Huber loss (k = 1.345).
-    for _ in 0..3 {
+    // Iteration 0 takes v_pred from the observed values (w_i = 1 / y_i^2), not from the OLS fit.
+    for iter in 0..3 {
         for (i, &(x, y)) in points.iter().enumerate() {
-            let v_pred = (a * x + b).max(1e-6);
+            let v_pred = (a * x + b).max(v_floor);
             resids[i] = (y - v_pred) / v_pred;
             abs_resids[i] = resids[i].abs();
         }
@@ -1026,8 +1046,13 @@ fn fit_wls_huber(points: &[(f64, f64)], default_s2: f64) -> Result<(f64, f64, f6
         let mut swxy = 0.0_f64;
 
         for (i, &(x, y)) in points.iter().enumerate() {
-            let v_pred = (a * x + b).max(1e-6);
-            let w_base = 1.0 / (v_pred * v_pred);
+            // iter 0: v_w = max(y, v_floor); later: v_w = max(a*x + b, v_floor). w_base = 1 / v_w^2.
+            let v_w = if iter == 0 {
+                y.max(v_floor)
+            } else {
+                (a * x + b).max(v_floor)
+            };
+            let w_base = 1.0 / (v_w * v_w);
             let w_huber = if n >= 4 {
                 let u = (resids[i] / scale).abs();
                 if u <= 1.345 {
@@ -1340,6 +1365,28 @@ fn fit_noise_and_mismatch<T: BayerSample>(
     } else {
         (0..(tiles_x * tiles_y)).filter_map(compute_tile).collect()
     };
+
+    // Test/diagnostic override: use the given (a, b) with SE = 0, eps = 0, not equalized.
+    if let Some((a, b)) = params.noise_override {
+        if !a.is_finite() || !b.is_finite() || a <= 0.0 || b < 0.0 {
+            return Err("noise model failed: invalid noise_override".to_string());
+        }
+        let fit = NoiseFitResult {
+            kind: NoiseFitKind::Override,
+            a,
+            b,
+            se_a: 0.0,
+            se_b: 0.0,
+            n_tiles: 0,
+            n_bins: 0,
+        };
+        let mismatch = MismatchResult {
+            eps: 0.0,
+            se_eps: 0.0,
+            equalized: false,
+        };
+        return Ok((fit, mismatch, unclipped_tiles));
+    }
 
     let flat_tiles: Vec<&TileStat> = unclipped_tiles.iter().filter(|t| t.is_flat).collect();
     let flat_bins: BTreeSet<i32> = flat_tiles.iter().map(|t| t.bin).collect();
@@ -2771,7 +2818,9 @@ mod tests {
                 fit_noise_and_mismatch(&img, WIDTH, HEIGHT, layout, black, white, &params)
                     .expect("noise fit");
             let a_true = iso.a() as f64;
-            let b_true = iso.b() as f64;
+            // Integer DN rounding adds 1/12 DN^2 per sample: Var(d) gains 2/12, v = Var(d)/2 gains 1/12,
+            // so b_eff = b + 1/12.
+            let b_true = iso.b() as f64 + 1.0 / 12.0;
             assert_eq!(fit.kind, NoiseFitKind::Flat);
             assert!(
                 (fit.a - a_true).abs() / a_true < 0.05,
@@ -2842,6 +2891,8 @@ mod tests {
     fn ratio_monotonicity_on_noiseless_edge_both_orders() {
         let mut params = FocusParams::default();
         params.parallel_inner = false;
+        // Right side is noiseless (integer rounding only): var = 1/12 DN^2 per sample, so (a, b) = (1e-6, 1/12).
+        params.noise_override = Some((1e-6, 1.0 / 12.0));
         let ref_stats = compute_reference_stats(&params).expect("ref stats");
         let layout = BayerLayout::rggb();
         let black = [BLACK_LEVEL as f64; 4];
