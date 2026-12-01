@@ -5,8 +5,8 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use crate::focus::{
-    analyze_image, compute_gate_sweep_data, count_clumps_per_cell, region_stats, BayerLayout,
-    FocusAnalysis, FocusParams, NoiseFitKind, Order, ReferenceStats, RegionState,
+    analyze_image, compute_gate_sweep_data, count_clumps_per_cell, region_stats_for_pair,
+    BayerLayout, FocusParams, Order, ReferenceStats, RegionState, RegionSummary,
 };
 use crate::sharpness::CellRect;
 use crate::synth::{
@@ -298,6 +298,11 @@ pub fn generate_focus_scene(
 }
 
 /// Generate T9 scene pair: `(with_clipped_highlight, unclipped_reference)`.
+///
+/// The sharp 5-deg edge spans `y in 0..1024` around `x = 480` (bright 4800 on left, dark 0 on right).
+/// The clipped blurred highlight (`25000`, `sigma = 2.5`) sits adjacent on the right for `y in 256..768`
+/// starting at `x_edge(y) + 26` sensor px (~2.2 * R_max, within 1..3 * R_max of the edge line),
+/// so its dilated clip support (`R_max = 12` sensor px) enters `sharp_rect` (`x in 320..576`).
 pub fn generate_t9_pair(iso: Iso, seed: u64) -> (Vec<u16>, Vec<u16>) {
     let mut phase_rng = Pcg32::new(0x9999_0001_u64.wrapping_add(seed * 0x9E37_79B9));
     let phase_x = phase_rng.next_f64() * 2.0;
@@ -312,40 +317,51 @@ pub fn generate_t9_pair(iso: Iso, seed: u64) -> (Vec<u16>, Vec<u16>) {
         }
     }
 
-    // Upper sharp edge (y in 0..448, x in 320..1024), L = 4800, sigma = 0.85.
+    // Sharp 5-deg edge across full height around x = 480 (bright on left, dark on right), L = 4800, sigma = 0.85.
     let angle = 5.0_f64.to_radians();
     let cos_a = angle.cos();
     let sin_a = angle.sin();
-    let xc = 672.0 + phase_x;
-    let yc = 224.0 + phase_y;
+    let xc = 480.0 + phase_x;
+    let yc = 512.0 + phase_y;
     let inv_s_sharp = 1.0 / (std::f64::consts::SQRT_2 * 0.85);
-    for y in 0..448 {
+    for y in 0..HEIGHT {
         let dy = y as f64 - yc;
         let row = &mut rad_ref[y * WIDTH..(y + 1) * WIDTH];
         for x in 320..WIDTH {
             let d = (x as f64 - xc) * cos_a + dy * sin_a;
-            row[x] = (0.5 * 4800.0 * (1.0 + erf_approx(d * inv_s_sharp))) as f32;
+            row[x] = (0.5 * 4800.0 * (1.0 - erf_approx(d * inv_s_sharp))) as f32;
         }
     }
 
     let mut rad_clip = rad_ref.clone();
-    // Lower clipped blurred highlight (y in 576..1024, x in 320..1024), peak 25000, sigma = 2.5.
-    let struct_w = WIDTH - 256;
-    let mut hi_buf = vec![0.0_f32; struct_w * 448];
-    for y in 64..384 {
-        for x in 192..(struct_w - 128) {
-            hi_buf[y * struct_w + x] = 25000.0;
+    // Adjacent clipped blurred highlight on the right side (y in 256..768, x in [x_edge(y) + 26, 896)),
+    // peak 25000, sigma = 2.5. Distance between clipped area and edge line is ~26.5 sensor px (~2.2 * R_max).
+    let struct_x0 = 256usize;
+    let struct_w = WIDTH - struct_x0;
+    let mut hi_buf = vec![0.0_f32; struct_w * HEIGHT];
+    let tan_a = sin_a / cos_a;
+    for y in 256..768 {
+        let x_edge = xc - (y as f64 - yc) * tan_a;
+        let x_hi_start = ((x_edge + 26.0).round() as usize).max(struct_x0);
+        let x_hi_end = 896usize.min(WIDTH);
+        for x in x_hi_start..x_hi_end {
+            hi_buf[y * struct_w + (x - struct_x0)] = 25000.0;
         }
     }
-    let hi_blurred = blur_separable(&hi_buf, struct_w, 448, 2.5);
-    for y in 0..448 {
-        let dst = &mut rad_clip[(y + 576) * WIDTH + 256..(y + 576 + 1) * WIDTH];
+    let hi_blurred = blur_separable(&hi_buf, struct_w, HEIGHT, 2.5);
+    for y in 0..HEIGHT {
+        let dst = &mut rad_clip[y * WIDTH + struct_x0..(y + 1) * WIDTH];
         let src = &hi_blurred[y * struct_w..(y + 1) * struct_w];
-        dst.copy_from_slice(src);
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            if s > *d {
+                *d = s;
+            }
+        }
     }
 
+    // Independent noise draws so reference is not pixel-identical outside the highlight.
     let img_clip = add_sensor_noise(&rad_clip, iso, seed);
-    let img_ref = add_sensor_noise(&rad_ref, iso, seed);
+    let img_ref = add_sensor_noise(&rad_ref, iso, seed.wrapping_add(0x517C_C1B7_2722_0A95));
     (img_clip, img_ref)
 }
 
@@ -416,7 +432,40 @@ struct SweepRecord {
     iso_idx: usize,
     seed: usize,
     clipped: bool,
-    regions: [crate::focus::RegionSummary; 2],
+    /// Region summaries `[order_idx][pair_k]` for `k in {0, 1}`.
+    regions_by_pair: [[RegionSummary; 2]; 2],
+}
+
+impl SweepRecord {
+    /// Finest valid pair summary for `order_idx` (equivalent to `region_stats`).
+    fn finest_region(&self, order_idx: usize) -> RegionSummary {
+        let r0 = self.regions_by_pair[order_idx][0];
+        if r0.is_valid() {
+            return r0;
+        }
+        let r1 = self.regions_by_pair[order_idx][1];
+        if r1.is_valid() {
+            return r1;
+        }
+        RegionSummary {
+            pair: None,
+            state: RegionState::NoTexture,
+            ln_r: None,
+            se: None,
+            z_k: None,
+            z_k1: None,
+            textured_cells: r0.textured_cells,
+            clipped_frac: r0.clipped_frac,
+            n_r: r0.n_r,
+            s_g: r0.s_g,
+        }
+    }
+}
+
+/// Return finest common valid pair `k in {0, 1}` for two `[RegionSummary; 2]` slices.
+#[inline]
+fn finest_common_valid_pair(a: &[RegionSummary; 2], b: &[RegionSummary; 2]) -> Option<usize> {
+    (0..2).find(|&k| a[k].is_valid() && b[k].is_valid())
 }
 
 /// Run all synthetic validation tests T1-T7 and T9 and print raw CSV blocks + summary.
@@ -542,10 +591,10 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Sensitivity images: sigma_sys=1.1, sigma_b in {0, 0.5, 1}, L in {1200, 4800, L_nw}, ISO64, SlantedEdge & Texture, 8 seeds.
+    // Sensitivity images: sigma_sys=1.1, sigma_b in {0, 0.5, 1}, L in {1200, 4800, L_nw}, ISO64, all T6 structures, 8 seeds.
     let mut sens_specs = Vec::new();
     let l_nw64 = near_white_level(Iso::Iso64);
-    for &st in &[FocusStructure::SlantedEdge, FocusStructure::Texture] {
+    for &st in &FocusStructure::ALL {
         for &sb in &[0.0_f64, 0.5, 1.0] {
             for &lvl in &[1200.0_f64, 4800.0, l_nw64] {
                 for seed in 0..N_SEEDS {
@@ -572,9 +621,51 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let struct_clipped_frac = |gs: &crate::focus::GateSweepData| -> f64 {
+        let cell_sz = params.cell_size_half_res;
+        let x1 = (STRUCTURE_CELL_RECT.x + STRUCTURE_CELL_RECT.w).min(gs.grid_w);
+        let y1 = (STRUCTURE_CELL_RECT.y + STRUCTURE_CELL_RECT.h).min(gs.grid_h);
+        let mut clip_px = 0usize;
+        let mut total_px = 0usize;
+        for cy in STRUCTURE_CELL_RECT.y.min(gs.grid_h)..y1 {
+            let hy0 = cy * cell_sz;
+            let hy1 = (hy0 + cell_sz).min(gs.half_h);
+            for cx in STRUCTURE_CELL_RECT.x.min(gs.grid_w)..x1 {
+                let hx0 = cx * cell_sz;
+                let hx1 = (hx0 + cell_sz).min(gs.half_w);
+                total_px += (hx1 - hx0) * (hy1 - hy0);
+                for hy in hy0..hy1 {
+                    let row_off = hy * gs.half_w;
+                    for hx in hx0..hx1 {
+                        if gs.dilated_clip[row_off + hx] {
+                            clip_px += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if total_px > 0 {
+            clip_px as f64 / total_px as f64
+        } else {
+            0.0
+        }
+    };
+
+    let unclipped_sens_sweeps: Vec<&crate::focus::GateSweepData> = sens_sweeps
+        .iter()
+        .filter(|gs| struct_clipped_frac(gs) <= 0.05)
+        .collect();
+    let excluded_sens = sens_sweeps.len() - unclipped_sens_sweeps.len();
+    println!(
+        "t6_sensitivity_total_imgs={},t6_sensitivity_excluded_clipped_gt_5pct={},t6_sensitivity_eligible_imgs={}",
+        sens_sweeps.len(),
+        excluded_sens,
+        unclipped_sens_sweeps.len()
+    );
+
     let struct_cells_per_img = STRUCTURE_CELL_RECT.w * STRUCTURE_CELL_RECT.h;
     let total_cal_cells = cal_sweeps.len() * struct_cells_per_img;
-    let total_sens_cells = sens_sweeps.len() * struct_cells_per_img;
+    let total_sens_cells = unclipped_sens_sweeps.len() * struct_cells_per_img;
 
     let count_textured_in_struct =
         |gs: &crate::focus::GateSweepData, k: f64, n_min: u32| -> usize {
@@ -617,11 +708,15 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             step += 1;
         }
         if let Some((k, false_cells, rate)) = found {
-            let sens_cells: usize = sens_sweeps
+            let sens_cells: usize = unclipped_sens_sweeps
                 .par_iter()
                 .map(|gs| count_textured_in_struct(gs, k, n_min))
                 .sum();
-            let sens = sens_cells as f64 / total_sens_cells as f64;
+            let sens = if total_sens_cells > 0 {
+                sens_cells as f64 / total_sens_cells as f64
+            } else {
+                0.0
+            };
             println!(
                 "{},{:.2},{},{},{:.6},{:.6}",
                 n_min, k, false_cells, total_cal_cells, rate, sens
@@ -745,9 +840,11 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 &ref_stats,
                 &params,
             )?;
-            let rl = region_stats(&an, STRUCTURE_CELL_RECT, Order::L);
-            let rg = region_stats(&an, STRUCTURE_CELL_RECT, Order::G);
-            let clipped = rl.clipped_frac > 0.05;
+            let rl0 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::L, 0);
+            let rl1 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::L, 1);
+            let rg0 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::G, 0);
+            let rg1 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::G, 1);
+            let clipped = rl0.clipped_frac > 0.05;
             Ok::<_, String>(SweepRecord {
                 struct_idx,
                 sys_idx,
@@ -756,7 +853,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 iso_idx,
                 seed,
                 clipped,
-                regions: [rl, rg],
+                regions_by_pair: [[rl0, rl1], [rg0, rg1]],
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -770,37 +867,56 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     // T5: Order choice (L vs G)
     // =========================================================================
     println!("\n=== T5 Order Choice (CSV) ===");
-    println!("order,n_transitions,median_discriminability");
+    println!("order,n_transitions,median_discriminability,skipped_clipped,skipped_no_common_valid,skipped_not_detected,skipped_zero_se");
     let mut disc_med = [0.0_f64; 2];
+    let mut t5_skip_rows: Vec<(Order, usize, usize, usize, usize, [usize; 4])> = Vec::new();
     for o in Order::ALL {
         let oi = o.idx();
         let mut discs = Vec::new();
+        let mut total_skips = [0usize; 4]; // [clipped, no_common_valid, not_detected, zero_se]
         for si in 0..FocusStructure::ALL.len() {
             for syi in [1usize, 2] {
                 // sigma_sys in {0.85, 1.1}
                 for li in 1..4 {
                     // L >= 1200
                     for ii in 0..2 {
+                        let mut grp_skips = [0usize; 4];
                         for sd in 0..N_SEEDS {
                             for bi in 0..(SIGMA_B_LIST.len() - 1) {
                                 let r0 = rec_at(si, syi, bi, li, ii, sd);
                                 let r1 = rec_at(si, syi, bi + 1, li, ii, sd);
                                 if r0.clipped || r1.clipped {
+                                    grp_skips[0] += 1;
                                     continue;
                                 }
-                                let s0 = r0.regions[oi];
-                                let s1 = r1.regions[oi];
-                                if s0.pair == s1.pair {
-                                    if let (Some(l0), Some(se0), Some(l1), Some(se1)) =
-                                        (s0.ln_r, s0.se, s1.ln_r, s1.se)
-                                    {
-                                        let se_c = (se0 * se0 + se1 * se1).sqrt();
-                                        if se_c > 0.0 {
-                                            discs.push((l0 - l1).abs() / se_c);
-                                        }
+                                let Some(common_k) = finest_common_valid_pair(
+                                    &r0.regions_by_pair[oi],
+                                    &r1.regions_by_pair[oi],
+                                ) else {
+                                    grp_skips[1] += 1;
+                                    continue;
+                                };
+                                let s0 = r0.regions_by_pair[oi][common_k];
+                                let s1 = r1.regions_by_pair[oi][common_k];
+                                if let (Some(l0), Some(se0), Some(l1), Some(se1)) =
+                                    (s0.ln_r, s0.se, s1.ln_r, s1.se)
+                                {
+                                    let se_c = (se0 * se0 + se1 * se1).sqrt();
+                                    if se_c > 0.0 {
+                                        discs.push((l0 - l1).abs() / se_c);
+                                    } else {
+                                        grp_skips[3] += 1;
                                     }
+                                } else {
+                                    grp_skips[2] += 1;
                                 }
                             }
+                        }
+                        for idx in 0..4 {
+                            total_skips[idx] += grp_skips[idx];
+                        }
+                        if grp_skips.iter().any(|&c| c > 0) {
+                            t5_skip_rows.push((o, si, syi, li, ii, grp_skips));
                         }
                     }
                 }
@@ -809,7 +925,32 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         let n_tr = discs.len();
         let med = median_f64(&mut discs);
         disc_med[oi] = med;
-        println!("{},{},{:.6}", o.label(), n_tr, med);
+        println!(
+            "{},{},{:.6},{},{},{},{}",
+            o.label(),
+            n_tr,
+            med,
+            total_skips[0],
+            total_skips[1],
+            total_skips[2],
+            total_skips[3]
+        );
+    }
+    println!("=== T5 Skipped Comparisons (CSV) ===");
+    println!("order,structure,sigma_sys,level_idx,iso,skipped_clipped,skipped_no_common_valid,skipped_not_detected,skipped_zero_se");
+    for (o, si, syi, li, ii, skips) in &t5_skip_rows {
+        println!(
+            "{},{},{:.2},{},{},{},{},{},{}",
+            o.label(),
+            FocusStructure::ALL[*si].label(),
+            SIGMA_SYS_LIST[*syi],
+            li,
+            if *ii == 0 { "ISO64" } else { "ISO500" },
+            skips[0],
+            skips[1],
+            skips[2],
+            skips[3]
+        );
     }
     let winning_order = if disc_med[0] >= disc_med[1] {
         Order::L
@@ -820,63 +961,80 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     let t5_pass = disc_med[0] > 0.0 && disc_med[1] > 0.0;
 
     // =========================================================================
-    // T3: Monotonicity (winning order)
+    // T3: Monotonicity (winning order), evaluated per pair k separately
     // =========================================================================
     println!("\n=== T3 Monotonicity (CSV, order={}) ===", winning_order.label());
-    println!("structure,sigma_sys,level_idx,iso,pair,n_steps,strict_dec,median_spearman_rho,pass");
+    println!("structure,sigma_sys,level_idx,iso,pair,status,reason,n_steps,n_clipped_steps,strict_dec,median_spearman_rho,pass");
     let mut t3_groups = 0usize;
     let mut t3_fails = 0usize;
+    let mut t3_skipped = 0usize;
     for si in 0..FocusStructure::ALL.len() {
         for syi in 0..SIGMA_SYS_LIST.len() {
             for li in 0..4 {
                 for ii in 0..2 {
-                    // Check finest pair k in {0, 1} that has >= 3 sigma_b steps detected in >= 6/8 seeds.
-                    let mut chosen_eval: Option<(usize, Vec<usize>, Vec<f64>)> = None;
                     for k in 0..2 {
                         let mut valid_steps = Vec::new();
                         let mut step_means = Vec::new();
+                        let mut n_clipped_steps = 0usize;
                         for bi in 0..SIGMA_B_LIST.len() {
                             let mut vals = Vec::new();
+                            let mut unclipped_cnt = 0usize;
                             for sd in 0..N_SEEDS {
                                 let r = rec_at(si, syi, bi, li, ii, sd);
                                 if !r.clipped {
-                                    let reg = r.regions[wo];
-                                    if reg.pair == Some(k) {
-                                        if let Some(lr) = reg.ln_r {
-                                            vals.push(lr);
-                                        }
+                                    unclipped_cnt += 1;
+                                    let reg = r.regions_by_pair[wo][k];
+                                    if let Some(lr) = reg.ln_r {
+                                        vals.push(lr);
                                     }
                                 }
+                            }
+                            if unclipped_cnt < 6 {
+                                n_clipped_steps += 1;
                             }
                             if vals.len() >= 6 {
                                 valid_steps.push(bi);
                                 step_means.push(vals.iter().sum::<f64>() / vals.len() as f64);
                             }
                         }
-                        if valid_steps.len() >= 3 {
-                            chosen_eval = Some((k, valid_steps, step_means));
-                            break;
-                        }
-                    }
 
-                    if let Some((k, steps, means)) = chosen_eval {
-                        t3_groups += 1;
-                        let strict_dec = means.windows(2).all(|w| w[1] < w[0]);
+                        if valid_steps.len() < 3 {
+                            t3_skipped += 1;
+                            let reason = if n_clipped_steps == SIGMA_B_LIST.len() {
+                                "clipped"
+                            } else if n_clipped_steps > 0 {
+                                "clipped_and_fewer_than_3_detected_steps"
+                            } else {
+                                "fewer_than_3_detected_steps"
+                            };
+                            println!(
+                                "{},{:.2},{},{},{},skipped,{},{},{},NA,NA,NA",
+                                FocusStructure::ALL[si].label(),
+                                SIGMA_SYS_LIST[syi],
+                                li,
+                                if ii == 0 { "ISO64" } else { "ISO500" },
+                                k,
+                                reason,
+                                valid_steps.len(),
+                                n_clipped_steps
+                            );
+                            continue;
+                        }
+
+                        let strict_dec = step_means.windows(2).all(|w| w[1] < w[0]);
                         let mut rhos = Vec::new();
                         for sd in 0..N_SEEDS {
                             let mut xs = Vec::new();
                             let mut ys = Vec::new();
-                            for &bi in &steps {
+                            for &bi in &valid_steps {
                                 let r = rec_at(si, syi, bi, li, ii, sd);
                                 if !r.clipped {
-                                    let reg = r.regions[wo];
-                                    if reg.pair == Some(k) {
-                                        if let Some(lr) = reg.ln_r {
-                                            let s_sys = SIGMA_SYS_LIST[syi];
-                                            let s_b = SIGMA_B_LIST[bi];
-                                            xs.push((s_sys * s_sys + s_b * s_b).sqrt());
-                                            ys.push(lr);
-                                        }
+                                    let reg = r.regions_by_pair[wo][k];
+                                    if let Some(lr) = reg.ln_r {
+                                        let s_sys = SIGMA_SYS_LIST[syi];
+                                        let s_b = SIGMA_B_LIST[bi];
+                                        xs.push((s_sys * s_sys + s_b * s_b).sqrt());
+                                        ys.push(lr);
                                     }
                                 }
                             }
@@ -884,19 +1042,37 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                                 rhos.push(spearman_rho(&xs, &ys));
                             }
                         }
+                        if rhos.is_empty() {
+                            t3_skipped += 1;
+                            println!(
+                                "{},{:.2},{},{},{},skipped,fewer_than_3_per_seed_steps,{},{},{},NA,NA",
+                                FocusStructure::ALL[si].label(),
+                                SIGMA_SYS_LIST[syi],
+                                li,
+                                if ii == 0 { "ISO64" } else { "ISO500" },
+                                k,
+                                valid_steps.len(),
+                                n_clipped_steps,
+                                strict_dec
+                            );
+                            continue;
+                        }
+
+                        t3_groups += 1;
                         let med_rho = median_f64(&mut rhos);
                         let pass = strict_dec && med_rho <= -0.9;
                         if !pass {
                             t3_fails += 1;
                         }
                         println!(
-                            "{},{:.2},{},{},{},{},{},{:.4},{}",
+                            "{},{:.2},{},{},{},evaluated,ok,{},{},{},{:.4},{}",
                             FocusStructure::ALL[si].label(),
                             SIGMA_SYS_LIST[syi],
                             li,
                             if ii == 0 { "ISO64" } else { "ISO500" },
                             k,
-                            steps.len(),
+                            valid_steps.len(),
+                            n_clipped_steps,
                             strict_dec,
                             med_rho,
                             pass
@@ -906,54 +1082,107 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             }
         }
     }
+    println!("t3_evaluated_groups={},t3_skipped_groups={},t3_fails={}", t3_groups, t3_skipped, t3_fails);
     let t3_pass = t3_groups > 0 && t3_fails == 0;
 
     // =========================================================================
     // T4: Invariance across L (>= 1200) and ISO (winning order)
     // =========================================================================
+    println!("\n=== T4 Clipped Cases (CSV, order={}) ===", winning_order.label());
+    println!("structure,level_idx,iso,n_total,n_clipped,clipped_frac");
+    for si in 0..FocusStructure::ALL.len() {
+        for li in 1..4 {
+            for ii in 0..2 {
+                let mut n_tot = 0usize;
+                let mut n_clip = 0usize;
+                for syi in 0..SIGMA_SYS_LIST.len() {
+                    for bi in 0..SIGMA_B_LIST.len() {
+                        for sd in 0..N_SEEDS {
+                            n_tot += 1;
+                            if rec_at(si, syi, bi, li, ii, sd).clipped {
+                                n_clip += 1;
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "{},{},{},{},{},{:.4}",
+                    FocusStructure::ALL[si].label(),
+                    li,
+                    if ii == 0 { "ISO64" } else { "ISO500" },
+                    n_tot,
+                    n_clip,
+                    n_clip as f64 / n_tot as f64
+                );
+            }
+        }
+    }
+
     println!("\n=== T4 Invariance Summary by Structure (CSV, order={}) ===", winning_order.label());
-    println!("structure,n_pairs,within_2se_frac,mean_rel_bias");
+    println!("structure,n_pairs,within_2se_frac,mean_rel_bias,skipped_clipped,skipped_no_common_valid,skipped_not_detected,skipped_zero_se");
     let mut t4_total_pairs = 0usize;
     let mut t4_within_2se = 0usize;
     let mut t4_rel_bias_sum = 0.0_f64;
+    let mut t4_skip_rows: Vec<(usize, usize, usize, [usize; 4])> = Vec::new();
 
     for si in 0..FocusStructure::ALL.len() {
         let mut s_pairs = 0usize;
         let mut s_within = 0usize;
         let mut s_bias = 0.0_f64;
+        let mut s_skips = [0usize; 4]; // [clipped, no_common_valid, not_detected, zero_se]
 
         for syi in 0..SIGMA_SYS_LIST.len() {
             for bi in 0..SIGMA_B_LIST.len() {
+                let mut b_skips = [0usize; 4];
                 for sd in 0..N_SEEDS {
-                    let mut conds = Vec::new();
+                    let mut conds = Vec::with_capacity(6);
                     for li in 1..4 {
                         for ii in 0..2 {
-                            let r = rec_at(si, syi, bi, li, ii, sd);
-                            if !r.clipped {
-                                conds.push(r.regions[wo]);
-                            }
+                            conds.push(rec_at(si, syi, bi, li, ii, sd));
                         }
                     }
                     for i in 0..conds.len() {
                         for j in (i + 1)..conds.len() {
-                            if conds[i].pair == conds[j].pair {
-                                if let (Some(l1), Some(se1), Some(l2), Some(se2)) = (
-                                    conds[i].ln_r,
-                                    conds[i].se,
-                                    conds[j].ln_r,
-                                    conds[j].se,
-                                ) {
-                                    let d = l1 - l2;
-                                    let se_c = (se1 * se1 + se2 * se2).sqrt();
-                                    s_pairs += 1;
-                                    if d.abs() < 2.0 * se_c {
-                                        s_within += 1;
-                                    }
-                                    s_bias += (d.exp() - 1.0).abs();
+                            let ri = conds[i];
+                            let rj = conds[j];
+                            if ri.clipped || rj.clipped {
+                                b_skips[0] += 1;
+                                continue;
+                            }
+                            let Some(common_k) = finest_common_valid_pair(
+                                &ri.regions_by_pair[wo],
+                                &rj.regions_by_pair[wo],
+                            ) else {
+                                b_skips[1] += 1;
+                                continue;
+                            };
+                            let ci = ri.regions_by_pair[wo][common_k];
+                            let cj = rj.regions_by_pair[wo][common_k];
+                            if let (Some(l1), Some(se1), Some(l2), Some(se2)) =
+                                (ci.ln_r, ci.se, cj.ln_r, cj.se)
+                            {
+                                let d = l1 - l2;
+                                let se_c = (se1 * se1 + se2 * se2).sqrt();
+                                if se_c <= 0.0 {
+                                    b_skips[3] += 1;
+                                    continue;
                                 }
+                                s_pairs += 1;
+                                if d.abs() < 2.0 * se_c {
+                                    s_within += 1;
+                                }
+                                s_bias += (d.exp() - 1.0).abs();
+                            } else {
+                                b_skips[2] += 1;
                             }
                         }
                     }
+                }
+                for idx in 0..4 {
+                    s_skips[idx] += b_skips[idx];
+                }
+                if b_skips.iter().any(|&c| c > 0) {
+                    t4_skip_rows.push((si, syi, bi, b_skips));
                 }
             }
         }
@@ -971,11 +1200,29 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             0.0
         };
         println!(
-            "{},{},{:.4},{:.4}",
+            "{},{},{:.4},{:.4},{},{},{},{}",
             FocusStructure::ALL[si].label(),
             s_pairs,
             frac,
-            mb
+            mb,
+            s_skips[0],
+            s_skips[1],
+            s_skips[2],
+            s_skips[3]
+        );
+    }
+    println!("=== T4 Skipped Comparisons (CSV, order={}) ===", winning_order.label());
+    println!("structure,sigma_sys,sigma_b,skipped_clipped,skipped_no_common_valid,skipped_not_detected,skipped_zero_se");
+    for (si, syi, bi, skips) in &t4_skip_rows {
+        println!(
+            "{},{:.2},{:.1},{},{},{},{}",
+            FocusStructure::ALL[*si].label(),
+            SIGMA_SYS_LIST[*syi],
+            SIGMA_B_LIST[*bi],
+            skips[0],
+            skips[1],
+            skips[2],
+            skips[3]
         );
     }
     let t4_frac = if t4_total_pairs > 0 {
@@ -1010,7 +1257,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                     let r = rec_at(si, 2, bi, li, 0, sd); // sys_idx=2 -> 1.1, iso_idx=0 -> ISO64
                     if r.clipped {
                         n_clipped += 1;
-                    } else if r.regions[wo].state == RegionState::Detected {
+                    } else if r.finest_region(wo).state == RegionState::Detected {
                         n_det += 1;
                     }
                 }
@@ -1051,7 +1298,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     // T7: Gain mismatch eps in {0, 0.2%, 0.5%} on SlantedEdge and Texture
     // =========================================================================
     println!("\n=== T7 Gain Mismatch (CSV, order={}) ===", winning_order.label());
-    println!("structure,level,iso,sigma_b,eps,seed,equalized,eps_est,ln_r,se,bias_vs_eps0_in_se");
+    println!("structure,level,iso,sigma_b,eps,seed,equalized,eps_est,common_pair,base_state,eps_state,det_match,ln_r,se,bias_vs_eps0_in_se");
     let mut t7_jobs = Vec::new();
     for st in [FocusStructure::SlantedEdge, FocusStructure::Texture] {
         for lvl in [1200.0_f64, 4800.0] {
@@ -1091,8 +1338,11 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                     &ref_stats,
                     &params,
                 )?;
-                let reg = region_stats(&an, STRUCTURE_CELL_RECT, winning_order);
-                per_eps.push((eps, an.mismatch, reg));
+                let regs = [
+                    region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 0),
+                    region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 1),
+                ];
+                per_eps.push((eps, an.mismatch, regs));
             }
             Ok::<_, String>((st, lvl, iso, s_b, seed, per_eps))
         })
@@ -1100,13 +1350,23 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
 
     let mut t7_max_bias_se_4800 = 0.0_f64;
     for (st, lvl, iso, s_b, seed, per_eps) in &t7_rows {
-        let base = per_eps[0].2;
-        for &(eps, mm, reg) in per_eps {
-            let bias_se = match (base.ln_r, base.se, reg.ln_r, reg.se) {
-                (Some(l0), Some(se0), Some(l1), Some(se1)) => {
-                    (l1 - l0).abs() / (0.5 * (se0 + se1)).max(1e-9)
+        let base_regs = &per_eps[0].2;
+        for &(eps, mm, regs) in per_eps {
+            let common_k = finest_common_valid_pair(base_regs, &regs);
+            let (base_reg, cur_reg) = match common_k {
+                Some(k) => (base_regs[k], regs[k]),
+                None => (base_regs[0], regs[0]),
+            };
+            let det_match = common_k.is_some() && (base_reg.is_detected() == cur_reg.is_detected());
+            let bias_se = if common_k.is_some() {
+                match (base_reg.ln_r, base_reg.se, cur_reg.ln_r, cur_reg.se) {
+                    (Some(l0), Some(se0), Some(l1), Some(se1)) => {
+                        (l1 - l0).abs() / (0.5 * (se0 + se1)).max(1e-9)
+                    }
+                    _ => f64::NAN,
                 }
-                _ => f64::NAN,
+            } else {
+                f64::NAN
             };
             if (*lvl - 4800.0).abs() < 1.0 && (eps - 0.005).abs() < 1e-9 && bias_se.is_finite() {
                 if bias_se > t7_max_bias_se_4800 {
@@ -1114,7 +1374,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 }
             }
             println!(
-                "{},{:.0},{},{:.1},{:.3},{},{},{:.5},{},{},{:.4}",
+                "{},{:.0},{},{:.1},{:.3},{},{},{:.5},{},{},{},{},{},{},{:.4}",
                 st.label(),
                 lvl,
                 iso.label(),
@@ -1123,33 +1383,49 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 seed,
                 mm.equalized,
                 mm.eps,
-                reg.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
-                reg.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
+                common_k.map_or("NA".to_string(), |k| k.to_string()),
+                base_reg.state.label(),
+                cur_reg.state.label(),
+                det_match,
+                cur_reg.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
+                cur_reg.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
                 bias_se
             );
         }
     }
-    // Check mean bias at eps=0.5%, L=4800 across seeds per condition < 1 SE.
+    // Check mean bias at eps=0.5%, L=4800 across seeds per condition < 1 SE on finest common valid pair,
+    // and fail the condition if any seed changes detection state between eps=0 and eps=0.5%.
     let mut t7_pass = true;
     for st in [FocusStructure::SlantedEdge, FocusStructure::Texture] {
         for iso in [Iso::Iso64, Iso::Iso500] {
             for s_b in [0.0_f64, 1.0] {
                 let mut diffs = Vec::new();
                 let mut ses = Vec::new();
+                let mut cond_fail = false;
                 for (rst, rlvl, riso, rsb, _, per_eps) in &t7_rows {
                     if *rst == st && (*rlvl - 4800.0).abs() < 1.0 && *riso == iso && *rsb == s_b {
-                        if let (Some(l0), Some(se0), Some(l5), Some(se5)) = (
-                            per_eps[0].2.ln_r,
-                            per_eps[0].2.se,
-                            per_eps[2].2.ln_r,
-                            per_eps[2].2.se,
-                        ) {
-                            diffs.push(l5 - l0);
-                            ses.push(0.5 * (se0 + se5));
+                        let base_regs = &per_eps[0].2;
+                        let eps5_regs = &per_eps[2].2;
+                        match finest_common_valid_pair(base_regs, eps5_regs) {
+                            None => {
+                                cond_fail = true;
+                            }
+                            Some(k) => {
+                                let b = base_regs[k];
+                                let e5 = eps5_regs[k];
+                                if b.is_detected() != e5.is_detected() {
+                                    cond_fail = true;
+                                } else if let (Some(l0), Some(se0), Some(l5), Some(se5)) =
+                                    (b.ln_r, b.se, e5.ln_r, e5.se)
+                                {
+                                    diffs.push(l5 - l0);
+                                    ses.push(0.5 * (se0 + se5));
+                                }
+                            }
                         }
                     }
                 }
-                if diffs.is_empty() {
+                if cond_fail || diffs.is_empty() {
                     t7_pass = false;
                 } else {
                     let mean_diff = (diffs.iter().sum::<f64>() / diffs.len() as f64).abs();
@@ -1166,9 +1442,9 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     // T9: Clipping exclusion
     // =========================================================================
     println!("\n=== T9 Clipping (CSV, order={}) ===", winning_order.label());
-    println!("iso,seed,sharp_lnR,sharp_se,ref_lnR,ref_se,diff_in_2se,highlight_state,highlight_lnR,pass");
-    let sharp_rect = CellRect::new(5, 0, 11, 7);
-    let hi_rect = CellRect::new(5, 9, 11, 7);
+    println!("iso,seed,common_sr_pair,sharp_clipped_frac,sharp_lnR,sharp_se,ref_lnR,ref_se,diff_in_2se,sharp_pair,highlight_pair,highlight_state,highlight_lnR,pass");
+    let sharp_rect = CellRect::new(5, 0, 4, 16);
+    let hi_rect = CellRect::new(9, 3, 6, 10);
     let mut t9_jobs = Vec::new();
     for iso in [Iso::Iso64, Iso::Iso500] {
         for seed in 0..N_SEEDS {
@@ -1203,44 +1479,82 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 &ref_stats,
                 &params,
             )?;
-            Ok::<_, String>((
-                iso,
-                seed,
-                region_stats(&an_c, sharp_rect, winning_order),
-                region_stats(&an_c, hi_rect, winning_order),
-                region_stats(&an_r, sharp_rect, winning_order),
-            ))
+            let sc = [
+                region_stats_for_pair(&an_c, sharp_rect, winning_order, 0),
+                region_stats_for_pair(&an_c, sharp_rect, winning_order, 1),
+            ];
+            let hic = [
+                region_stats_for_pair(&an_c, hi_rect, winning_order, 0),
+                region_stats_for_pair(&an_c, hi_rect, winning_order, 1),
+            ];
+            let sr = [
+                region_stats_for_pair(&an_r, sharp_rect, winning_order, 0),
+                region_stats_for_pair(&an_r, sharp_rect, winning_order, 1),
+            ];
+            Ok::<_, String>((iso, seed, sc, hic, sr))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut t9_pass = true;
-    for &(iso, seed, s_c, hi_c, s_r) in &t9_res {
-        let within_2se = match (s_c.ln_r, s_c.se, s_r.ln_r, s_r.se) {
-            (Some(lc), Some(sec), Some(lr), Some(ser)) => {
-                (lc - lr).abs() <= 2.0 * (sec * sec + ser * ser).sqrt()
+    for &(iso, seed, sc, hic, sr) in &t9_res {
+        let common_sr = finest_common_valid_pair(&sc, &sr);
+        let (sc_ref_row, sr_ref_row) = match common_sr {
+            Some(k) => (sc[k], sr[k]),
+            None => (sc[0], sr[0]),
+        };
+        let has_clip_overlap = sc_ref_row.clipped_frac > 0.0;
+        let within_2se = if common_sr.is_some() && has_clip_overlap {
+            match (sc_ref_row.ln_r, sc_ref_row.se, sr_ref_row.ln_r, sr_ref_row.se) {
+                (Some(lc), Some(sec), Some(lr), Some(ser)) => {
+                    (lc - lr).abs() <= 2.0 * (sec * sec + ser * ser).sqrt()
+                }
+                _ => false,
             }
-            _ => false,
+        } else {
+            false
         };
-        let hi_never_higher = match (hi_c.ln_r, s_c.ln_r) {
-            (Some(lh), Some(ls)) => lh < ls,
-            (None, Some(_)) => true,
-            _ => false,
+
+        // Compare highlight against sharp edge on a common pair; if sharp edge detects pair 0
+        // and highlight detects only pair 1 or none, highlight counts as lower.
+        let (sharp_det_pair, hi_det_pair, hi_reg_disp, hi_never_higher) = if sc[0].is_detected() {
+            if let (Some(ls), Some(lh)) = (sc[0].ln_r, hic[0].ln_r) {
+                (Some(0usize), Some(0usize), hic[0], lh < ls)
+            } else if hic[1].is_detected() {
+                (Some(0usize), Some(1usize), hic[1], true)
+            } else {
+                (Some(0usize), None, hic[0], true)
+            }
+        } else if sc[1].is_detected() {
+            if hic[0].is_detected() {
+                (Some(1usize), Some(0usize), hic[0], false)
+            } else if let (Some(ls), Some(lh)) = (sc[1].ln_r, hic[1].ln_r) {
+                (Some(1usize), Some(1usize), hic[1], lh < ls)
+            } else {
+                (Some(1usize), None, hic[1], true)
+            }
+        } else {
+            (None, None, hic[0], false)
         };
+
         let row_pass = within_2se && hi_never_higher;
         if !row_pass {
             t9_pass = false;
         }
         println!(
-            "{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{:.4},{},{},{},{},{},{},{},{},{},{}",
             iso.label(),
             seed,
-            s_c.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
-            s_c.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
-            s_r.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
-            s_r.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
+            common_sr.map_or("NA".to_string(), |k| k.to_string()),
+            sc_ref_row.clipped_frac,
+            sc_ref_row.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
+            sc_ref_row.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
+            sr_ref_row.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
+            sr_ref_row.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
             within_2se,
-            hi_c.state.label(),
-            hi_c.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
+            sharp_det_pair.map_or("NA".to_string(), |k| k.to_string()),
+            hi_det_pair.map_or("NA".to_string(), |k| k.to_string()),
+            hi_reg_disp.state.label(),
+            hi_reg_disp.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
             row_pass
         );
     }
