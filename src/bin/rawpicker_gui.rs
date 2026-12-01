@@ -328,7 +328,7 @@ impl RawPickerApp {
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
-            display_source: DisplaySource::EmbeddedJpeg,
+            display_source: DisplaySource::GpuRaw,
             raw_exposure_ev: 0.0,
             raw_show_clip: false,
             display_color_space: ColorSpace::Srgb,
@@ -1632,6 +1632,23 @@ impl RawPickerApp {
                 let af_screen = norm_rect_to_screen(af_norm, img_rect);
                 draw_af_box_overlay(&painter, viewport_rect, af_screen, &photo.exif);
             }
+        }
+
+        // Developing status indicator while Stage 2 GPU RAW preview is pending
+        if self.display_source == DisplaySource::GpuRaw
+            && photo.raw_preview.is_none()
+            && photo.analysis_error.is_none()
+            && !photo.analysis.as_ref().is_some_and(|a| !a.used_gpu)
+        {
+            draw_text_pill(
+                &painter,
+                egui::pos2(viewport_rect.left() + 14.0, viewport_rect.bottom() - 10.0),
+                egui::Align2::LEFT_BOTTOM,
+                "Developing 14-bit RAW on GPU...",
+                egui::Color32::from_rgba_unmultiplied(15, 15, 18, 190),
+                egui::Color32::from_gray(200),
+                egui::Stroke::NONE,
+            );
         }
 
         // Zoom percentage badge in bottom-right of viewport
