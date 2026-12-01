@@ -123,16 +123,21 @@ pub fn generate_t2_flat_scene(iso: Iso, seed: u64) -> Vec<u16> {
     add_sensor_noise(&rad, iso, seed)
 }
 
-/// Generate a 1024x1024 synthetic scene for `focus_synth`.
-pub fn generate_focus_scene(
+/// Generate a 1024x1024 synthetic scene for `focus_synth` with independent content and noise seeds.
+///
+/// Phase and texture geometry depend ONLY on `content_seed`; sensor noise depends ONLY on `noise_seed`.
+pub fn generate_focus_scene_split_seed(
     structure: FocusStructure,
     sigma_total: f64,
     level: f64,
     iso: Iso,
     eps: f64,
-    seed: u64,
+    content_seed: u64,
+    noise_seed: u64,
 ) -> Vec<u16> {
-    let mut phase_rng = Pcg32::new(0x5EED_CAFE_u64.wrapping_add(seed * 0x9E37_79B9));
+    let mut phase_rng = Pcg32::new(
+        0x5EED_CAFE_u64.wrapping_add(content_seed.wrapping_mul(0x9E37_79B9)),
+    );
     let phase_x = phase_rng.next_f64() * 2.0;
     let phase_y = phase_rng.next_f64() * 2.0;
 
@@ -244,7 +249,9 @@ pub fn generate_focus_scene(
             let struct_x0 = 256usize;
             let struct_w = WIDTH - struct_x0;
             let mut struct_rad = vec![0.0_f32; struct_w * HEIGHT];
-            let mut geom_rng = Pcg32::new(0x7E87_1234_u64.wrapping_add(seed * 0x517C_C1B7));
+            let mut geom_rng = Pcg32::new(
+                0x7E87_1234_u64.wrapping_add(content_seed.wrapping_mul(0x517C_C1B7)),
+            );
 
             let mut gy = 4usize;
             while gy + 6 < HEIGHT {
@@ -294,7 +301,19 @@ pub fn generate_focus_scene(
         }
     }
 
-    add_sensor_noise_with_mismatch(&rad, WIDTH, HEIGHT, BayerLayout::rggb(), iso, eps, seed)
+    add_sensor_noise_with_mismatch(&rad, WIDTH, HEIGHT, BayerLayout::rggb(), iso, eps, noise_seed)
+}
+
+/// Generate a 1024x1024 synthetic scene for `focus_synth`.
+pub fn generate_focus_scene(
+    structure: FocusStructure,
+    sigma_total: f64,
+    level: f64,
+    iso: Iso,
+    eps: f64,
+    seed: u64,
+) -> Vec<u16> {
+    generate_focus_scene_split_seed(structure, sigma_total, level, iso, eps, seed, seed)
 }
 
 /// Generate T9 scene pair: `(with_clipped_highlight, unclipped_reference)`.
@@ -508,6 +527,48 @@ fn errored_region() -> RegionSummary {
 #[inline]
 fn finest_common_valid_pair(a: &[RegionSummary; 2], b: &[RegionSummary; 2]) -> Option<usize> {
     (0..2).find(|&k| a[k].is_valid() && b[k].is_valid())
+}
+
+/// Return covariance-adjusted `se_lnr_cov` for a region summary (falling back to `se`).
+#[inline]
+fn region_se_cov(reg: &RegionSummary) -> Option<f64> {
+    reg.se_lnr_cov.or(reg.se)
+}
+
+/// Count per-seed inversions between adjacent detected steps `(i, i + 1)` that violate
+/// `|mean_i - mean_{i+1}| < 2 * sqrt(se_i^2 + se_{i+1}^2)`.
+///
+/// Each element of `step_seed_lnr[i]` is the per-seed `Option<f64>` (already filtered for unclipped).
+fn count_disallowed_inversions(
+    step_means: &[f64],
+    step_mean_ses: &[f64],
+    step_seed_lnr: &[Vec<Option<f64>>],
+) -> usize {
+    let m = step_means.len();
+    if m < 2 || step_mean_ses.len() != m || step_seed_lnr.len() != m {
+        return 0;
+    }
+    let mut disallowed = 0usize;
+    for i in 0..(m - 1) {
+        let d_mean = (step_means[i] - step_means[i + 1]).abs();
+        let se_pair =
+            (step_mean_ses[i] * step_mean_ses[i] + step_mean_ses[i + 1] * step_mean_ses[i + 1])
+                .sqrt();
+        let allowed = d_mean < 2.0 * se_pair;
+        if allowed {
+            continue;
+        }
+        let s0 = &step_seed_lnr[i];
+        let s1 = &step_seed_lnr[i + 1];
+        for (v0, v1) in s0.iter().zip(s1.iter()) {
+            if let (Some(lr0), Some(lr1)) = (*v0, *v1) {
+                if lr1 >= lr0 {
+                    disallowed += 1;
+                }
+            }
+        }
+    }
+    disallowed
 }
 
 /// Run all synthetic validation tests T1-T7 and T9 and print raw CSV blocks + summary.
@@ -1014,9 +1075,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                                 };
                                 let s0 = r0.regions_by_pair[oi][common_k];
                                 let s1 = r1.regions_by_pair[oi][common_k];
-                                if let (Some(l0), Some(se0), Some(l1), Some(se1)) =
-                                    (s0.ln_r, s0.se, s1.ln_r, s1.se)
-                                {
+                                if let (Some(l0), Some(se0), Some(l1), Some(se1)) = (
+                                    s0.ln_r,
+                                    region_se_cov(&s0),
+                                    s1.ln_r,
+                                    region_se_cov(&s1),
+                                ) {
                                     let se_c = (se0 * se0 + se1 * se1).sqrt();
                                     if se_c > 0.0 {
                                         discs.push((l0 - l1).abs() / se_c);
@@ -1078,10 +1142,35 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     let t5_pass = sweep_errors == 0 && disc_med[0] > 0.0 && disc_med[1] > 0.0;
 
     // =========================================================================
+    // Z_LOW: minimum z_{k+1} of finest valid region over non-clipped ISO64, L in {1200, 4800}
+    // =========================================================================
+    let mut z_low: Option<f64> = None;
+    for si in 0..FocusStructure::ALL.len() {
+        for syi in 0..SIGMA_SYS_LIST.len() {
+            for bi in 0..SIGMA_B_LIST.len() {
+                for li in [1usize, 2] {
+                    for sd in 0..N_SEEDS {
+                        let r = rec_at(si, syi, bi, li, 0, sd);
+                        if r.clipped {
+                            continue;
+                        }
+                        let reg = r.finest_region(wo);
+                        if reg.is_valid() {
+                            if let Some(zk1) = reg.z_k1 {
+                                z_low = Some(z_low.map_or(zk1, |m| m.min(zk1)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // =========================================================================
     // T3: Monotonicity (winning order), evaluated per pair k separately
     // =========================================================================
     println!("\n=== T3 Monotonicity (CSV, order={}) ===", winning_order.label());
-    println!("structure,sigma_sys,level_idx,iso,pair,status,reason,n_steps,n_clipped_steps,strict_dec,median_spearman_rho,pass");
+    println!("structure,sigma_sys,level_idx,iso,pair,status,reason,n_steps,n_clipped_steps,strict_dec,disallowed_inversions,median_spearman_rho,pass");
     let mut t3_groups = 0usize;
     let mut t3_fails = 0usize;
     let mut t3_skipped = 0usize;
@@ -1092,17 +1181,25 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                     for k in 0..2 {
                         let mut valid_steps = Vec::new();
                         let mut step_means = Vec::new();
+                        let mut step_mean_ses = Vec::new();
+                        let mut step_seed_lnr = Vec::new();
                         let mut n_clipped_steps = 0usize;
                         for bi in 0..SIGMA_B_LIST.len() {
                             let mut vals = Vec::new();
+                            let mut ses = Vec::new();
+                            let mut seed_vals = vec![None; N_SEEDS];
                             let mut unclipped_cnt = 0usize;
                             for sd in 0..N_SEEDS {
                                 let r = rec_at(si, syi, bi, li, ii, sd);
                                 if !r.clipped {
                                     unclipped_cnt += 1;
                                     let reg = r.regions_by_pair[wo][k];
-                                    if let Some(lr) = reg.ln_r {
+                                    if let (Some(lr), Some(se_cov)) =
+                                        (reg.ln_r, region_se_cov(&reg))
+                                    {
                                         vals.push(lr);
+                                        ses.push(se_cov);
+                                        seed_vals[sd] = Some(lr);
                                     }
                                 }
                             }
@@ -1112,6 +1209,8 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                             if vals.len() >= 6 {
                                 valid_steps.push(bi);
                                 step_means.push(vals.iter().sum::<f64>() / vals.len() as f64);
+                                step_mean_ses.push(ses.iter().sum::<f64>() / ses.len() as f64);
+                                step_seed_lnr.push(seed_vals);
                             }
                         }
 
@@ -1125,7 +1224,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                                 "fewer_than_3_detected_steps"
                             };
                             println!(
-                                "{},{:.2},{},{},{},skipped,{},{},{},NA,NA,NA",
+                                "{},{:.2},{},{},{},skipped,{},{},{},NA,NA,NA,NA",
                                 FocusStructure::ALL[si].label(),
                                 SIGMA_SYS_LIST[syi],
                                 li,
@@ -1139,50 +1238,40 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                         }
 
                         let strict_dec = step_means.windows(2).all(|w| w[1] < w[0]);
+                        let disallowed_inversions = count_disallowed_inversions(
+                            &step_means,
+                            &step_mean_ses,
+                            &step_seed_lnr,
+                        );
                         let mut rhos = Vec::new();
                         for sd in 0..N_SEEDS {
                             let mut xs = Vec::new();
                             let mut ys = Vec::new();
-                            for &bi in &valid_steps {
-                                let r = rec_at(si, syi, bi, li, ii, sd);
-                                if !r.clipped {
-                                    let reg = r.regions_by_pair[wo][k];
-                                    if let Some(lr) = reg.ln_r {
-                                        let s_sys = SIGMA_SYS_LIST[syi];
-                                        let s_b = SIGMA_B_LIST[bi];
-                                        xs.push((s_sys * s_sys + s_b * s_b).sqrt());
-                                        ys.push(lr);
-                                    }
+                            for (step_pos, &bi) in valid_steps.iter().enumerate() {
+                                if let Some(lr) = step_seed_lnr[step_pos][sd] {
+                                    let s_sys = SIGMA_SYS_LIST[syi];
+                                    let s_b = SIGMA_B_LIST[bi];
+                                    xs.push((s_sys * s_sys + s_b * s_b).sqrt());
+                                    ys.push(lr);
                                 }
                             }
                             if xs.len() >= 3 {
                                 rhos.push(spearman_rho(&xs, &ys));
                             }
                         }
-                        if rhos.is_empty() {
-                            t3_skipped += 1;
-                            println!(
-                                "{},{:.2},{},{},{},skipped,fewer_than_3_per_seed_steps,{},{},{},NA,NA",
-                                FocusStructure::ALL[si].label(),
-                                SIGMA_SYS_LIST[syi],
-                                li,
-                                if ii == 0 { "ISO64" } else { "ISO500" },
-                                k,
-                                valid_steps.len(),
-                                n_clipped_steps,
-                                strict_dec
-                            );
-                            continue;
-                        }
+                        let med_rho_str = if rhos.is_empty() {
+                            "NA".to_string()
+                        } else {
+                            format!("{:.4}", median_f64(&mut rhos))
+                        };
 
                         t3_groups += 1;
-                        let med_rho = median_f64(&mut rhos);
-                        let pass = strict_dec && med_rho <= -0.9;
+                        let pass = strict_dec && disallowed_inversions == 0;
                         if !pass {
                             t3_fails += 1;
                         }
                         println!(
-                            "{},{:.2},{},{},{},evaluated,ok,{},{},{},{:.4},{}",
+                            "{},{:.2},{},{},{},evaluated,ok,{},{},{},{},{},{}",
                             FocusStructure::ALL[si].label(),
                             SIGMA_SYS_LIST[syi],
                             li,
@@ -1191,7 +1280,8 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                             valid_steps.len(),
                             n_clipped_steps,
                             strict_dec,
-                            med_rho,
+                            disallowed_inversions,
+                            med_rho_str,
                             pass
                         );
                     }
@@ -1275,9 +1365,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                             };
                             let ci = ri.regions_by_pair[wo][common_k];
                             let cj = rj.regions_by_pair[wo][common_k];
-                            if let (Some(l1), Some(se1), Some(l2), Some(se2)) =
-                                (ci.ln_r, ci.se, cj.ln_r, cj.se)
-                            {
+                            if let (Some(l1), Some(se1), Some(l2), Some(se2)) = (
+                                ci.ln_r,
+                                region_se_cov(&ci),
+                                cj.ln_r,
+                                region_se_cov(&cj),
+                            ) {
                                 let d = l1 - l2;
                                 let se_c = (se1 * se1 + se2 * se2).sqrt();
                                 if se_c <= 0.0 {
@@ -1353,6 +1446,211 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         1.0
     };
     let t4_pass = sweep_errors == 0 && t4_total_pairs > 0 && t4_frac >= 0.95 && t4_mean_bias < 0.05;
+
+    // =========================================================================
+    // T4b: Fixed-content SE calibration (split-seed, 16 cases x 30 noise seeds)
+    // =========================================================================
+    println!(
+        "\n=== T4b SE Calibration (CSV, order={}) ===",
+        winning_order.label()
+    );
+    println!("structure,sigma_b,level,iso,pair,n_detected,std_lnR,med_se_cov,med_se_indep,ratio_cov,ratio_indep,in_range");
+    const T4B_NOISE_SEEDS: usize = 30;
+    let mut t4b_cases = Vec::with_capacity(16);
+    for st in [FocusStructure::SlantedEdge, FocusStructure::Texture] {
+        for s_b in [0.0_f64, 1.0] {
+            for lvl in [1200.0_f64, 4800.0] {
+                for iso in [Iso::Iso64, Iso::Iso500] {
+                    t4b_cases.push((st, s_b, lvl, iso));
+                }
+            }
+        }
+    }
+    let mut t4b_jobs = Vec::with_capacity(t4b_cases.len() * T4B_NOISE_SEEDS);
+    for (case_idx, &(st, s_b, lvl, iso)) in t4b_cases.iter().enumerate() {
+        let content_seed = 400_000 + case_idx as u64;
+        for noise_idx in 0..T4B_NOISE_SEEDS {
+            let noise_seed = 500_000 + (case_idx * T4B_NOISE_SEEDS + noise_idx) as u64;
+            t4b_jobs.push((
+                case_idx,
+                noise_idx,
+                st,
+                s_b,
+                lvl,
+                iso,
+                content_seed,
+                noise_seed,
+            ));
+        }
+    }
+    let t4b_raw: Vec<(usize, String, Result<[RegionSummary; 2], String>)> = t4b_jobs
+        .par_iter()
+        .map(
+            |&(case_idx, noise_idx, st, s_b, lvl, iso, content_seed, noise_seed)| {
+                let s_tot = (1.1_f64 * 1.1 + s_b * s_b).sqrt();
+                let img = generate_focus_scene_split_seed(
+                    st,
+                    s_tot,
+                    lvl,
+                    iso,
+                    0.0,
+                    content_seed,
+                    noise_seed,
+                );
+                let res = analyze_image(
+                    &img,
+                    WIDTH,
+                    HEIGHT,
+                    layout,
+                    black,
+                    white,
+                    None,
+                    None,
+                    &ref_stats,
+                    &params,
+                )
+                .map(|an| {
+                    [
+                        region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 0),
+                        region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 1),
+                    ]
+                });
+                let label = format!(
+                    "{},{:.1},{:.0},{},{}",
+                    st.label(),
+                    s_b,
+                    lvl,
+                    iso.label(),
+                    noise_idx
+                );
+                (case_idx, label, res)
+            },
+        )
+        .collect();
+
+    let mut t4b_per_case: Vec<Vec<[RegionSummary; 2]>> = vec![Vec::new(); t4b_cases.len()];
+    let mut t4b_errors = 0usize;
+    for (case_idx, label, res) in t4b_raw {
+        match res {
+            Ok(regs) => t4b_per_case[case_idx].push(regs),
+            Err(e) => {
+                t4b_errors += 1;
+                println!("ERROR,T4b,{label},{e}");
+            }
+        }
+    }
+
+    let mut t4b_in_range = 0usize;
+    let mut t4b_cov_ratios = Vec::with_capacity(t4b_cases.len());
+    let mut t4b_indep_ratios = Vec::with_capacity(t4b_cases.len());
+    for (case_idx, &(st, s_b, lvl, iso)) in t4b_cases.iter().enumerate() {
+        let det_seeds: Vec<&[RegionSummary; 2]> = t4b_per_case[case_idx]
+            .iter()
+            .filter(|regs| {
+                regs[0].clipped_frac <= 0.05 && (regs[0].is_detected() || regs[1].is_detected())
+            })
+            .collect();
+        let common_k = if det_seeds.is_empty() {
+            None
+        } else {
+            (0..2).find(|&k| {
+                det_seeds.iter().all(|regs| {
+                    regs[k].is_valid()
+                        && regs[k].is_detected()
+                        && regs[k].ln_r.is_some()
+                        && region_se_cov(&regs[k]).is_some()
+                        && regs[k].se_lnr_indep.is_some()
+                })
+            })
+        };
+
+        if let (true, Some(k)) = (det_seeds.len() >= 2, common_k) {
+            let mut ln_rs = Vec::with_capacity(det_seeds.len());
+            let mut se_covs = Vec::with_capacity(det_seeds.len());
+            let mut se_indeps = Vec::with_capacity(det_seeds.len());
+            for regs in &det_seeds {
+                if let (Some(lr), Some(sc), Some(si)) = (
+                    regs[k].ln_r,
+                    region_se_cov(&regs[k]),
+                    regs[k].se_lnr_indep,
+                ) {
+                    ln_rs.push(lr);
+                    se_covs.push(sc);
+                    se_indeps.push(si);
+                }
+            }
+            let n = ln_rs.len() as f64;
+            let mean = ln_rs.iter().sum::<f64>() / n;
+            let var = ln_rs.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0);
+            let std_lnr = var.sqrt();
+            let med_cov = median_f64(&mut se_covs);
+            let med_indep = median_f64(&mut se_indeps);
+            let ratio_cov = if med_cov > 0.0 {
+                std_lnr / med_cov
+            } else {
+                f64::NAN
+            };
+            let ratio_indep = if med_indep > 0.0 {
+                std_lnr / med_indep
+            } else {
+                f64::NAN
+            };
+            let in_range = ratio_cov.is_finite() && (0.8..=1.25).contains(&ratio_cov);
+            if in_range {
+                t4b_in_range += 1;
+            }
+            if ratio_cov.is_finite() {
+                t4b_cov_ratios.push(ratio_cov);
+            }
+            if ratio_indep.is_finite() {
+                t4b_indep_ratios.push(ratio_indep);
+            }
+            println!(
+                "{},{:.1},{:.0},{},{},{},{:.6},{:.6},{:.6},{:.4},{:.4},{}",
+                st.label(),
+                s_b,
+                lvl,
+                iso.label(),
+                k,
+                det_seeds.len(),
+                std_lnr,
+                med_cov,
+                med_indep,
+                ratio_cov,
+                ratio_indep,
+                in_range
+            );
+        } else {
+            println!(
+                "{},{:.1},{:.0},{},NA,{},NA,NA,NA,NA,NA,false",
+                st.label(),
+                s_b,
+                lvl,
+                iso.label(),
+                det_seeds.len()
+            );
+        }
+    }
+    let fmt_ratio_range = |vals: &[f64]| -> String {
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut any = false;
+        for &v in vals {
+            if v.is_finite() {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                any = true;
+            }
+        }
+        if any {
+            format!("[{min_v:.4}, {max_v:.4}]")
+        } else {
+            "[NA, NA]".to_string()
+        }
+    };
+    let t4b_cov_range_str = fmt_ratio_range(&t4b_cov_ratios);
+    let t4b_indep_range_str = fmt_ratio_range(&t4b_indep_ratios);
+    let t4b_pass = t4b_errors == 0 && t4b_in_range == t4b_cases.len();
 
     // =========================================================================
     // T6: Detection at sigma_sys = 1.1, sigma_b <= 1, L >= 1200, ISO64
@@ -1484,7 +1782,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             };
             let det_match = common_k.is_some() && (base_reg.is_detected() == cur_reg.is_detected());
             let bias_se = if common_k.is_some() {
-                match (base_reg.ln_r, base_reg.se, cur_reg.ln_r, cur_reg.se) {
+                match (
+                    base_reg.ln_r,
+                    region_se_cov(&base_reg),
+                    cur_reg.ln_r,
+                    region_se_cov(&cur_reg),
+                ) {
                     (Some(l0), Some(se0), Some(l1), Some(se1)) => {
                         (l1 - l0).abs() / (0.5 * (se0 + se1)).max(1e-9)
                     }
@@ -1513,7 +1816,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 cur_reg.state.label(),
                 det_match,
                 cur_reg.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
-                cur_reg.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
+                region_se_cov(&cur_reg).map_or("NA".to_string(), |v| format!("{v:.5}")),
                 bias_se
             );
         }
@@ -1540,9 +1843,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                                 let e5 = eps5_regs[k];
                                 if b.is_detected() != e5.is_detected() {
                                     cond_fail = true;
-                                } else if let (Some(l0), Some(se0), Some(l5), Some(se5)) =
-                                    (b.ln_r, b.se, e5.ln_r, e5.se)
-                                {
+                                } else if let (Some(l0), Some(se0), Some(l5), Some(se5)) = (
+                                    b.ln_r,
+                                    region_se_cov(&b),
+                                    e5.ln_r,
+                                    region_se_cov(&e5),
+                                ) {
                                     diffs.push(l5 - l0);
                                     ses.push(0.5 * (se0 + se5));
                                 }
@@ -1634,7 +1940,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         };
         let has_clip_overlap = sc_ref_row.clipped_frac > 0.0;
         let within_2se = if common_sr.is_some() && has_clip_overlap {
-            match (sc_ref_row.ln_r, sc_ref_row.se, sr_ref_row.ln_r, sr_ref_row.se) {
+            match (
+                sc_ref_row.ln_r,
+                region_se_cov(&sc_ref_row),
+                sr_ref_row.ln_r,
+                region_se_cov(&sr_ref_row),
+            ) {
                 (Some(lc), Some(sec), Some(lr), Some(ser)) => {
                     (lc - lr).abs() <= 2.0 * (sec * sec + ser * ser).sqrt()
                 }
@@ -1677,9 +1988,9 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             common_sr.map_or("NA".to_string(), |k| k.to_string()),
             sc_ref_row.clipped_frac,
             sc_ref_row.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
-            sc_ref_row.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
+            region_se_cov(&sc_ref_row).map_or("NA".to_string(), |v| format!("{v:.5}")),
             sr_ref_row.ln_r.map_or("NA".to_string(), |v| format!("{v:.5}")),
-            sr_ref_row.se.map_or("NA".to_string(), |v| format!("{v:.5}")),
+            region_se_cov(&sr_ref_row).map_or("NA".to_string(), |v| format!("{v:.5}")),
             within_2se,
             sharp_det_pair.map_or("NA".to_string(), |k| k.to_string()),
             hi_det_pair.map_or("NA".to_string(), |k| k.to_string()),
@@ -1729,6 +2040,16 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         sweep_errors
     );
     println!(
+        "T4b_se_calibration: {} (cases={}, in_range={}/{}, cov_ratio_range={}, indep_ratio_range={}, errors={})",
+        if t4b_pass { "PASS" } else { "FAIL" },
+        t4b_cases.len(),
+        t4b_in_range,
+        t4b_cases.len(),
+        t4b_cov_range_str,
+        t4b_indep_range_str,
+        t4b_errors
+    );
+    println!(
         "T5_order_choice: {} (L_disc={:.4}, G_disc={:.4}, winner={}, errors={})",
         if t5_pass { "PASS" } else { "FAIL" },
         disc_med[0],
@@ -1756,7 +2077,64 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         t9_res.len(),
         t9_errors
     );
+    match z_low {
+        Some(zl) => println!("Z_LOW={:.4}", zl),
+        None => println!("Z_LOW=NA"),
+    }
     println!("elapsed_s={:.2}", elapsed_s);
 
-    Ok(t1_pass && t2_pass && t3_pass && t4_pass && t5_pass && t6_pass && t7_pass && t9_pass)
+    Ok(t1_pass
+        && t2_pass
+        && t3_pass
+        && t4_pass
+        && t4b_pass
+        && t5_pass
+        && t6_pass
+        && t7_pass
+        && t9_pass)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_seed_matches_legacy_and_decouples_noise() {
+        let a = generate_focus_scene(FocusStructure::Texture, 1.1, 1200.0, Iso::Iso64, 0.0, 42);
+        let b = generate_focus_scene_split_seed(
+            FocusStructure::Texture,
+            1.1,
+            1200.0,
+            Iso::Iso64,
+            0.0,
+            42,
+            42,
+        );
+        assert_eq!(a, b);
+
+        let c = generate_focus_scene_split_seed(
+            FocusStructure::Texture,
+            1.1,
+            1200.0,
+            Iso::Iso64,
+            0.0,
+            42,
+            43,
+        );
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn t3_disallowed_inversion_rule() {
+        // Step 0 -> 1: |dmean| = 0.01 < 2 * sqrt(0.05^2 + 0.05^2) ≈ 0.1414 -> inversion allowed.
+        // Step 1 -> 2: |dmean| = 0.50 >= 2 * sqrt(0.05^2 + 0.05^2) -> inversion disallowed.
+        let means = [2.00, 1.99, 1.49];
+        let ses = [0.05, 0.05, 0.05];
+        let seed_lnr = vec![
+            vec![Some(1.98), Some(2.02)], // step 0
+            vec![Some(2.01), Some(1.97)], // step 1 (seed 0 inverted 1.98 -> 2.01, allowed)
+            vec![Some(1.50), Some(1.98)], // step 2 (seed 1 inverted 1.97 -> 1.98, disallowed)
+        ];
+        assert_eq!(count_disallowed_inversions(&means, &ses, &seed_lnr), 1);
+    }
 }
