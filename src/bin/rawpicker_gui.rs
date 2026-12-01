@@ -17,6 +17,7 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace as JpegColorSpace;
 use zune_jpeg::JpegDecoder;
 
+use rawpicker::black_level_fix::{self, BlackLevelFixResult};
 use rawpicker::color::{self, ColorSpace};
 use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::focus::{
@@ -95,6 +96,7 @@ enum WorkerCmd {
         dst_color_space: ColorSpace,
         show_clip: bool,
         use_dcp: bool,
+        black_level_fix_enabled: bool,
     },
     ReDevelopRaw {
         job_id: u64,
@@ -103,6 +105,7 @@ enum WorkerCmd {
         dst_color_space: ColorSpace,
         show_clip: bool,
         use_dcp: bool,
+        black_level_fix_enabled: bool,
     },
     LoadEmbeddedJpeg {
         job_id: u64,
@@ -142,6 +145,9 @@ struct AnalysisMetrics {
     pub gpu_adapter: Option<String>,
     pub gpu_compute_ms: Option<f64>,
     pub gpu_upload_ms: Option<f64>,
+    black_level_fix_enabled: bool,
+    black_level_fix: Option<BlackLevelFixResult>,
+    black_level_fix_ms: Option<f64>,
     crop_rect: (usize, usize, usize, usize),
     cells: Vec<HeatmapCell>,
     heatmap_p50: Option<f64>,
@@ -304,6 +310,7 @@ struct RawPickerApp {
     raw_exposure_ev: f32,
     raw_show_clip: bool,
     raw_use_dcp: bool,
+    black_level_fix_enabled: bool,
     display_color_space: ColorSpace,
     color_tex_seq: u64,
     show_af_box: bool,
@@ -367,6 +374,7 @@ impl RawPickerApp {
             raw_exposure_ev: 0.0,
             raw_show_clip: false,
             raw_use_dcp: true,
+            black_level_fix_enabled: true,
             display_color_space: ColorSpace::Srgb,
             color_tex_seq: 0,
             show_af_box: true,
@@ -497,7 +505,16 @@ impl RawPickerApp {
         let path = self.files[idx].clone();
 
         if let Some(pos) = self.cache.iter().position(|c| c.path == path) {
-            if let Some(item) = self.cache.remove(pos) {
+            if let Some(mut item) = self.cache.remove(pos) {
+                if item
+                    .analysis
+                    .as_ref()
+                    .is_some_and(|a| a.black_level_fix_enabled != self.black_level_fix_enabled)
+                {
+                    item.analysis = None;
+                    item.analysis_error = None;
+                    item.raw_preview = None;
+                }
                 let needs_analysis = item.analysis.is_none() && item.analysis_error.is_none();
                 let needs_jpeg =
                     self.display_source == DisplaySource::EmbeddedJpeg && item.jpeg_preview.is_none();
@@ -547,6 +564,53 @@ impl RawPickerApp {
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 use_dcp: self.raw_use_dcp,
+                black_level_fix_enabled: self.black_level_fix_enabled,
+            })
+            .is_err()
+        {
+            self.in_flight_path = None;
+            self.loading_preview = false;
+            self.loading_analysis = false;
+            self.status_error = Some("Background worker channel disconnected.".to_string());
+        }
+    }
+
+    fn on_black_level_fix_toggled(&mut self) {
+        for entry in &mut self.cache {
+            entry.analysis = None;
+            entry.analysis_error = None;
+            entry.raw_preview = None;
+        }
+        self.in_flight_path = None;
+        self.loading_analysis = false;
+        if self.view_mode != ViewMode::Single {
+            return;
+        }
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(path) = self.files.get(idx).cloned() else {
+            return;
+        };
+
+        self.active_job_id = self.active_job_id.saturating_add(1);
+        let job_id = self.active_job_id;
+        self.latest_job_id.store(job_id, Ordering::Relaxed);
+        self.in_flight_path = Some(path.clone());
+        self.loading_preview = !self.has_cached_preview(&path);
+        self.loading_analysis = true;
+
+        if self
+            .req_tx
+            .send(WorkerCmd::LoadPhoto {
+                job_id,
+                path,
+                display_source: self.display_source,
+                exposure_ev: self.raw_exposure_ev,
+                dst_color_space: self.display_color_space,
+                show_clip: self.raw_show_clip,
+                use_dcp: self.raw_use_dcp,
+                black_level_fix_enabled: self.black_level_fix_enabled,
             })
             .is_err()
         {
@@ -572,6 +636,7 @@ impl RawPickerApp {
             dst_color_space: self.display_color_space,
             show_clip: self.raw_show_clip,
             use_dcp: self.raw_use_dcp,
+            black_level_fix_enabled: self.black_level_fix_enabled,
         });
     }
 
@@ -1244,6 +1309,15 @@ impl eframe::App for RawPickerApp {
                     });
                 if self.display_color_space != prev_cs {
                     self.on_display_color_space_changed(ctx);
+                }
+
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.black_level_fix_enabled, "BL fix")
+                    .on_hover_text("Nikon Z 8 / Z 9 black-level -1 LSB notch fix")
+                    .changed()
+                {
+                    self.on_black_level_fix_toggled();
                 }
 
                 if in_single {
@@ -1990,6 +2064,35 @@ fn render_metrics_grid(ui: &mut egui::Ui, m: &AnalysisMetrics, preview_ms: f64) 
             });
             ui.end_row();
         });
+
+    ui.add_space(4.0);
+    if !m.black_level_fix_enabled {
+        ui.colored_label(egui::Color32::from_gray(145), "Black level fix: off");
+    } else if let Some(ref bl) = m.black_level_fix {
+        if bl.applied {
+            let text = format!(
+                "Black level fix: applied ({} px, thresholds {:?})",
+                bl.pixels_fixed, bl.thresholds
+            );
+            let resp = ui.colored_label(egui::Color32::from_rgb(245, 175, 45), text);
+            if let Some(ms) = m.black_level_fix_ms {
+                resp.on_hover_text(format!("Elapsed: {ms:.2} ms"));
+            }
+        } else {
+            let resp = ui.colored_label(
+                egui::Color32::from_gray(145),
+                "Black level fix: not needed",
+            );
+            if let Some(ms) = m.black_level_fix_ms {
+                resp.on_hover_text(format!("Checked in {ms:.2} ms"));
+            }
+        }
+    } else {
+        ui.colored_label(
+            egui::Color32::from_gray(145),
+            "Black level fix: not needed",
+        );
+    }
 
     if m.low_snr || m.noise_model_suspect {
         ui.add_space(6.0);
@@ -2912,7 +3015,7 @@ fn worker_loop(
     let ref_stats_res = focus::compute_reference_stats(&focus_params);
     let mut gpu_engine = FocusGpuEngine::new().ok();
     let mut dcp_cache: HashMap<PathBuf, DcpProfile> = HashMap::new();
-    let mut resident_photo: Option<(PathBuf, NikonExifSummary, Option<DcpProfile>)> = None;
+    let mut resident_photo: Option<(PathBuf, NikonExifSummary, Option<DcpProfile>, bool)> = None;
 
     while let Ok(mut cmd) = req_rx.recv() {
         while let Ok(newer) = req_rx.try_recv() {
@@ -2926,6 +3029,7 @@ fn worker_loop(
                         dst_color_space: cur_cs,
                         show_clip: cur_clip,
                         use_dcp: cur_dcp,
+                        black_level_fix_enabled: cur_bl_fix,
                     },
                     WorkerCmd::ReDevelopRaw {
                         job_id: new_id,
@@ -2934,6 +3038,7 @@ fn worker_loop(
                         dst_color_space: new_cs,
                         show_clip: new_clip,
                         use_dcp: new_dcp,
+                        black_level_fix_enabled: new_bl_fix,
                     },
                 ) if *cur_id == new_id && *cur_path == new_path => {
                     *cur_src = DisplaySource::GpuRaw;
@@ -2941,6 +3046,7 @@ fn worker_loop(
                     *cur_cs = new_cs;
                     *cur_clip = new_clip;
                     *cur_dcp = new_dcp;
+                    *cur_bl_fix = new_bl_fix;
                 }
                 (
                     WorkerCmd::LoadPhoto {
@@ -2971,6 +3077,7 @@ fn worker_loop(
                 dst_color_space,
                 show_clip,
                 use_dcp,
+                black_level_fix_enabled,
             } => {
                 if latest_job_id.load(Ordering::Relaxed) != job_id {
                     continue;
@@ -3036,11 +3143,17 @@ fn worker_loop(
                         ref_stats,
                         &focus_params,
                         gpu_engine.as_mut(),
+                        black_level_fix_enabled,
                     ) {
                         Ok(metrics) => {
                             let used_gpu = metrics.used_gpu;
                             if used_gpu {
-                                resident_photo = Some((path.clone(), exif.clone(), active_dcp));
+                                resident_photo = Some((
+                                    path.clone(),
+                                    exif.clone(),
+                                    active_dcp,
+                                    black_level_fix_enabled,
+                                ));
                             } else {
                                 resident_photo = None;
                             }
@@ -3168,6 +3281,7 @@ fn worker_loop(
                     ref_stats,
                     &focus_params,
                     gpu_engine.as_mut(),
+                    black_level_fix_enabled,
                 ) {
                     Ok(metrics) => {
                         let used_gpu = metrics.used_gpu;
@@ -3179,7 +3293,8 @@ fn worker_loop(
                         egui_ctx.request_repaint();
 
                         if used_gpu {
-                            resident_photo = Some((path, exif, active_dcp));
+                            resident_photo =
+                                Some((path, exif, active_dcp, black_level_fix_enabled));
                         } else {
                             resident_photo = None;
                         }
@@ -3237,6 +3352,7 @@ fn worker_loop(
                 dst_color_space,
                 show_clip,
                 use_dcp,
+                black_level_fix_enabled,
             } => {
                 if latest_job_id.load(Ordering::Relaxed) != job_id {
                     continue;
@@ -3246,13 +3362,24 @@ fn worker_loop(
                 };
 
                 let resident_info = match resident_photo {
-                    Some((ref p, ref ex, ref dcp)) if p == &path => {
+                    Some((ref p, ref ex, ref dcp, bl_fix))
+                        if p == &path && bl_fix == black_level_fix_enabled =>
+                    {
                         Some((ex.clone(), dcp.clone()))
                     }
-                    _ => match upload_path_to_gpu_for_develop(&path, engine) {
+                    _ => match upload_path_to_gpu_for_develop(
+                        &path,
+                        engine,
+                        black_level_fix_enabled,
+                    ) {
                         Ok(ex) => {
                             let dcp = resolve_dcp_for_exif(&ex, &mut dcp_cache);
-                            resident_photo = Some((path.clone(), ex.clone(), dcp.clone()));
+                            resident_photo = Some((
+                                path.clone(),
+                                ex.clone(),
+                                dcp.clone(),
+                                black_level_fix_enabled,
+                            ));
                             Some((ex, dcp))
                         }
                         Err(_) => {
@@ -3775,6 +3902,7 @@ fn build_raw_loupe_image_and_rect(
 fn upload_path_to_gpu_for_develop(
     path: &Path,
     engine: &mut FocusGpuEngine,
+    black_level_fix_enabled: bool,
 ) -> Result<NikonExifSummary, String> {
     let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
     let exif = nikon_af::parse_nikon_metadata(&bytes)?;
@@ -3784,21 +3912,33 @@ fn upload_path_to_gpu_for_develop(
     let raw = decoder
         .raw_image(&rawfile, &RawDecodeParams::default(), false)
         .map_err(|e| format!("RAW decode failed: {e}"))?;
-    let data = match raw.data {
-        RawImageData::Integer(ref buf) => buf,
+    let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
+    let wb_coeffs = raw.wb_coeffs;
+    let width = raw.width;
+    let height = raw.height;
+    let cpp = raw.cpp;
+    let clean_model = raw.camera.clean_model.clone();
+    let layout = detect_bayer_layout(&raw.camera.cfa)?;
+    let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
+    let black_f32 = black_opt.unwrap_or([0.0; 4]);
+    if raw.whitelevel.0.is_empty() {
+        return Err("RAW metadata missing whitelevel".to_string());
+    }
+    let white_f32 = raw.whitelevel.as_bayer_array();
+    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
+    let mut data = match raw.data {
+        RawImageData::Integer(buf) => buf,
         RawImageData::Float(_) => {
             return Err("Expected RawImageData::Integer(u16), got Float".to_string());
         }
     };
-    if raw.cpp != 1 {
-        return Err(format!("Expected cpp=1 Bayer data, got cpp={}", raw.cpp));
+    if cpp != 1 {
+        return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
-    if raw.whitelevel.0.is_empty() {
-        return Err("RAW metadata missing whitelevel".to_string());
+    if black_level_fix_enabled && black_level_fix::is_nikon_z8_or_z9(&clean_model) {
+        let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
+        let _ = black_level_fix::fix_black_level_in_place(&mut data, width, height, bl);
     }
-    let layout = detect_bayer_layout(&raw.camera.cfa)?;
-    let black_f32 = raw.blacklevel.as_bayer_array();
-    let white_f32 = raw.whitelevel.as_bayer_array();
     let black = [
         black_f32[0] as f64,
         black_f32[1] as f64,
@@ -3811,16 +3951,15 @@ fn upload_path_to_gpu_for_develop(
         white_f32[2] as f64,
         white_f32[3] as f64,
     ];
-    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
     let dev_params = RawDevelopParams {
-        cam_to_xyz_norm: raw.cam_to_xyz_normalized(),
-        wb_coeffs: raw.wb_coeffs,
+        cam_to_xyz_norm,
+        wb_coeffs,
         black_bayer: black,
         white_bayer: white,
         crop_rect: crop_area,
         layout,
     };
-    engine.upload_raw_for_develop(data, raw.width, raw.height, dev_params)?;
+    engine.upload_raw_for_develop(&data, width, height, dev_params)?;
     Ok(exif)
 }
 
@@ -3873,6 +4012,7 @@ fn run_stage2_analysis(
     ref_stats: &ReferenceStats,
     params: &FocusParams,
     gpu_engine: Option<&mut FocusGpuEngine>,
+    black_level_fix_enabled: bool,
 ) -> Result<AnalysisMetrics, String> {
     let t0 = Instant::now();
     let rawfile = RawSource::new_from_slice(bytes);
@@ -3882,22 +4022,43 @@ fn run_stage2_analysis(
         .raw_image(&rawfile, &RawDecodeParams::default(), false)
         .map_err(|e| format!("RAW decode failed: {e}"))?;
 
-    let data = match raw.data {
-        RawImageData::Integer(ref buf) => buf,
+    let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
+    let wb_coeffs = raw.wb_coeffs;
+    let width = raw.width;
+    let height = raw.height;
+    let cpp = raw.cpp;
+    let clean_model = raw.camera.clean_model.clone();
+    let layout = detect_bayer_layout(&raw.camera.cfa)?;
+    let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
+    let black_f32 = black_opt.unwrap_or([0.0; 4]);
+    if raw.whitelevel.0.is_empty() {
+        return Err("RAW metadata missing whitelevel".to_string());
+    }
+    let white_f32 = raw.whitelevel.as_bayer_array();
+    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
+
+    let mut data = match raw.data {
+        RawImageData::Integer(buf) => buf,
         RawImageData::Float(_) => {
             return Err("Expected RawImageData::Integer(u16), got Float".to_string());
         }
     };
-    if raw.cpp != 1 {
-        return Err(format!("Expected cpp=1 Bayer data, got cpp={}", raw.cpp));
-    }
-    if raw.whitelevel.0.is_empty() {
-        return Err("RAW metadata missing whitelevel".to_string());
+    if cpp != 1 {
+        return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
 
-    let layout = detect_bayer_layout(&raw.camera.cfa)?;
-    let black_f32 = raw.blacklevel.as_bayer_array();
-    let white_f32 = raw.whitelevel.as_bayer_array();
+    let (black_level_fix, black_level_fix_ms) =
+        if black_level_fix_enabled && black_level_fix::is_nikon_z8_or_z9(&clean_model) {
+            let bl =
+                black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
+            let t_bl = Instant::now();
+            let res = black_level_fix::fix_black_level_in_place(&mut data, width, height, bl);
+            let ms = t_bl.elapsed().as_secs_f64() * 1000.0;
+            (Some(res), Some(ms))
+        } else {
+            (None, None)
+        };
+
     let black = [
         black_f32[0] as f64,
         black_f32[1] as f64,
@@ -3910,8 +4071,7 @@ fn run_stage2_analysis(
         white_f32[2] as f64,
         white_f32[3] as f64,
     ];
-    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
-    let crop_rect = crop_area.unwrap_or((0, 0, raw.width, raw.height));
+    let crop_rect = crop_area.unwrap_or((0, 0, width, height));
 
     // Never pass an AF box when FocusMode::Manual
     let focus_af_box = if exif.focus_mode == FocusMode::Manual {
@@ -3944,9 +4104,9 @@ fn run_stage2_analysis(
 
     let an = if let Some(engine) = gpu_engine {
         match engine.analyze_image_u16(
-            data,
-            raw.width,
-            raw.height,
+            &data,
+            width,
+            height,
             layout,
             black,
             white,
@@ -3961,8 +4121,8 @@ fn run_stage2_analysis(
                 gpu_compute_ms = Some(timing.compute_ms);
                 gpu_upload_ms = Some(timing.upload_ms);
                 engine.set_last_develop_params(RawDevelopParams {
-                    cam_to_xyz_norm: raw.cam_to_xyz_normalized(),
-                    wb_coeffs: raw.wb_coeffs,
+                    cam_to_xyz_norm,
+                    wb_coeffs,
                     black_bayer: black,
                     white_bayer: white,
                     crop_rect: crop_area,
@@ -3971,9 +4131,9 @@ fn run_stage2_analysis(
                 analysis
             }
             Err(_) => focus::analyze_image(
-                data,
-                raw.width,
-                raw.height,
+                &data,
+                width,
+                height,
                 layout,
                 black,
                 white,
@@ -3985,9 +4145,9 @@ fn run_stage2_analysis(
         }
     } else {
         focus::analyze_image(
-            data,
-            raw.width,
-            raw.height,
+            &data,
+            width,
+            height,
             layout,
             black,
             white,
@@ -4049,6 +4209,9 @@ fn run_stage2_analysis(
         gpu_adapter,
         gpu_compute_ms,
         gpu_upload_ms,
+        black_level_fix_enabled,
+        black_level_fix,
+        black_level_fix_ms,
         crop_rect,
         cells,
         heatmap_p50,

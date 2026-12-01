@@ -11,6 +11,7 @@ use rawler::rawsource::RawSource;
 use rawler::RawImageData;
 use rayon::prelude::*;
 
+use rawpicker::black_level_fix::{self, BlackLevelFixResult};
 use rawpicker::focus::{
     analyze_image, compute_reference_stats, parse_groups_tsv, rank_groups, AfBox, BayerLayout,
     FocusAnalysis, FocusParams, GroupFileEntry, GroupFileResult, Order, PairwiseComparisonRow,
@@ -29,6 +30,7 @@ struct CliArgs {
     z_low: Option<f64>,
     sigma_scale: f64,
     gpu: bool,
+    bl_fix: bool,
 }
 
 struct ManifestRow {
@@ -39,7 +41,7 @@ struct ManifestRow {
 
 fn print_usage(program: &str) {
     eprintln!(
-        "Usage: {program} --manifest <manifest.tsv> --out <dir> [--groups <groups.tsv>] [--order L|G] [--gate-k <f64>] [--gate-nmin <u32>] [--force-equalize] [--z-low <f64>] [--sigma-scale <f64>] [--gpu]"
+        "Usage: {program} --manifest <manifest.tsv> --out <dir> [--groups <groups.tsv>] [--order L|G] [--gate-k <f64>] [--gate-nmin <u32>] [--force-equalize] [--z-low <f64>] [--sigma-scale <f64>] [--gpu] [--no-bl-fix]"
     );
 }
 
@@ -66,6 +68,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut z_low: Option<f64> = None;
     let mut sigma_scale: f64 = DEFAULT_SIGMA_SCALE;
     let mut gpu = false;
+    let mut bl_fix = true;
 
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
@@ -163,6 +166,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 .map_err(|_| format!("Invalid --sigma-scale '{v}'"))?;
         } else if arg == "--gpu" {
             gpu = true;
+        } else if arg == "--no-bl-fix" {
+            bl_fix = false;
         } else {
             return Err(format!("Unknown argument '{arg}'"));
         }
@@ -209,6 +214,7 @@ fn parse_args() -> Result<CliArgs, String> {
         z_low,
         sigma_scale,
         gpu,
+        bl_fix,
     })
 }
 
@@ -335,9 +341,14 @@ struct DecodedRaw {
     black: [f64; 4],
     white: [f64; 4],
     crop_area: Option<(usize, usize, usize, usize)>,
+    bl_fix_result: BlackLevelFixResult,
 }
 
-fn decode_raw_for_focus(row: &ManifestRow, manifest_dir: Option<&Path>) -> Result<DecodedRaw, String> {
+fn decode_raw_for_focus(
+    row: &ManifestRow,
+    manifest_dir: Option<&Path>,
+    bl_fix: bool,
+) -> Result<DecodedRaw, String> {
     let direct_path = Path::new(&row.file_path);
     let resolved = if direct_path.exists() {
         direct_path.to_path_buf()
@@ -361,22 +372,36 @@ fn decode_raw_for_focus(row: &ManifestRow, manifest_dir: Option<&Path>) -> Resul
         .raw_image(&rawfile, &RawDecodeParams::default(), false)
         .map_err(|e| format!("RAW decode failed: {e}"))?;
 
-    let data = match raw.data {
+    let width = raw.width;
+    let height = raw.height;
+    let cpp = raw.cpp;
+    let clean_model = raw.camera.clean_model.clone();
+    let layout = detect_bayer_layout(&raw.camera.cfa)?;
+    let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
+    let black_f32 = black_opt.unwrap_or([0.0; 4]);
+    if raw.whitelevel.0.is_empty() {
+        return Err("RAW metadata missing whitelevel".to_string());
+    }
+    let white_f32 = raw.whitelevel.as_bayer_array();
+    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
+
+    let mut data = match raw.data {
         RawImageData::Integer(buf) => buf,
         RawImageData::Float(_) => {
             return Err("Expected RawImageData::Integer(u16), got Float".to_string());
         }
     };
-    if raw.cpp != 1 {
-        return Err(format!("Expected cpp=1 Bayer data, got cpp={}", raw.cpp));
-    }
-    if raw.whitelevel.0.is_empty() {
-        return Err("RAW metadata missing whitelevel".to_string());
+    if cpp != 1 {
+        return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
 
-    let layout = detect_bayer_layout(&raw.camera.cfa)?;
-    let black_f32 = raw.blacklevel.as_bayer_array();
-    let white_f32 = raw.whitelevel.as_bayer_array();
+    let bl_fix_result = if bl_fix && black_level_fix::is_nikon_z8_or_z9(&clean_model) {
+        let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
+        black_level_fix::fix_black_level_in_place(&mut data, width, height, bl)
+    } else {
+        BlackLevelFixResult::default()
+    };
+
     let black = [
         black_f32[0] as f64,
         black_f32[1] as f64,
@@ -389,16 +414,16 @@ fn decode_raw_for_focus(row: &ManifestRow, manifest_dir: Option<&Path>) -> Resul
         white_f32[2] as f64,
         white_f32[3] as f64,
     ];
-    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
 
     Ok(DecodedRaw {
         data,
-        width: raw.width,
-        height: raw.height,
+        width,
+        height,
         layout,
         black,
         white,
         crop_area,
+        bl_fix_result,
     })
 }
 
@@ -407,9 +432,10 @@ fn process_one_file(
     manifest_dir: Option<&Path>,
     ref_stats: &ReferenceStats,
     params: &FocusParams,
-) -> Result<FocusAnalysis, String> {
-    let raw = decode_raw_for_focus(row, manifest_dir)?;
-    analyze_image(
+    bl_fix: bool,
+) -> Result<(FocusAnalysis, BlackLevelFixResult), String> {
+    let raw = decode_raw_for_focus(row, manifest_dir, bl_fix)?;
+    let an = analyze_image(
         &raw.data,
         raw.width,
         raw.height,
@@ -420,7 +446,8 @@ fn process_one_file(
         row.af_box,
         ref_stats,
         params,
-    )
+    )?;
+    Ok((an, raw.bl_fix_result))
 }
 
 fn process_one_file_gpu(
@@ -429,9 +456,10 @@ fn process_one_file_gpu(
     manifest_dir: Option<&Path>,
     ref_stats: &ReferenceStats,
     params: &FocusParams,
-) -> Result<(FocusAnalysis, FocusGpuTiming), String> {
-    let raw = decode_raw_for_focus(row, manifest_dir)?;
-    gpu_engine.analyze_image_u16(
+    bl_fix: bool,
+) -> Result<(FocusAnalysis, FocusGpuTiming, BlackLevelFixResult), String> {
+    let raw = decode_raw_for_focus(row, manifest_dir, bl_fix)?;
+    let (an, timing) = gpu_engine.analyze_image_u16(
         &raw.data,
         raw.width,
         raw.height,
@@ -442,7 +470,8 @@ fn process_one_file_gpu(
         row.af_box,
         ref_stats,
         params,
-    )
+    )?;
+    Ok((an, timing, raw.bl_fix_result))
 }
 
 fn fmt_opt_f64(v: Option<f64>, prec: usize) -> String {
@@ -572,6 +601,7 @@ fn write_params_txt(
         })
         .and_then(|_| writeln!(w, "{z_low_line}"))
         .and_then(|_| writeln!(w, "sigma_scale={:.4}", cli.sigma_scale))
+        .and_then(|_| writeln!(w, "black_level_fix={}", if cli.bl_fix { "on" } else { "off" }))
         .and_then(|_| writeln!(w, "{groups_line}"))
         .and_then(|_| writeln!(w, "default_order={}", params.default_order.label()))
         .and_then(|_| writeln!(w, "alt_order={}", params.default_order.other().label()))
@@ -866,7 +896,7 @@ fn run() -> Result<(), String> {
     write_params_txt(&cli.out_dir.join("params.txt"), &params, &ref_stats, &cli)?;
 
     let total = rows.len();
-    let results: Vec<Result<FocusAnalysis, String>> = if cli.gpu {
+    let results: Vec<Result<(FocusAnalysis, BlackLevelFixResult), String>> = if cli.gpu {
         let mut gpu_engine =
             FocusGpuEngine::new().map_err(|e| format!("GPU engine init failed: {e}"))?;
         println!("GPU adapter: {}", gpu_engine.adapter_info());
@@ -874,10 +904,17 @@ fn run() -> Result<(), String> {
         for (i, row) in rows.iter().enumerate() {
             let idx = i + 1;
             let t0 = Instant::now();
-            let res = process_one_file_gpu(&mut gpu_engine, row, manifest_dir, &ref_stats, &params);
+            let res = process_one_file_gpu(
+                &mut gpu_engine,
+                row,
+                manifest_dir,
+                &ref_stats,
+                &params,
+                cli.bl_fix,
+            );
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             match res {
-                Ok((an, timing)) => {
+                Ok((an, timing, bl_res)) => {
                     let clamped_note = if an.af[cli.order.idx()].aggregate.se_cov_clamped {
                         " [se_cov clamped]"
                     } else {
@@ -892,7 +929,7 @@ fn run() -> Result<(), String> {
                         timing.noise_fit_ms,
                         timing.finalize_ms
                     );
-                    out.push(Ok(an));
+                    out.push(Ok((an, bl_res)));
                 }
                 Err(err) => {
                     println!("[{idx}/{total}] {}: ERR ({err}) ({ms:.1} ms)", row.file_path);
@@ -906,11 +943,11 @@ fn run() -> Result<(), String> {
         rows.par_iter()
             .map(|row| {
                 let t0 = Instant::now();
-                let res = process_one_file(row, manifest_dir, &ref_stats, &params);
+                let res = process_one_file(row, manifest_dir, &ref_stats, &params, cli.bl_fix);
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let idx = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 match &res {
-                    Ok(an) => {
+                    Ok((an, _)) => {
                         let clamped_note = if an.af[cli.order.idx()].aggregate.se_cov_clamped {
                             " [se_cov clamped]"
                         } else {
@@ -931,7 +968,7 @@ fn run() -> Result<(), String> {
     let mut n_err = 0usize;
     for (row, res) in rows.iter().zip(results.iter()) {
         match res {
-            Ok(an) => {
+            Ok((an, _)) => {
                 n_ok += 1;
                 let stem = Path::new(&row.file_path)
                     .file_stem()
@@ -945,8 +982,10 @@ fn run() -> Result<(), String> {
     }
 
     let file_names: Vec<String> = rows.iter().map(|r| r.file_path.clone()).collect();
-    let opt_refs: Vec<Option<&FocusAnalysis>> =
-        results.iter().map(|r| r.as_ref().ok()).collect();
+    let opt_refs: Vec<Option<&FocusAnalysis>> = results
+        .iter()
+        .map(|r| r.as_ref().ok().map(|(an, _)| an))
+        .collect();
     let grp_main = rank_groups(
         &file_names,
         &opt_refs,
@@ -1042,6 +1081,9 @@ fn run() -> Result<(), String> {
             "af_z_k1",
             "low_snr",
             "af_clipped_warn",
+            "bl_fix_applied",
+            "bl_fix_pixels",
+            "bl_fix_thresholds",
         ]
         .iter()
         .map(|s| (*s).to_string()),
@@ -1052,7 +1094,7 @@ fn run() -> Result<(), String> {
     for (idx, (row, res)) in rows.iter().zip(results.iter()).enumerate() {
         let mut cols = row.raw_fields.clone();
         match res {
-            Ok(an) => {
+            Ok((an, bl_res)) => {
                 cols.push("ok".to_string());
                 cols.push(an.noise_fit.kind.label().to_string());
                 cols.push(format!("{:.6}", an.noise_fit.a));
@@ -1071,6 +1113,15 @@ fn run() -> Result<(), String> {
                     cli.order.other(),
                 ));
                 cols.extend(format_v11_cols(Some(an), &grp_main.files[idx], cli.order));
+                cols.push(bl_res.applied.to_string());
+                cols.push(bl_res.pixels_fixed.to_string());
+                cols.push(format!(
+                    "{},{},{},{}",
+                    bl_res.thresholds[0],
+                    bl_res.thresholds[1],
+                    bl_res.thresholds[2],
+                    bl_res.thresholds[3]
+                ));
             }
             Err(err) => {
                 let sanitized = err.replace(['\t', '\n', '\r'], " ");
@@ -1083,6 +1134,9 @@ fn run() -> Result<(), String> {
                     cli.order.other(),
                 ));
                 cols.extend(format_v11_cols(None, &grp_main.files[idx], cli.order));
+                cols.push("NA".to_string());
+                cols.push("NA".to_string());
+                cols.push("NA".to_string());
             }
         }
         writeln!(sw, "{}", cols.join("\t"))

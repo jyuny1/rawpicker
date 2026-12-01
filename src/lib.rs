@@ -1,6 +1,7 @@
 //! Pure-CPU reference implementation of the v1 Bayer green-channel sharpness
 //! pipeline and synthetic validation harness.
 
+pub mod black_level_fix;
 pub mod color;
 pub mod dcp;
 pub mod focus;
