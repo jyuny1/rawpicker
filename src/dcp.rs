@@ -961,8 +961,8 @@ pub fn find_nikon_z8_dcp(
     if let Some(name_raw) = picture_control_name {
         let trimmed = name_raw.trim();
         if !trimmed.is_empty() {
-            let custom_target = if trimmed.len() >= 4
-                && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".dcp")
+            let custom_target = if trimmed.as_bytes().len() >= 4
+                && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".dcp")
             {
                 trimmed.to_string()
             } else {

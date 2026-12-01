@@ -690,15 +690,18 @@ fn rgb_to_hsv(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn hsv_to_rgb(hsv: vec3<f32>) -> vec3<f32> {
-    let h = hsv.x;
+    var hw = hsv.x - 6.0 * floor(hsv.x / 6.0);
+    if (hw >= 6.0 || hw < 0.0) {
+        hw = 0.0;
+    }
     let s = hsv.y;
     let v = hsv.z;
     if (s <= 0.0) {
         return vec3<f32>(v, v, v);
     }
-    let hf = floor(h);
-    let sector = u32(clamp(hf, 0.0, 5.0));
-    let f = h - hf;
+    let hf = floor(hw);
+    let sector = u32(hf) % 6u;
+    let f = hw - hf;
     let p = v * (1.0 - s);
     let q = v * (1.0 - s * f);
     let t = v * (1.0 - s * (1.0 - f));
@@ -874,6 +877,9 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             var h_out = h + delta_hsv.x / 60.0;
             h_out = h_out - 6.0 * floor(h_out / 6.0);
+            if (h_out >= 6.0 || h_out < 0.0) {
+                h_out = 0.0;
+            }
             let s_out = clamp(s * delta_hsv.y, 0.0, 1.0);
             let v_out = clamp(v * delta_hsv.z, 0.0, 1.0);
 

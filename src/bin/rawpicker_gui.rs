@@ -3039,7 +3039,15 @@ fn worker_loop(
                     ) {
                         Ok(metrics) => {
                             let used_gpu = metrics.used_gpu;
-                            if used_gpu && latest_job_id.load(Ordering::Relaxed) == job_id {
+                            if used_gpu {
+                                resident_photo = Some((path.clone(), exif.clone(), active_dcp));
+                            } else {
+                                resident_photo = None;
+                            }
+                            if latest_job_id.load(Ordering::Relaxed) != job_id {
+                                continue;
+                            }
+                            if used_gpu {
                                 if let Some(ref mut engine) = gpu_engine {
                                     if let Ok(dev_out) = engine.develop_resident_raw(
                                         exposure_ev,
@@ -3047,8 +3055,6 @@ fn worker_loop(
                                         show_clip,
                                         use_dcp,
                                     ) {
-                                        resident_photo =
-                                            Some((path.clone(), exif.clone(), active_dcp));
                                         if latest_job_id.load(Ordering::Relaxed) == job_id {
                                             let raw_image =
                                                 build_raw_display_image(&dev_out, exif.orientation);
@@ -3087,10 +3093,8 @@ fn worker_loop(
                             }
 
                             // CPU fallback or GPU develop failed: decode embedded JPEG + report analysis
-                            if !used_gpu {
-                                resident_photo = None;
-                            } else {
-                                resident_photo = Some((path.clone(), exif.clone(), active_dcp));
+                            if latest_job_id.load(Ordering::Relaxed) != job_id {
+                                continue;
                             }
                             if decode_and_send_embedded_jpeg(
                                 job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
@@ -3107,6 +3111,9 @@ fn worker_loop(
                         }
                         Err(e) => {
                             resident_photo = None;
+                            if latest_job_id.load(Ordering::Relaxed) != job_id {
+                                continue;
+                            }
                             if decode_and_send_embedded_jpeg(
                                 job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
                             ) {
