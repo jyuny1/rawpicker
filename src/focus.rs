@@ -3185,7 +3185,9 @@ pub fn rank_groups(
 
             let is_common = |k: usize| -> bool {
                 member_indices.iter().all(|&idx| {
-                    let an = analyses[idx].expect("validated Some(an)");
+                    let Some(an) = analyses[idx] else {
+                        return false;
+                    };
                     let Some(rect) = an.af[o].af_cell_rect else {
                         return false;
                     };
@@ -3220,23 +3222,27 @@ pub fn rank_groups(
                 break;
             };
 
-            struct MemberEval {
+            struct DetectedEval {
                 file_idx: usize,
-                ln_r: Option<f64>,
-                se_indep: Option<f64>,
-                se_cov: Option<f64>,
-                sigma_jk: Option<f64>,
-                se_tot: Option<f64>,
+                ln_r: f64,
+                se_indep: f64,
+                se_cov: f64,
+                sigma_jk: f64,
+                se_tot: f64,
                 p75_ln_r: Option<f64>,
-                detected: bool,
             }
 
-            let mut evals: Vec<MemberEval> = Vec::with_capacity(member_indices.len());
+            let mut detected_evals: Vec<DetectedEval> = Vec::with_capacity(member_indices.len());
+            let mut not_detected_evals: Vec<(usize, Option<f64>)> = Vec::new();
             let mut removed_jk: Vec<usize> = Vec::new();
 
             for &idx in &member_indices {
-                let an = analyses[idx].expect("validated Some(an)");
-                let rect = an.af[o].af_cell_rect.expect("validated rect in is_common");
+                let Some(an) = analyses[idx] else {
+                    continue;
+                };
+                let Some(rect) = an.af[o].af_cell_rect else {
+                    continue;
+                };
                 let x1 = rect.x.saturating_add(rect.w).min(an.grid_w);
                 let y1 = rect.y.saturating_add(rect.h).min(an.grid_h);
 
@@ -3302,27 +3308,17 @@ pub fn rank_groups(
                         continue;
                     };
                     let se_tot = se_tot_photo(se_cov, sjk);
-                    evals.push(MemberEval {
+                    detected_evals.push(DetectedEval {
                         file_idx: idx,
-                        ln_r: Some(ln_r),
-                        se_indep: Some(se_indep),
-                        se_cov: Some(se_cov),
-                        sigma_jk: Some(sjk),
-                        se_tot: Some(se_tot),
+                        ln_r,
+                        se_indep,
+                        se_cov,
+                        sigma_jk: sjk,
+                        se_tot,
                         p75_ln_r: af_p75,
-                        detected: true,
                     });
                 } else {
-                    evals.push(MemberEval {
-                        file_idx: idx,
-                        ln_r: None,
-                        se_indep: None,
-                        se_cov: None,
-                        sigma_jk: None,
-                        se_tot: None,
-                        p75_ln_r: af_p75,
-                        detected: false,
-                    });
+                    not_detected_evals.push((idx, af_p75));
                 }
             }
 
@@ -3334,20 +3330,11 @@ pub fn rank_groups(
                 continue;
             }
 
-            let mut detected_evals: Vec<&MemberEval> =
-                evals.iter().filter(|e| e.detected).collect();
-            let not_detected_evals: Vec<&MemberEval> =
-                evals.iter().filter(|e| !e.detected).collect();
-
-            detected_evals.sort_by(|a, b| {
-                b.ln_r
-                    .expect("detected")
-                    .total_cmp(&a.ln_r.expect("detected"))
-            });
+            detected_evals.sort_by(|a, b| b.ln_r.total_cmp(&a.ln_r));
 
             let tie_items: Vec<(f64, f64)> = detected_evals
                 .iter()
-                .map(|e| (e.ln_r.expect("detected"), e.se_tot.expect("detected")))
+                .map(|e| (e.ln_r, e.se_tot))
                 .collect();
             let tie_groups = assign_tie_groups_with_scale(&tie_items, sigma_scale);
             let max_group = tie_groups.iter().copied().max().unwrap_or(0);
@@ -3357,11 +3344,11 @@ pub fn rank_groups(
                 let res = &mut file_results[ev.file_idx];
                 res.common_pair = Some(kc);
                 res.state = RegionState::Detected;
-                res.common_ln_r = ev.ln_r;
-                res.common_se_indep = ev.se_indep;
-                res.common_se_cov = ev.se_cov;
-                res.common_sigma_jk = ev.sigma_jk;
-                res.common_se_tot = ev.se_tot;
+                res.common_ln_r = Some(ev.ln_r);
+                res.common_se_indep = Some(ev.se_indep);
+                res.common_se_cov = Some(ev.se_cov);
+                res.common_sigma_jk = Some(ev.sigma_jk);
+                res.common_se_tot = Some(ev.se_tot);
                 res.common_p75_ln_r = ev.p75_ln_r;
                 res.rank = Some(rank_idx + 1);
                 res.tie_group = Some(tg);
@@ -3371,8 +3358,8 @@ pub fn rank_groups(
 
             let lowest_rank = detected_evals.len() + 1;
             let nd_tie_group = max_group + 1;
-            for ev in &not_detected_evals {
-                let res = &mut file_results[ev.file_idx];
+            for &(file_idx, p75_ln_r) in &not_detected_evals {
+                let res = &mut file_results[file_idx];
                 res.common_pair = Some(kc);
                 res.state = RegionState::NotDetected;
                 res.common_ln_r = None;
@@ -3380,7 +3367,7 @@ pub fn rank_groups(
                 res.common_se_cov = None;
                 res.common_sigma_jk = None;
                 res.common_se_tot = None;
-                res.common_p75_ln_r = ev.p75_ln_r;
+                res.common_p75_ln_r = p75_ln_r;
                 res.rank = Some(lowest_rank);
                 res.tie_group = Some(nd_tie_group);
                 res.grp_tie_label = Some("not detected (provisional)".to_string());
