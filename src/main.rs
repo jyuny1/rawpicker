@@ -13,6 +13,7 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::JpegDecoder;
 
 mod gpu;
+mod tiles;
 
 #[derive(Debug, Clone, Copy)]
 struct Roi {
@@ -25,6 +26,8 @@ struct Roi {
 struct CliArgs {
     path: String,
     roi: Option<Roi>,
+    tiles_out: Option<String>,
+    no_gpu: bool,
 }
 
 struct StepTiming {
@@ -62,9 +65,11 @@ struct ClippingStats {
 }
 
 fn print_usage(program: &str) {
-    eprintln!("Usage: {program} <nef_path> [--roi x,y,w,h]");
-    eprintln!("  <nef_path>       Path to a Nikon NEF (or supported RAW) file");
-    eprintln!("  --roi x,y,w,h    Optional focus ROI (defaults to center 418x418)");
+    eprintln!("Usage: {program} <nef_path> [--roi x,y,w,h] [--tiles-out <path>] [--no-gpu]");
+    eprintln!("  <nef_path>           Path to a Nikon NEF (or supported RAW) file");
+    eprintln!("  --roi x,y,w,h        Optional focus ROI (defaults to center 418x418)");
+    eprintln!("  --tiles-out <path>   Optional CSV output path for per-tile Bayer stats");
+    eprintln!("  --no-gpu             Skip Step 6 (GPU benchmark)");
 }
 
 fn parse_roi(spec: &str) -> Result<Roi, String> {
@@ -93,6 +98,8 @@ fn parse_args() -> Result<CliArgs, String> {
 
     let mut path: Option<String> = None;
     let mut roi: Option<Roi> = None;
+    let mut tiles_out: Option<String> = None;
+    let mut no_gpu = false;
 
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
@@ -105,6 +112,21 @@ fn parse_args() -> Result<CliArgs, String> {
             roi = Some(parse_roi(&val)?);
         } else if let Some(val) = arg.strip_prefix("--roi=") {
             roi = Some(parse_roi(val)?);
+        } else if arg == "--tiles-out" {
+            let val = args
+                .next()
+                .ok_or_else(|| "Missing value after --tiles-out".to_string())?;
+            if val.trim().is_empty() {
+                return Err("Invalid --tiles-out: path cannot be empty".to_string());
+            }
+            tiles_out = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--tiles-out=") {
+            if val.trim().is_empty() {
+                return Err("Invalid --tiles-out: path cannot be empty".to_string());
+            }
+            tiles_out = Some(val.to_string());
+        } else if arg == "--no-gpu" {
+            no_gpu = true;
         } else if arg.starts_with('-') {
             return Err(format!("Unknown option '{arg}'"));
         } else if path.is_none() {
@@ -122,7 +144,12 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     };
 
-    Ok(CliArgs { path, roi })
+    Ok(CliArgs {
+        path,
+        roi,
+        tiles_out,
+        no_gpu,
+    })
 }
 
 fn extract_largest_embedded_jpeg(bytes: &[u8]) -> Option<&[u8]> {
@@ -738,90 +765,121 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // 2f. wgpu GPU Compute Benchmark
     let cpu_compute_total_ms = demosaic_ms + sharp_ms + clip_ms;
-    let gpu_cfg = gpu::GpuBenchConfig {
-        width: raw.width,
-        height: raw.height,
-        r_pos: layout.r_pos,
-        g1_pos: layout.g1_pos,
-        g2_pos: layout.g2_pos,
-        b_pos: layout.b_pos,
-        black_bayer,
-        white_level,
-        wb_coeffs: raw.wb_coeffs,
-        peaking_threshold: peaking_thresh,
-        clip_threshold: clip_thresh as u32,
-        roi_x: roi.x,
-        roi_y: roi.y,
-        roi_w: roi.w,
-        roi_h: roi.h,
+    let gpu_result = if cli.no_gpu {
+        println!("[Step 6] wgpu GPU Compute Benchmark: skipped (--no-gpu)");
+        None
+    } else {
+        let gpu_cfg = gpu::GpuBenchConfig {
+            width: raw.width,
+            height: raw.height,
+            r_pos: layout.r_pos,
+            g1_pos: layout.g1_pos,
+            g2_pos: layout.g2_pos,
+            b_pos: layout.b_pos,
+            black_bayer,
+            white_level,
+            wb_coeffs: raw.wb_coeffs,
+            peaking_threshold: peaking_thresh,
+            clip_threshold: clip_thresh as u32,
+            roi_x: roi.x,
+            roi_y: roi.y,
+            roi_w: roi.w,
+            roi_h: roi.h,
+        };
+
+        println!("[Step 6] wgpu GPU Compute Benchmark:");
+        match gpu::run_gpu_benchmark(data, &gpu_cfg) {
+            Ok(res) => {
+                println!(
+                    "  Selected   : {} ({}, {})",
+                    res.adapter_name, res.adapter_backend, res.adapter_device_type
+                );
+                println!(
+                    "  Output     : {}x{} RGBA8 ({:.2} MB, checksum={})",
+                    res.out_width,
+                    res.out_height,
+                    (res.out_width * res.out_height * 4) as f64 / (1024.0 * 1024.0),
+                    res.output_checksum
+                );
+                println!(
+                    "  Timings    : init={:.2} ms, upload={:.2} ms, cold={:.2} ms, warm(avg5)={:.2} ms",
+                    res.init_ms, res.upload_ms, res.dispatch_cold_ms, res.dispatch_warm_ms
+                );
+                println!(
+                    "  Readback   : stats(32B)={:.2} ms, full({:.2} MB)={:.2} ms",
+                    res.stats_readback_ms,
+                    (res.out_width * res.out_height * 4) as f64 / (1024.0 * 1024.0),
+                    res.full_readback_ms
+                );
+                let gpu_roi_mean = if res.roi_count > 0 {
+                    res.roi_sum as f64 / res.roi_count as f64
+                } else {
+                    0.0
+                };
+                println!(
+                    "  GPU Stats  : peaking_cells={}, clipped(R/G/B)={}/{}/{}, ROI(samples={}, mean={:.2}, max={})",
+                    res.peaking_count,
+                    res.clipped_r,
+                    res.clipped_g,
+                    res.clipped_b,
+                    res.roi_count,
+                    gpu_roi_mean,
+                    res.roi_max
+                );
+                timings.push(StepTiming {
+                    name: "GPU init",
+                    ms: res.init_ms,
+                });
+                timings.push(StepTiming {
+                    name: "GPU upload",
+                    ms: res.upload_ms,
+                });
+                timings.push(StepTiming {
+                    name: "GPU compute (cold)",
+                    ms: res.dispatch_cold_ms,
+                });
+                timings.push(StepTiming {
+                    name: "GPU compute (warm avg5)",
+                    ms: res.dispatch_warm_ms,
+                });
+                timings.push(StepTiming {
+                    name: "GPU stats readback (32B)",
+                    ms: res.stats_readback_ms,
+                });
+                Some(res)
+            }
+            Err(err) => {
+                println!("  GPU benchmark unavailable/failed: {err}");
+                None
+            }
+        }
     };
 
-    println!("[Step 6] wgpu GPU Compute Benchmark:");
-    let gpu_result = match gpu::run_gpu_benchmark(data, &gpu_cfg) {
-        Ok(res) => {
-            println!(
-                "  Selected   : {} ({}, {})",
-                res.adapter_name, res.adapter_backend, res.adapter_device_type
-            );
-            println!(
-                "  Output     : {}x{} RGBA8 ({:.2} MB, checksum={})",
-                res.out_width,
-                res.out_height,
-                (res.out_width * res.out_height * 4) as f64 / (1024.0 * 1024.0),
-                res.output_checksum
-            );
-            println!(
-                "  Timings    : init={:.2} ms, upload={:.2} ms, cold={:.2} ms, warm(avg5)={:.2} ms",
-                res.init_ms, res.upload_ms, res.dispatch_cold_ms, res.dispatch_warm_ms
-            );
-            println!(
-                "  Readback   : stats(32B)={:.2} ms, full({:.2} MB)={:.2} ms",
-                res.stats_readback_ms,
-                (res.out_width * res.out_height * 4) as f64 / (1024.0 * 1024.0),
-                res.full_readback_ms
-            );
-            let gpu_roi_mean = if res.roi_count > 0 {
-                res.roi_sum as f64 / res.roi_count as f64
-            } else {
-                0.0
-            };
-            println!(
-                "  GPU Stats  : peaking_cells={}, clipped(R/G/B)={}/{}/{}, ROI(samples={}, mean={:.2}, max={})",
-                res.peaking_count,
-                res.clipped_r,
-                res.clipped_g,
-                res.clipped_b,
-                res.roi_count,
-                gpu_roi_mean,
-                res.roi_max
-            );
-            timings.push(StepTiming {
-                name: "GPU init",
-                ms: res.init_ms,
-            });
-            timings.push(StepTiming {
-                name: "GPU upload",
-                ms: res.upload_ms,
-            });
-            timings.push(StepTiming {
-                name: "GPU compute (cold)",
-                ms: res.dispatch_cold_ms,
-            });
-            timings.push(StepTiming {
-                name: "GPU compute (warm avg5)",
-                ms: res.dispatch_warm_ms,
-            });
-            timings.push(StepTiming {
-                name: "GPU stats readback (32B)",
-                ms: res.stats_readback_ms,
-            });
-            Some(res)
-        }
-        Err(err) => {
-            println!("  GPU benchmark unavailable/failed: {err}");
-            None
-        }
-    };
+    // 2g. Per-tile analysis CSV export
+    if let Some(ref tiles_out) = cli.tiles_out {
+        let t0 = Instant::now();
+        let tile_cfg = tiles::TileConfig {
+            width: raw.width,
+            height: raw.height,
+            g1_pos: layout.g1_pos,
+            g2_pos: layout.g2_pos,
+            black_g,
+            clip_thresh,
+        };
+        let tile_stats = tiles::compute_tile_stats(data, &tile_cfg)?;
+        tiles::write_tiles_csv(Path::new(tiles_out), &tile_stats)?;
+        let tiles_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[Step 7] Tile export: {} tiles -> {} in {:.2} ms",
+            tile_stats.len(),
+            tiles_out,
+            tiles_ms
+        );
+        timings.push(StepTiming {
+            name: "Tile export",
+            ms: tiles_ms,
+        });
+    }
 
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     println!();
@@ -890,6 +948,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!(
             "{:<42} | {:>10.2} | {:>12}",
             "GPU full RGBA8 readback (staging copy)", res.full_readback_ms, "-"
+        );
+    } else if cli.no_gpu {
+        println!(
+            "{:<42} | {:>10} | {:>12}",
+            "GPU (wgpu)", "skipped", "-"
         );
     } else {
         println!(
