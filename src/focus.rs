@@ -3374,17 +3374,22 @@ pub fn rank_groups(
                 res.rank_reason = None;
             }
 
-            let mut ordered: Vec<&MemberEval> = Vec::with_capacity(evals.len());
-            ordered.extend(detected_evals.iter().copied());
-            ordered.extend(not_detected_evals.iter().copied());
+            let mut ordered: Vec<(usize, Option<f64>, Option<f64>)> =
+                Vec::with_capacity(detected_evals.len() + not_detected_evals.len());
+            for e in &detected_evals {
+                ordered.push((e.file_idx, Some(e.ln_r), Some(e.se_tot)));
+            }
+            for &(file_idx, _) in &not_detected_evals {
+                ordered.push((file_idx, None, None));
+            }
 
             for a in 0..ordered.len() {
                 for b in (a + 1)..ordered.len() {
-                    let ea = ordered[a];
-                    let eb = ordered[b];
-                    let fa = file_basename(&file_names[ea.file_idx]).to_string();
-                    let fb = file_basename(&file_names[eb.file_idx]).to_string();
-                    match (ea.ln_r, ea.se_tot, eb.ln_r, eb.se_tot) {
+                    let (file_idx_a, ln_r_a, se_tot_a) = ordered[a];
+                    let (file_idx_b, ln_r_b, se_tot_b) = ordered[b];
+                    let fa = file_basename(&file_names[file_idx_a]).to_string();
+                    let fb = file_basename(&file_names[file_idx_b]).to_string();
+                    match (ln_r_a, se_tot_a, ln_r_b, se_tot_b) {
                         (Some(la), Some(sa), Some(lb), Some(sb)) => {
                             let se_pair = se_tot_pair(sa, sb, sigma_scale);
                             let label = pairwise_label_provisional(la, lb, se_pair).to_string();
@@ -3404,8 +3409,8 @@ pub fn rank_groups(
                                 group: group_key.clone(),
                                 file_i: fa,
                                 file_j: fb,
-                                ln_r_i: ea.ln_r,
-                                ln_r_j: eb.ln_r,
+                                ln_r_i: ln_r_a,
+                                ln_r_j: ln_r_b,
                                 dln_r: None,
                                 se_tot_pair: None,
                                 label: "not detected (provisional)".to_string(),
