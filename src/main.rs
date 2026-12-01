@@ -522,11 +522,11 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let make = meta
         .as_ref()
-        .and_then(|m| m.exif.make.as_deref())
+        .map(|m| m.make.as_str())
         .unwrap_or("Unknown");
     let model = meta
         .as_ref()
-        .and_then(|m| m.exif.model.as_deref())
+        .map(|m| m.model.as_str())
         .unwrap_or("Unknown");
     println!(
         "[Step 2] Decoder init: format={:?}, make='{}', model='{}' in {:.2} ms",
@@ -573,7 +573,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("[Step 4] Full RAW decode in {:.2} ms:", raw_decode_ms);
     println!("  Camera     : {} {} (clean: {} {})", raw.make, raw.model, raw.clean_make, raw.clean_model);
     println!("  Dimensions : {} x {} (cpp={})", raw.width, raw.height, raw.cpp);
-    println!("  CFA        : {}", raw.cfa);
+    println!("  CFA        : {}", raw.camera.cfa);
     println!("  Whitelevel : {:?}", raw.whitelevel);
     println!("  Blacklevel : {:?}", raw.blacklevel);
     println!("  WB coeffs  : {:?}", raw.wb_coeffs);
@@ -610,7 +610,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    let layout = detect_bayer_layout(&raw.cfa)?;
+    let layout = detect_bayer_layout(&raw.camera.cfa)?;
     let black_bayer = raw.blacklevel.as_bayer_array();
     let white_level = raw.whitelevel.0.first().copied().unwrap_or(16383).max(1);
 
