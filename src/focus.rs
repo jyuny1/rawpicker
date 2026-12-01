@@ -225,10 +225,16 @@ pub type CropRect = (usize, usize, usize, usize);
 pub type AfBoxInput = AfBox;
 
 /// Per-cell (`32x32` half-res) Order G accumulators exported from GPU reduction.
+///
+/// On the GPU path, `clumps` and `textured` intentionally approximate 8-connected edge
+/// clumps using per-cell `edge_px` rather than performing a 45 MB flag readback plus an
+/// 11.4M-pixel CPU BFS, because `textured` is purely informational and does not affect
+/// `lnR`, `SE`, `in_focus`, `af_p75_lnR`, or ranking.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpuCellAccum {
     pub n_r: u32,
     pub clip_px: u32,
+    /// Per-cell edge pixel count used to approximate 8-connected `clumps` on the GPU path.
     pub edge_px: u32,
     pub s_g_b0: f64,
     pub s_g_half: f64,
@@ -3226,6 +3232,11 @@ fn finalize_order_cell(
 }
 
 /// Finalize Order G `FocusAnalysis` on CPU from GPU-reduced per-cell accumulators.
+///
+/// Note: `clumps` and `textured` intentionally approximate 8-connected edge clumps using
+/// per-cell `edge_px` (`textured = gc.edge_px >= params.gate_n_min`). This avoids a 45 MB
+/// flag readback and 11.4M-pixel CPU BFS, and is safe because `textured` is purely
+/// informational and does not affect `lnR`, `SE`, `in_focus`, `af_p75_lnR`, or ranking.
 pub fn finalize_gpu_order_g_analysis(
     width: usize,
     height: usize,
@@ -3258,8 +3269,11 @@ pub fn finalize_gpu_order_g_analysis(
         let gc = gpu_cells.get(cell_idx).copied().unwrap_or_default();
         let n_r = gc.n_r as usize;
         let clip_px = gc.clip_px as usize;
+        // Intentional GPU approximation: use per-cell `edge_px` in place of 8-connected
+        // CPU BFS clumps (avoids 45 MB readback + 11.4M-px BFS; `textured` is purely
+        // informational and does not affect lnR, SE, in_focus, af_p75_lnR, or ranking).
         let clumps = gc.edge_px;
-        let textured = clumps >= params.gate_n_min;
+        let textured = gc.edge_px >= params.gate_n_min;
 
         let mut bands = [[BandCellStats::default(); 3]; 2];
         let mut ratios = [[RatioStats::default(); 2]; 2];

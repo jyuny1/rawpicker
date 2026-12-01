@@ -194,6 +194,9 @@ fn parse_args() -> Result<CliArgs, String> {
     if gpu && !order_set {
         order = Order::G;
     }
+    if gpu && order != Order::G {
+        return Err("--gpu supports only --order G".to_string());
+    }
 
     Ok(CliArgs {
         manifest,
