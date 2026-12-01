@@ -3,5 +3,6 @@
 
 pub mod focus;
 pub mod focus_synth;
+pub mod nikon_af;
 pub mod sharpness;
 pub mod synth;
