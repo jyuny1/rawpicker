@@ -573,3 +573,108 @@ fn cs_cell_reduce(
         );
     }
 }
+
+struct DevelopParams {
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+
+    crop_x: u32,
+    crop_y: u32,
+    r_pos: u32,
+    g1_pos: u32,
+
+    g2_pos: u32,
+    b_pos: u32,
+    oetf_mode: u32,
+    show_clip: u32,
+
+    black_r: f32,
+    black_g1: f32,
+    black_g2: f32,
+    black_b: f32,
+
+    inv_range_r: f32,
+    inv_range_g: f32,
+    inv_range_b: f32,
+    exposure_scale: f32,
+
+    wb_r: f32,
+    wb_g: f32,
+    wb_b: f32,
+    clip_thresh: f32,
+
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>
+};
+
+@group(0) @binding(0) var<uniform> dev_params: DevelopParams;
+@group(0) @binding(1) var<storage, read> dev_raw_packed: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dev_rgba: array<u32>;
+
+fn read_dev_raw(x: u32, y: u32) -> u32 {
+    let idx = y * dev_params.width + x;
+    let word = dev_raw_packed[idx >> 1u];
+    let shift = (idx & 1u) * 16u;
+    return (word >> shift) & 0xFFFFu;
+}
+
+fn oetf_encode(x: f32, mode: u32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    if (mode == 1u) {
+        return select(0.0, pow(c, 256.0 / 563.0), c > 0.0);
+    }
+    if (c <= 0.0031308) {
+        return 12.92 * c;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ox = gid.x;
+    let oy = gid.y;
+    if (ox >= dev_params.out_w || oy >= dev_params.out_h || dev_params.width == 0u || dev_params.height == 0u) {
+        return;
+    }
+
+    let x0 = (dev_params.crop_x & ~1u) + ox * 2u;
+    let y0 = (dev_params.crop_y & ~1u) + oy * 2u;
+    if (x0 + 1u >= dev_params.width || y0 + 1u >= dev_params.height) {
+        dev_rgba[oy * dev_params.out_w + ox] = 0xFF000000u;
+        return;
+    }
+
+    let r_raw = f32(read_dev_raw(x0 + (dev_params.r_pos & 1u), y0 + ((dev_params.r_pos >> 1u) & 1u)));
+    let g1_raw = f32(read_dev_raw(x0 + (dev_params.g1_pos & 1u), y0 + ((dev_params.g1_pos >> 1u) & 1u)));
+    let g2_raw = f32(read_dev_raw(x0 + (dev_params.g2_pos & 1u), y0 + ((dev_params.g2_pos >> 1u) & 1u)));
+    let b_raw = f32(read_dev_raw(x0 + (dev_params.b_pos & 1u), y0 + ((dev_params.b_pos >> 1u) & 1u)));
+
+    let clipped = (r_raw >= dev_params.clip_thresh)
+        || (g1_raw >= dev_params.clip_thresh)
+        || (g2_raw >= dev_params.clip_thresh)
+        || (b_raw >= dev_params.clip_thresh);
+
+    let r_cam = max(r_raw - dev_params.black_r, 0.0) * dev_params.inv_range_r * dev_params.wb_r * dev_params.exposure_scale;
+    let g_cam = 0.5 * (max(g1_raw - dev_params.black_g1, 0.0) + max(g2_raw - dev_params.black_g2, 0.0)) * dev_params.inv_range_g * dev_params.wb_g * dev_params.exposure_scale;
+    let b_cam = max(b_raw - dev_params.black_b, 0.0) * dev_params.inv_range_b * dev_params.wb_b * dev_params.exposure_scale;
+    let cam_rgb = vec3<f32>(r_cam, g_cam, b_cam);
+
+    let r_lin = clamp(dot(dev_params.m0.xyz, cam_rgb), 0.0, 1.0);
+    let g_lin = clamp(dot(dev_params.m1.xyz, cam_rgb), 0.0, 1.0);
+    let b_lin = clamp(dot(dev_params.m2.xyz, cam_rgb), 0.0, 1.0);
+
+    var r_u8 = u32(clamp(round(oetf_encode(r_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
+    var g_u8 = u32(clamp(round(oetf_encode(g_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
+    var b_u8 = u32(clamp(round(oetf_encode(b_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
+
+    if (dev_params.show_clip != 0u && clipped) {
+        r_u8 = u32(clamp(round(0.3 * f32(r_u8) + 0.7 * 255.0), 0.0, 255.0));
+        g_u8 = u32(clamp(round(0.3 * f32(g_u8)), 0.0, 255.0));
+        b_u8 = u32(clamp(round(0.3 * f32(b_u8) + 0.7 * 220.0), 0.0, 255.0));
+    }
+
+    dev_rgba[oy * dev_params.out_w + ox] = r_u8 | (g_u8 << 8u) | (b_u8 << 16u) | (255u << 24u);
+}

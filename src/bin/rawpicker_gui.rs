@@ -21,7 +21,7 @@ use rawpicker::color::{self, ColorSpace};
 use rawpicker::focus::{
     self, BayerLayout, FocusParams, NoiseFitKind, Order, ReferenceStats, RegionState,
 };
-use rawpicker::focus_gpu::FocusGpuEngine;
+use rawpicker::focus_gpu::{FocusGpuEngine, RawDevelopOutput, RawDevelopParams};
 use rawpicker::nikon_af::{self, AfAreaMode, FocusMode, FocusResult, NikonExifSummary};
 
 const LRU_CAPACITY: usize = 6;
@@ -52,6 +52,12 @@ enum ViewMode {
     Grid,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplaySource {
+    EmbeddedJpeg,
+    GpuRaw,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PhotoBadge {
     analyzed: bool,
@@ -79,9 +85,21 @@ enum ThumbEvent {
     },
 }
 
-struct LoadRequest {
-    job_id: u64,
-    path: PathBuf,
+enum WorkerCmd {
+    LoadPhoto {
+        job_id: u64,
+        path: PathBuf,
+        exposure_ev: f32,
+        dst_color_space: ColorSpace,
+        show_clip: bool,
+    },
+    ReDevelopRaw {
+        job_id: u64,
+        path: PathBuf,
+        exposure_ev: f32,
+        dst_color_space: ColorSpace,
+        show_clip: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -146,6 +164,16 @@ struct AnalysisPayload {
 
 enum WorkerEvent {
     PreviewReady(Box<PreviewPayload>),
+    RawPreviewReady {
+        job_id: u64,
+        path: PathBuf,
+        image: egui::ColorImage,
+        loupe_image: Option<egui::ColorImage>,
+        develop_ms: f64,
+        exposure_ev: f32,
+        color_space: ColorSpace,
+        show_clip: bool,
+    },
     AnalysisReady(Box<AnalysisPayload>),
     PreviewError {
         job_id: u64,
@@ -159,15 +187,29 @@ enum WorkerEvent {
     },
 }
 
-struct CachedPhoto {
-    path: PathBuf,
-    exif: NikonExifSummary,
+struct JpegPreview {
     display_src_rgba: Vec<u8>,
     display_tex_size: [usize; 2],
     display_tex: egui::TextureHandle,
     loupe_src_rgba: Vec<u8>,
     loupe_tex_size: [usize; 2],
     loupe_tex: egui::TextureHandle,
+}
+
+struct RawPreview {
+    display_tex: egui::TextureHandle,
+    loupe_tex: Option<egui::TextureHandle>,
+    develop_ms: f64,
+    exposure_ev: f32,
+    color_space: ColorSpace,
+    show_clip: bool,
+}
+
+struct CachedPhoto {
+    path: PathBuf,
+    exif: NikonExifSummary,
+    jpeg_preview: JpegPreview,
+    raw_preview: Option<RawPreview>,
     loupe_af_rect_norm: Option<egui::Rect>,
     orig_w: usize,
     orig_h: usize,
@@ -207,7 +249,7 @@ struct RawPickerApp {
     active_job_id: u64,
     latest_job_id: Arc<AtomicU64>,
     in_flight_path: Option<PathBuf>,
-    req_tx: mpsc::Sender<LoadRequest>,
+    req_tx: mpsc::Sender<WorkerCmd>,
     evt_rx: mpsc::Receiver<WorkerEvent>,
 
     thumbs: Vec<Option<egui::TextureHandle>>,
@@ -224,6 +266,9 @@ struct RawPickerApp {
     loading_analysis: bool,
     status_error: Option<String>,
 
+    display_source: DisplaySource,
+    raw_exposure_ev: f32,
+    raw_show_clip: bool,
     display_color_space: ColorSpace,
     color_tex_seq: u64,
     show_af_box: bool,
@@ -241,7 +286,7 @@ impl RawPickerApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         let latest_job_id = Arc::new(AtomicU64::new(0));
-        let (req_tx, req_rx) = mpsc::channel::<LoadRequest>();
+        let (req_tx, req_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
 
         let worker_ctx = cc.egui_ctx.clone();
@@ -283,6 +328,9 @@ impl RawPickerApp {
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
+            display_source: DisplaySource::EmbeddedJpeg,
+            raw_exposure_ev: 0.0,
+            raw_show_clip: false,
             display_color_space: ColorSpace::Srgb,
             color_tex_seq: 0,
             show_af_box: true,
@@ -415,11 +463,21 @@ impl RawPickerApp {
         if let Some(pos) = self.cache.iter().position(|c| c.path == path) {
             if let Some(item) = self.cache.remove(pos) {
                 let needs_analysis = item.analysis.is_none() && item.analysis_error.is_none();
+                let needs_redevelop = self.display_source == DisplaySource::GpuRaw
+                    && item.analysis.as_ref().is_some_and(|a| a.used_gpu)
+                    && !item.raw_preview.as_ref().is_some_and(|rp| {
+                        (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
+                            && rp.color_space == self.display_color_space
+                            && rp.show_clip == self.raw_show_clip
+                    });
                 self.cache.push_front(item);
                 self.loading_preview = false;
                 if !needs_analysis {
                     self.loading_analysis = false;
                     self.in_flight_path = None;
+                    if needs_redevelop {
+                        self.request_redevelop_raw();
+                    }
                     return;
                 }
             }
@@ -438,11 +496,58 @@ impl RawPickerApp {
         self.loading_preview = !self.has_cached_preview(&path);
         self.loading_analysis = true;
 
-        if self.req_tx.send(LoadRequest { job_id, path }).is_err() {
+        if self
+            .req_tx
+            .send(WorkerCmd::LoadPhoto {
+                job_id,
+                path,
+                exposure_ev: self.raw_exposure_ev,
+                dst_color_space: self.display_color_space,
+                show_clip: self.raw_show_clip,
+            })
+            .is_err()
+        {
             self.in_flight_path = None;
             self.loading_preview = false;
             self.loading_analysis = false;
             self.status_error = Some("Background worker channel disconnected.".to_string());
+        }
+    }
+
+    fn request_redevelop_raw(&mut self) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(path) = self.files.get(idx).cloned() else {
+            return;
+        };
+        let job_id = self.active_job_id;
+        let _ = self.req_tx.send(WorkerCmd::ReDevelopRaw {
+            job_id,
+            path,
+            exposure_ev: self.raw_exposure_ev,
+            dst_color_space: self.display_color_space,
+            show_clip: self.raw_show_clip,
+        });
+    }
+
+    fn toggle_display_source(&mut self) {
+        self.display_source = match self.display_source {
+            DisplaySource::EmbeddedJpeg => DisplaySource::GpuRaw,
+            DisplaySource::GpuRaw => DisplaySource::EmbeddedJpeg,
+        };
+        if self.display_source == DisplaySource::GpuRaw {
+            let needs_redevelop = self.current_photo().is_some_and(|photo| {
+                photo.analysis.as_ref().is_some_and(|a| a.used_gpu)
+                    && !photo.raw_preview.as_ref().is_some_and(|rp| {
+                        (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
+                            && rp.color_space == self.display_color_space
+                            && rp.show_clip == self.raw_show_clip
+                    })
+            });
+            if needs_redevelop {
+                self.request_redevelop_raw();
+            }
         }
     }
 
@@ -533,23 +638,23 @@ impl RawPickerApp {
             let seq = self.color_tex_seq;
             self.color_tex_seq = self.color_tex_seq.saturating_add(1);
             let disp_img = build_color_image_from_rgba(
-                entry.display_tex_size,
-                &entry.display_src_rgba,
+                entry.jpeg_preview.display_tex_size,
+                &entry.jpeg_preview.display_src_rgba,
                 entry.exif.color_space,
                 dst,
             );
             let loupe_img = build_color_image_from_rgba(
-                entry.loupe_tex_size,
-                &entry.loupe_src_rgba,
+                entry.jpeg_preview.loupe_tex_size,
+                &entry.jpeg_preview.loupe_src_rgba,
                 entry.exif.color_space,
                 dst,
             );
-            entry.display_tex = ctx.load_texture(
+            entry.jpeg_preview.display_tex = ctx.load_texture(
                 format!("photo_recolor_{seq}_disp"),
                 disp_img,
                 egui::TextureOptions::LINEAR,
             );
-            entry.loupe_tex = ctx.load_texture(
+            entry.jpeg_preview.loupe_tex = ctx.load_texture(
                 format!("photo_recolor_{seq}_loupe"),
                 loupe_img,
                 egui::TextureOptions::LINEAR,
@@ -561,6 +666,9 @@ impl RawPickerApp {
             }
         }
         self.upload_dirty_thumbs(ctx);
+        if self.display_source == DisplaySource::GpuRaw {
+            self.request_redevelop_raw();
+        }
     }
 
     fn drain_worker_events(&mut self, ctx: &egui::Context) {
@@ -616,12 +724,15 @@ impl RawPickerApp {
                     self.cache.push_front(CachedPhoto {
                         path: payload.path,
                         exif: payload.exif,
-                        display_src_rgba: payload.display_rgba,
-                        display_tex_size: payload.display_size,
-                        display_tex,
-                        loupe_src_rgba: payload.loupe_rgba,
-                        loupe_tex_size: payload.loupe_size,
-                        loupe_tex,
+                        jpeg_preview: JpegPreview {
+                            display_src_rgba: payload.display_rgba,
+                            display_tex_size: payload.display_size,
+                            display_tex,
+                            loupe_src_rgba: payload.loupe_rgba,
+                            loupe_tex_size: payload.loupe_size,
+                            loupe_tex,
+                        },
+                        raw_preview: None,
                         loupe_af_rect_norm: payload.loupe_af_rect_norm,
                         orig_w: payload.orig_w,
                         orig_h: payload.orig_h,
@@ -634,6 +745,41 @@ impl RawPickerApp {
 
                     if payload.job_id == self.active_job_id {
                         self.loading_preview = false;
+                    }
+                }
+                WorkerEvent::RawPreviewReady {
+                    job_id,
+                    path,
+                    image,
+                    loupe_image,
+                    develop_ms,
+                    exposure_ev,
+                    color_space,
+                    show_clip,
+                } => {
+                    if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
+                        let seq = self.color_tex_seq;
+                        self.color_tex_seq = self.color_tex_seq.saturating_add(1);
+                        let display_tex = ctx.load_texture(
+                            format!("photo_raw_{job_id}_{seq}_disp"),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        let loupe_tex = loupe_image.map(|li| {
+                            ctx.load_texture(
+                                format!("photo_raw_{job_id}_{seq}_loupe"),
+                                li,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                        entry.raw_preview = Some(RawPreview {
+                            display_tex,
+                            loupe_tex,
+                            develop_ms,
+                            exposure_ev,
+                            color_space,
+                            show_clip,
+                        });
                     }
                 }
                 WorkerEvent::AnalysisReady(payload) => {
@@ -729,6 +875,8 @@ impl RawPickerApp {
             reset_fit,
             toggle_heatmap,
             toggle_af,
+            toggle_raw,
+            toggle_clip,
         ) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::G),
@@ -741,6 +889,8 @@ impl RawPickerApp {
                 i.key_pressed(egui::Key::Num0),
                 i.key_pressed(egui::Key::H),
                 i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::C),
             )
         });
 
@@ -788,6 +938,15 @@ impl RawPickerApp {
                 if toggle_af {
                     self.show_af_box = !self.show_af_box;
                 }
+                if toggle_raw {
+                    self.toggle_display_source();
+                }
+                if toggle_clip {
+                    self.raw_show_clip = !self.raw_show_clip;
+                    if self.display_source == DisplaySource::GpuRaw {
+                        self.request_redevelop_raw();
+                    }
+                }
             }
         }
     }
@@ -811,7 +970,7 @@ impl eframe::App for RawPickerApp {
 
         // Top toolbar
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Open Folder...").clicked() {
                     self.open_folder_dialog();
                 }
@@ -926,6 +1085,42 @@ impl eframe::App for RawPickerApp {
                     });
                 if self.display_color_space != prev_cs {
                     self.on_display_color_space_changed(ctx);
+                }
+
+                if in_single {
+                    ui.separator();
+                    let is_raw = self.display_source == DisplaySource::GpuRaw;
+                    let toggle_label = if is_raw { "RAW [R]" } else { "JPEG [R]" };
+                    if ui
+                        .add(egui::Button::new(toggle_label).selected(is_raw))
+                        .on_hover_text("Toggle Embedded JPEG / GPU 14-bit RAW [R]")
+                        .clicked()
+                    {
+                        self.toggle_display_source();
+                    }
+
+                    if self.display_source == DisplaySource::GpuRaw {
+                        ui.label("EV:");
+                        let ev_resp = ui.add(
+                            egui::Slider::new(&mut self.raw_exposure_ev, -3.0..=3.0)
+                                .step_by(0.1)
+                                .fixed_decimals(1),
+                        );
+                        let mut redevelop = ev_resp.changed();
+                        if ui.button("0 EV").clicked() && self.raw_exposure_ev.abs() > 1e-4 {
+                            self.raw_exposure_ev = 0.0;
+                            redevelop = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.raw_show_clip, "RAW Clip [C]")
+                            .changed()
+                        {
+                            redevelop = true;
+                        }
+                        if redevelop {
+                            self.request_redevelop_raw();
+                        }
+                    }
                 }
 
                 if let Some(ref err) = self.status_error {
@@ -1145,6 +1340,26 @@ impl RawPickerApp {
         };
         ui.small(color_line);
 
+        let view_line = match self.display_source {
+            DisplaySource::EmbeddedJpeg => "View: Embedded JPEG (Picture Control)".to_string(),
+            DisplaySource::GpuRaw => match photo.raw_preview {
+                Some(ref rp) => format!(
+                    "View: GPU 14-bit RAW (EV {:+.1}, ~{:.1} ms){}",
+                    rp.exposure_ev,
+                    rp.develop_ms,
+                    if rp.show_clip { " [Clip]" } else { "" }
+                ),
+                None => {
+                    if photo.analysis_error.is_some() {
+                        "View: GPU 14-bit RAW (unavailable)".to_string()
+                    } else {
+                        "View: GPU 14-bit RAW (developing...)".to_string()
+                    }
+                }
+            },
+        };
+        ui.small(view_line);
+
         ui.add_space(4.0);
         ui.label(format_exif_line(&photo.exif));
         if let Some(ref lens) = photo.exif.lens_model {
@@ -1214,8 +1429,17 @@ impl RawPickerApp {
             egui::CornerRadius::ZERO,
             egui::Color32::from_gray(12),
         );
+        let loupe_tex_id = match self.display_source {
+            DisplaySource::EmbeddedJpeg => photo.jpeg_preview.loupe_tex.id(),
+            DisplaySource::GpuRaw => photo
+                .raw_preview
+                .as_ref()
+                .and_then(|rp| rp.loupe_tex.as_ref())
+                .map(|t| t.id())
+                .unwrap_or_else(|| photo.jpeg_preview.loupe_tex.id()),
+        };
         painter.image(
-            photo.loupe_tex.id(),
+            loupe_tex_id,
             loupe_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
@@ -1378,8 +1602,16 @@ impl RawPickerApp {
         let img_rect = compute_image_screen_rect(viewport_rect, ow, oh, eff_zoom, eff_center);
 
         let painter = ui.painter_at(viewport_rect);
+        let display_tex_id = match self.display_source {
+            DisplaySource::EmbeddedJpeg => photo.jpeg_preview.display_tex.id(),
+            DisplaySource::GpuRaw => photo
+                .raw_preview
+                .as_ref()
+                .map(|rp| rp.display_tex.id())
+                .unwrap_or_else(|| photo.jpeg_preview.display_tex.id()),
+        };
         painter.image(
-            photo.display_tex.id(),
+            display_tex_id,
             img_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
@@ -2340,7 +2572,7 @@ fn build_thumbnail_source(path: &Path) -> Option<ThumbSource> {
 }
 
 fn worker_loop(
-    req_rx: mpsc::Receiver<LoadRequest>,
+    req_rx: mpsc::Receiver<WorkerCmd>,
     evt_tx: mpsc::Sender<WorkerEvent>,
     latest_job_id: Arc<AtomicU64>,
     egui_ctx: egui::Context,
@@ -2353,124 +2585,257 @@ fn worker_loop(
 
     let ref_stats_res = focus::compute_reference_stats(&focus_params);
     let mut gpu_engine = FocusGpuEngine::new().ok();
+    let mut resident_photo: Option<(PathBuf, NikonExifSummary)> = None;
 
-    while let Ok(mut req) = req_rx.recv() {
+    while let Ok(mut cmd) = req_rx.recv() {
         while let Ok(newer) = req_rx.try_recv() {
-            req = newer;
-        }
-        if latest_job_id.load(Ordering::Relaxed) != req.job_id {
-            continue;
-        }
-
-        // Stage 1: fast preview
-        let t_s1 = Instant::now();
-        let bytes = match fs::read(&req.path) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = evt_tx.send(WorkerEvent::PreviewError {
-                    job_id: req.job_id,
-                    path: req.path,
-                    message: format!("Read error: {e}"),
-                });
-                egui_ctx.request_repaint();
-                continue;
+            match (&mut cmd, newer) {
+                (
+                    WorkerCmd::LoadPhoto {
+                        job_id: cur_id,
+                        path: cur_path,
+                        exposure_ev: cur_ev,
+                        dst_color_space: cur_cs,
+                        show_clip: cur_clip,
+                    },
+                    WorkerCmd::ReDevelopRaw {
+                        job_id: new_id,
+                        path: new_path,
+                        exposure_ev: new_ev,
+                        dst_color_space: new_cs,
+                        show_clip: new_clip,
+                    },
+                ) if *cur_id == new_id && *cur_path == new_path => {
+                    *cur_ev = new_ev;
+                    *cur_cs = new_cs;
+                    *cur_clip = new_clip;
+                }
+                (_, newer_cmd) => {
+                    cmd = newer_cmd;
+                }
             }
-        };
-
-        let exif = match nikon_af::parse_nikon_metadata(&bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = evt_tx.send(WorkerEvent::PreviewError {
-                    job_id: req.job_id,
-                    path: req.path,
-                    message: format!("NEF metadata error: {e}"),
-                });
-                egui_ctx.request_repaint();
-                continue;
-            }
-        };
-
-        let Some(jpg_bytes) = nikon_af::extract_largest_jpeg(&bytes) else {
-            let _ = evt_tx.send(WorkerEvent::PreviewError {
-                job_id: req.job_id,
-                path: req.path,
-                message: "No embedded JPEG preview found in NEF.".to_string(),
-            });
-            egui_ctx.request_repaint();
-            continue;
-        };
-
-        let (orig_w, orig_h, rgb_full) = match decode_jpeg_to_rgb(jpg_bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = evt_tx.send(WorkerEvent::PreviewError {
-                    job_id: req.job_id,
-                    path: req.path,
-                    message: e,
-                });
-                egui_ctx.request_repaint();
-                continue;
-            }
-        };
-
-        let (display_rgba, display_size, oriented_w, oriented_h) =
-            build_display_rgba(&rgb_full, orig_w, orig_h, exif.orientation);
-        let (loupe_rgba, loupe_size, loupe_af_rect_norm) =
-            build_loupe_rgba(&rgb_full, orig_w, orig_h, &exif);
-        let preview_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
-
-        let _ = evt_tx.send(WorkerEvent::PreviewReady(Box::new(PreviewPayload {
-            job_id: req.job_id,
-            path: req.path.clone(),
-            exif: exif.clone(),
-            display_rgba,
-            display_size,
-            loupe_rgba,
-            loupe_size,
-            loupe_af_rect_norm,
-            orig_w,
-            orig_h,
-            oriented_w,
-            oriented_h,
-            preview_ms,
-        })));
-        egui_ctx.request_repaint();
-
-        // Stage 2: v1.2 14-bit RAW focus analysis (skip if stale!)
-        if latest_job_id.load(Ordering::Relaxed) != req.job_id {
-            continue;
         }
 
-        let ref_stats = match ref_stats_res {
-            Ok(ref rs) => rs,
-            Err(ref e) => {
-                let _ = evt_tx.send(WorkerEvent::AnalysisError {
-                    job_id: req.job_id,
-                    path: req.path,
-                    message: format!("Reference calibration failed: {e}"),
-                });
-                egui_ctx.request_repaint();
-                continue;
-            }
-        };
+        match cmd {
+            WorkerCmd::LoadPhoto {
+                job_id,
+                path,
+                exposure_ev,
+                dst_color_space,
+                show_clip,
+            } => {
+                if latest_job_id.load(Ordering::Relaxed) != job_id {
+                    continue;
+                }
 
-        match run_stage2_analysis(&bytes, &exif, ref_stats, &focus_params, gpu_engine.as_mut()) {
-            Ok(metrics) => {
-                let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(AnalysisPayload {
-                    job_id: req.job_id,
-                    path: req.path,
-                    metrics,
+                // Stage 1: fast preview
+                let t_s1 = Instant::now();
+                let bytes = match fs::read(&path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::PreviewError {
+                            job_id,
+                            path,
+                            message: format!("Read error: {e}"),
+                        });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+                };
+
+                let exif = match nikon_af::parse_nikon_metadata(&bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::PreviewError {
+                            job_id,
+                            path,
+                            message: format!("NEF metadata error: {e}"),
+                        });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+                };
+
+                let Some(jpg_bytes) = nikon_af::extract_largest_jpeg(&bytes) else {
+                    let _ = evt_tx.send(WorkerEvent::PreviewError {
+                        job_id,
+                        path,
+                        message: "No embedded JPEG preview found in NEF.".to_string(),
+                    });
+                    egui_ctx.request_repaint();
+                    continue;
+                };
+
+                let (orig_w, orig_h, rgb_full) = match decode_jpeg_to_rgb(jpg_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = evt_tx.send(WorkerEvent::PreviewError {
+                            job_id,
+                            path,
+                            message: e,
+                        });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+                };
+
+                let (display_rgba, display_size, oriented_w, oriented_h) =
+                    build_display_rgba(&rgb_full, orig_w, orig_h, exif.orientation);
+                let (loupe_rgba, loupe_size, loupe_af_rect_norm) =
+                    build_loupe_rgba(&rgb_full, orig_w, orig_h, &exif);
+                let preview_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+
+                let _ = evt_tx.send(WorkerEvent::PreviewReady(Box::new(PreviewPayload {
+                    job_id,
+                    path: path.clone(),
+                    exif: exif.clone(),
+                    display_rgba,
+                    display_size,
+                    loupe_rgba,
+                    loupe_size,
+                    loupe_af_rect_norm,
+                    orig_w,
+                    orig_h,
+                    oriented_w,
+                    oriented_h,
+                    preview_ms,
                 })));
+                egui_ctx.request_repaint();
+
+                // Stage 2: v1.2 14-bit RAW focus analysis (skip if stale!)
+                if latest_job_id.load(Ordering::Relaxed) != job_id {
+                    continue;
+                }
+
+                let ref_stats = match ref_stats_res {
+                    Ok(ref rs) => rs,
+                    Err(ref e) => {
+                        let _ = evt_tx.send(WorkerEvent::AnalysisError {
+                            job_id,
+                            path,
+                            message: format!("Reference calibration failed: {e}"),
+                        });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+                };
+
+                match run_stage2_analysis(
+                    &bytes,
+                    &exif,
+                    ref_stats,
+                    &focus_params,
+                    gpu_engine.as_mut(),
+                ) {
+                    Ok(metrics) => {
+                        let used_gpu = metrics.used_gpu;
+                        let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(AnalysisPayload {
+                            job_id,
+                            path: path.clone(),
+                            metrics,
+                        })));
+                        egui_ctx.request_repaint();
+
+                        if used_gpu {
+                            resident_photo = Some((path.clone(), exif.clone()));
+                            if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                if let Some(ref mut engine) = gpu_engine {
+                                    if let Ok(dev_out) = engine.develop_resident_raw(
+                                        exposure_ev,
+                                        dst_color_space,
+                                        show_clip,
+                                    ) {
+                                        if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                            let image =
+                                                build_raw_display_image(&dev_out, exif.orientation);
+                                            let loupe_image =
+                                                build_raw_loupe_image(&dev_out, &exif);
+                                            let _ = evt_tx.send(WorkerEvent::RawPreviewReady {
+                                                job_id,
+                                                path,
+                                                image,
+                                                loupe_image,
+                                                develop_ms: dev_out.develop_ms,
+                                                exposure_ev,
+                                                color_space: dst_color_space,
+                                                show_clip,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            resident_photo = None;
+                        }
+                    }
+                    Err(e) => {
+                        resident_photo = None;
+                        let _ = evt_tx.send(WorkerEvent::AnalysisError {
+                            job_id,
+                            path,
+                            message: e,
+                        });
+                    }
+                }
+                egui_ctx.request_repaint();
             }
-            Err(e) => {
-                let _ = evt_tx.send(WorkerEvent::AnalysisError {
-                    job_id: req.job_id,
-                    path: req.path,
-                    message: e,
-                });
+            WorkerCmd::ReDevelopRaw {
+                job_id,
+                path,
+                exposure_ev,
+                dst_color_space,
+                show_clip,
+            } => {
+                if latest_job_id.load(Ordering::Relaxed) != job_id {
+                    continue;
+                }
+                let Some(ref mut engine) = gpu_engine else {
+                    continue;
+                };
+
+                let resident_exif = match resident_photo {
+                    Some((ref p, ref ex)) if p == &path => Some(ex.clone()),
+                    _ => match upload_path_to_gpu_for_develop(&path, engine) {
+                        Ok(ex) => {
+                            resident_photo = Some((path.clone(), ex.clone()));
+                            Some(ex)
+                        }
+                        Err(_) => {
+                            resident_photo = None;
+                            None
+                        }
+                    },
+                };
+
+                let Some(exif) = resident_exif else {
+                    continue;
+                };
+
+                if latest_job_id.load(Ordering::Relaxed) != job_id {
+                    continue;
+                }
+
+                if let Ok(dev_out) =
+                    engine.develop_resident_raw(exposure_ev, dst_color_space, show_clip)
+                {
+                    if latest_job_id.load(Ordering::Relaxed) == job_id {
+                        let image = build_raw_display_image(&dev_out, exif.orientation);
+                        let loupe_image = build_raw_loupe_image(&dev_out, &exif);
+                        let _ = evt_tx.send(WorkerEvent::RawPreviewReady {
+                            job_id,
+                            path,
+                            image,
+                            loupe_image,
+                            develop_ms: dev_out.develop_ms,
+                            exposure_ev,
+                            color_space: dst_color_space,
+                            show_clip,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+                }
             }
         }
-        egui_ctx.request_repaint();
     }
 }
 
@@ -2589,6 +2954,67 @@ fn orient_rgb_buffer(rgb: &[u8], w: usize, h: usize, orientation: u16) -> (usize
     }
 
     (ow, oh, out)
+}
+
+fn orient_rgba_buffer(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    orientation: u16,
+) -> (usize, usize, Vec<u8>) {
+    if !matches!(orientation, 2..=8) {
+        return (w, h, rgba.to_vec());
+    }
+    let (ow, oh) = oriented_dims(orientation, w, h);
+    let mut out = vec![0u8; ow * oh * 4];
+
+    for dy in 0..oh {
+        for dx in 0..ow {
+            let (sx, sy) = match orientation {
+                2 => (w - 1 - dx, dy),
+                3 => (w - 1 - dx, h - 1 - dy),
+                4 => (dx, h - 1 - dy),
+                5 => (dy, dx),
+                6 => (dy, h - 1 - dx),
+                7 => (w - 1 - dy, h - 1 - dx),
+                8 => (w - 1 - dy, dx),
+                _ => (dx, dy),
+            };
+            let src_i = (sy * w + sx) * 4;
+            let dst_i = (dy * ow + dx) * 4;
+            out[dst_i..dst_i + 4].copy_from_slice(&rgba[src_i..src_i + 4]);
+        }
+    }
+
+    (ow, oh, out)
+}
+
+fn downsample_2x_rgba(rgba: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
+    let ds_w = (w / 2).max(1);
+    let ds_h = (h / 2).max(1);
+    let mut ds = vec![0u8; ds_w * ds_h * 4];
+    for y in 0..ds_h {
+        let y0 = y * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..ds_w {
+            let x0 = x * 2;
+            let x1 = (x0 + 1).min(w - 1);
+            let i00 = (y0 * w + x0) * 4;
+            let i01 = (y0 * w + x1) * 4;
+            let i10 = (y1 * w + x0) * 4;
+            let i11 = (y1 * w + x1) * 4;
+            let dst = (y * ds_w + x) * 4;
+            for c in 0..4 {
+                let sum = u16::from(rgba[i00 + c])
+                    + u16::from(rgba[i01 + c])
+                    + u16::from(rgba[i10 + c])
+                    + u16::from(rgba[i11 + c])
+                    + 2;
+                ds[dst + c] = (sum >> 2) as u8;
+            }
+        }
+    }
+    (ds_w, ds_h, ds)
 }
 
 fn downsample_2x_rgb(rgb: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
@@ -2785,6 +3211,123 @@ fn build_loupe_rgba(
     (rgba, [olw, olh], loupe_af_norm)
 }
 
+fn build_raw_display_image(dev_out: &RawDevelopOutput, orientation: u16) -> egui::ColorImage {
+    let (mut ow, mut oh, mut oriented_rgba) =
+        orient_rgba_buffer(&dev_out.rgba, dev_out.width, dev_out.height, orientation);
+    while ow > 8192 || oh > 8192 {
+        let (nw, nh, ds) = downsample_2x_rgba(&oriented_rgba, ow, oh);
+        ow = nw;
+        oh = nh;
+        oriented_rgba = ds;
+    }
+    egui::ColorImage::from_rgba_unmultiplied([ow, oh], &oriented_rgba)
+}
+
+fn build_raw_loupe_image(
+    dev_out: &RawDevelopOutput,
+    exif: &NikonExifSummary,
+) -> Option<egui::ColorImage> {
+    let w = dev_out.width;
+    let h = dev_out.height;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let lw = (LOUPE_SIZE / 2).min(w).max(1);
+    let lh = (LOUPE_SIZE / 2).min(h).max(1);
+
+    let (cx, cy) = if exif.focus_mode != FocusMode::Manual {
+        if let Some(ab) = exif.af_box {
+            let sx = if ab.af_image_w > 0 {
+                w as f32 / ab.af_image_w as f32
+            } else {
+                1.0
+            };
+            let sy = if ab.af_image_h > 0 {
+                h as f32 / ab.af_image_h as f32
+            } else {
+                1.0
+            };
+            (
+                (ab.x as f32 * sx).round().clamp(0.0, (w - 1) as f32) as usize,
+                (ab.y as f32 * sy).round().clamp(0.0, (h - 1) as f32) as usize,
+            )
+        } else {
+            (w / 2, h / 2)
+        }
+    } else {
+        (w / 2, h / 2)
+    };
+
+    let x0 = cx.saturating_sub(lw / 2).min(w.saturating_sub(lw));
+    let y0 = cy.saturating_sub(lh / 2).min(h.saturating_sub(lh));
+
+    let mut crop = vec![0u8; lw * lh * 4];
+    for row in 0..lh {
+        let src_start = ((y0 + row) * w + x0) * 4;
+        let dst_start = row * lw * 4;
+        crop[dst_start..dst_start + lw * 4]
+            .copy_from_slice(&dev_out.rgba[src_start..src_start + lw * 4]);
+    }
+
+    let (olw, olh, oriented_crop) = orient_rgba_buffer(&crop, lw, lh, exif.orientation);
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [olw, olh],
+        &oriented_crop,
+    ))
+}
+
+fn upload_path_to_gpu_for_develop(
+    path: &Path,
+    engine: &mut FocusGpuEngine,
+) -> Result<NikonExifSummary, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
+    let exif = nikon_af::parse_nikon_metadata(&bytes)?;
+    let rawfile = RawSource::new_from_slice(&bytes);
+    let decoder =
+        rawler::get_decoder(&rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
+    let raw = decoder
+        .raw_image(&rawfile, &RawDecodeParams::default(), false)
+        .map_err(|e| format!("RAW decode failed: {e}"))?;
+    let data = match raw.data {
+        RawImageData::Integer(ref buf) => buf,
+        RawImageData::Float(_) => {
+            return Err("Expected RawImageData::Integer(u16), got Float".to_string());
+        }
+    };
+    if raw.cpp != 1 {
+        return Err(format!("Expected cpp=1 Bayer data, got cpp={}", raw.cpp));
+    }
+    if raw.whitelevel.0.is_empty() {
+        return Err("RAW metadata missing whitelevel".to_string());
+    }
+    let layout = detect_bayer_layout(&raw.camera.cfa)?;
+    let black_f32 = raw.blacklevel.as_bayer_array();
+    let white_f32 = raw.whitelevel.as_bayer_array();
+    let black = [
+        black_f32[0] as f64,
+        black_f32[1] as f64,
+        black_f32[2] as f64,
+        black_f32[3] as f64,
+    ];
+    let white = [
+        white_f32[0] as f64,
+        white_f32[1] as f64,
+        white_f32[2] as f64,
+        white_f32[3] as f64,
+    ];
+    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
+    let dev_params = RawDevelopParams {
+        cam_to_xyz_norm: raw.cam_to_xyz_normalized(),
+        wb_coeffs: raw.wb_coeffs,
+        black_bayer: black,
+        white_bayer: white,
+        crop_rect: crop_area,
+        layout,
+    };
+    engine.upload_raw_for_develop(data, raw.width, raw.height, dev_params)?;
+    Ok(exif)
+}
+
 fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
     if cfa.width != 2 || cfa.height != 2 {
         return Err(format!(
@@ -2921,6 +3464,14 @@ fn run_stage2_analysis(
                 gpu_adapter = Some(engine.adapter_info());
                 gpu_compute_ms = Some(timing.compute_ms);
                 gpu_upload_ms = Some(timing.upload_ms);
+                engine.set_last_develop_params(RawDevelopParams {
+                    cam_to_xyz_norm: raw.cam_to_xyz_normalized(),
+                    wb_coeffs: raw.wb_coeffs,
+                    black_bayer: black,
+                    white_bayer: white,
+                    crop_rect: crop_area,
+                    layout,
+                });
                 analysis
             }
             Err(_) => focus::analyze_image(

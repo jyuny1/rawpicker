@@ -193,6 +193,54 @@ pub fn convert_rgba_in_place(rgba: &mut [u8], src: ColorSpace, dst: ColorSpace) 
     }
 }
 
+pub fn xyz_d65_to_rgb_matrix(dst: ColorSpace) -> [[f32; 3]; 3] {
+    match dst {
+        ColorSpace::Srgb => [
+            [3.2404542, -1.5371385, -0.4985314],
+            [-0.9692660, 1.8760108, 0.0415560],
+            [0.0556434, -0.2040259, 1.0572252],
+        ],
+        ColorSpace::DisplayP3 => [
+            [2.4934969, -0.9313836, -0.4027108],
+            [-0.8294890, 1.7626641, 0.0236247],
+            [0.0358458, -0.0761724, 0.9568845],
+        ],
+        ColorSpace::AdobeRgb => [
+            [2.0413690, -0.5649464, -0.3446944],
+            [-0.9692660, 1.8760108, 0.0415560],
+            [0.0134474, -0.1183897, 1.0154096],
+        ],
+    }
+}
+
+pub fn cam_to_dst_rgb_matrix(cam_to_xyz_norm: [[f32; 4]; 3], dst: ColorSpace) -> [[f32; 3]; 3] {
+    const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let xyz_to_rgb = xyz_d65_to_rgb_matrix(dst);
+    let mut out = [[0.0f32; 3]; 3];
+
+    for i in 0..3 {
+        let mut row_sum = 0.0f32;
+        for j in 0..3 {
+            let v = xyz_to_rgb[i][0] * cam_to_xyz_norm[0][j]
+                + xyz_to_rgb[i][1] * cam_to_xyz_norm[1][j]
+                + xyz_to_rgb[i][2] * cam_to_xyz_norm[2][j];
+            if !v.is_finite() {
+                return IDENTITY;
+            }
+            out[i][j] = v;
+            row_sum += v;
+        }
+        if !row_sum.is_finite() || row_sum <= 1e-6 {
+            return IDENTITY;
+        }
+        for j in 0..3 {
+            out[i][j] /= row_sum;
+        }
+    }
+
+    out
+}
+
 pub fn convert_rgba(rgba: &[u8], src: ColorSpace, dst: ColorSpace) -> Vec<u8> {
     let mut out = rgba.to_vec();
     convert_rgba_in_place(&mut out, src, dst);
@@ -372,5 +420,31 @@ mod tests {
         let expected_head = convert_rgba(&buf[..64], ColorSpace::AdobeRgb, ColorSpace::Srgb);
         convert_rgba_in_place(&mut buf, ColorSpace::AdobeRgb, ColorSpace::Srgb);
         assert_eq!(&buf[..64], expected_head.as_slice());
+    }
+
+    #[test]
+    fn test_cam_to_dst_rgb_matrix_preserves_neutral() {
+        // Representative normalized camera-to-XYZ matrix (maps neutral (1,1,1) near D65 white).
+        let cam_to_xyz_norm: [[f32; 4]; 3] = [
+            [0.64, 0.21, 0.10, 0.0],
+            [0.31, 0.67, 0.02, 0.0],
+            [0.04, 0.15, 0.90, 0.0],
+        ];
+        for &dst in &ALL_SPACES {
+            let mat = cam_to_dst_rgb_matrix(cam_to_xyz_norm, dst);
+            for (i, row) in mat.iter().enumerate() {
+                let sum = row[0] + row[1] + row[2];
+                assert!(
+                    (sum - 1.0).abs() <= 1e-5,
+                    "{dst:?} row {i} neutral (1,1,1) mapped to {sum}, expected 1.0"
+                );
+            }
+        }
+
+        let zero_mat = [[0.0f32; 4]; 3];
+        let identity = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for &dst in &ALL_SPACES {
+            assert_eq!(cam_to_dst_rgb_matrix(zero_mat, dst), identity);
+        }
     }
 }

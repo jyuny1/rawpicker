@@ -2,6 +2,7 @@ use std::mem::size_of;
 use std::sync::mpsc;
 use std::time::Instant;
 
+use crate::color::{cam_to_dst_rgb_matrix, ColorSpace};
 use crate::focus::{
     finalize_gpu_order_g_analysis, fit_noise_for_external, gaussian_kernel_f64, grad_kernels_f64,
     AfBoxInput, BayerLayout, CropRect, FocusAnalysis, FocusParams, GpuCellAccum, Order,
@@ -10,6 +11,63 @@ use crate::focus::{
 
 const MIN_REQUIRED_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
 const KERNEL_BUF_CAP_FLOATS: usize = 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RawDevelopParams {
+    pub cam_to_xyz_norm: [[f32; 4]; 3],
+    pub wb_coeffs: [f32; 4],
+    pub black_bayer: [f64; 4],
+    pub white_bayer: [f64; 4],
+    pub crop_rect: Option<CropRect>,
+    pub layout: BayerLayout,
+}
+
+pub struct RawDevelopOutput {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub develop_ms: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuDevelopParams {
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+
+    crop_x: u32,
+    crop_y: u32,
+    r_pos: u32,
+    g1_pos: u32,
+
+    g2_pos: u32,
+    b_pos: u32,
+    oetf_mode: u32,
+    show_clip: u32,
+
+    black_r: f32,
+    black_g1: f32,
+    black_g2: f32,
+    black_b: f32,
+
+    inv_range_r: f32,
+    inv_range_g: f32,
+    inv_range_b: f32,
+    exposure_scale: f32,
+
+    wb_r: f32,
+    wb_g: f32,
+    wb_b: f32,
+    clip_thresh: f32,
+
+    m0: [f32; 4],
+    m1: [f32; 4],
+    m2: [f32; 4],
+}
+
+const _: () = assert!(size_of::<GpuDevelopParams>() == 144);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FocusGpuTiming {
@@ -198,6 +256,12 @@ fn read_mapped_buffer<T>(
     Ok(result)
 }
 
+struct LastUploadedRaw {
+    width: usize,
+    height: usize,
+    develop_params: Option<RawDevelopParams>,
+}
+
 struct ScratchBuffers {
     width: usize,
     height: usize,
@@ -206,6 +270,8 @@ struct ScratchBuffers {
     raw_buf: wgpu::Buffer,
     cells_out_buf: wgpu::Buffer,
     cells_staging_buf: wgpu::Buffer,
+    buf_dev_rgba: wgpu::Buffer,
+    buf_dev_readback: wgpu::Buffer,
     bg_preprocess: wgpu::BindGroup,
     bg_dilate_clip: wgpu::BindGroup,
     bg_gate_conv_x: wgpu::BindGroup,
@@ -216,6 +282,7 @@ struct ScratchBuffers {
     bg_b1_conv_y: wgpu::BindGroup,
     bg_b2_conv_y: wgpu::BindGroup,
     bg_cell_reduce: wgpu::BindGroup,
+    bg_develop_raw: wgpu::BindGroup,
 }
 
 pub struct FocusGpuEngine {
@@ -228,6 +295,7 @@ pub struct FocusGpuEngine {
     max_storage_buffer_binding_size: u64,
 
     params_buf: wgpu::Buffer,
+    dev_params_buf: wgpu::Buffer,
     kernels_buf: wgpu::Buffer,
 
     bgl_preprocess: wgpu::BindGroupLayout,
@@ -240,6 +308,7 @@ pub struct FocusGpuEngine {
     bgl_b1_conv_y: wgpu::BindGroupLayout,
     bgl_b2_conv_y: wgpu::BindGroupLayout,
     bgl_cell_reduce: wgpu::BindGroupLayout,
+    bgl_develop_raw: wgpu::BindGroupLayout,
 
     pipe_preprocess: wgpu::ComputePipeline,
     pipe_dilate_clip_x: wgpu::ComputePipeline,
@@ -254,8 +323,10 @@ pub struct FocusGpuEngine {
     pipe_b2_conv_x: wgpu::ComputePipeline,
     pipe_b2_conv_y: wgpu::ComputePipeline,
     pipe_cell_reduce: wgpu::ComputePipeline,
+    pipe_develop_raw: wgpu::ComputePipeline,
 
     scratch: Option<ScratchBuffers>,
+    last_raw: Option<LastUploadedRaw>,
 }
 
 impl FocusGpuEngine {
@@ -480,9 +551,24 @@ impl FocusGpuEngine {
             ],
         );
 
+        let (bgl_develop_raw, pipe_develop_raw) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "develop_raw",
+            "cs_develop_raw",
+            &[bgl_entry(0, ty_u), bgl_entry(1, ty_ro), bgl_entry(2, ty_rw)],
+        );
+
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("focus_params_uniform"),
             size: size_of::<GpuParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let dev_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop_params_uniform"),
+            size: size_of::<GpuDevelopParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -503,6 +589,7 @@ impl FocusGpuEngine {
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size as u64,
             params_buf,
+            dev_params_buf,
             kernels_buf,
             bgl_preprocess,
             bgl_dilate_clip,
@@ -514,6 +601,7 @@ impl FocusGpuEngine {
             bgl_b1_conv_y,
             bgl_b2_conv_y,
             bgl_cell_reduce,
+            bgl_develop_raw,
             pipe_preprocess,
             pipe_dilate_clip_x,
             pipe_dilate_clip_y,
@@ -527,7 +615,9 @@ impl FocusGpuEngine {
             pipe_b2_conv_x,
             pipe_b2_conv_y,
             pipe_cell_reduce,
+            pipe_develop_raw,
             scratch: None,
+            last_raw: None,
         })
     }
 
@@ -581,6 +671,7 @@ impl FocusGpuEngine {
 
         // Drop old scratch first so VRAM can be reclaimed before allocating new buffers.
         self.scratch = None;
+        self.last_raw = None;
 
         let raw_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("focus_raw_packed"),
@@ -615,6 +706,20 @@ impl FocusGpuEngine {
         let cells_staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("focus_cells_staging"),
             size: cells_byte_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let dev_rgba_byte_size = hr_byte_size.max(4);
+        let buf_dev_rgba = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop_raw_rgba"),
+            size: dev_rgba_byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let buf_dev_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("develop_raw_readback"),
+            size: dev_rgba_byte_size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -869,6 +974,25 @@ impl FocusGpuEngine {
             ],
         });
 
+        let bg_develop_raw = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_develop_raw"),
+            layout: &self.bgl_develop_raw,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.dev_params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: raw_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buf_dev_rgba.as_entire_binding(),
+                },
+            ],
+        });
+
         self.scratch = Some(ScratchBuffers {
             width,
             height,
@@ -877,6 +1001,8 @@ impl FocusGpuEngine {
             raw_buf,
             cells_out_buf,
             cells_staging_buf,
+            buf_dev_rgba,
+            buf_dev_readback,
             bg_preprocess,
             bg_dilate_clip,
             bg_gate_conv_x,
@@ -887,6 +1013,7 @@ impl FocusGpuEngine {
             bg_b1_conv_y,
             bg_b2_conv_y,
             bg_cell_reduce,
+            bg_develop_raw,
         });
 
         Ok(())
@@ -1048,6 +1175,11 @@ impl FocusGpuEngine {
         self.queue.submit(None);
         self.device.poll(wgpu::Maintain::Wait);
         let upload_ms = t_upload.elapsed().as_secs_f64() * 1000.0;
+        self.last_raw = Some(LastUploadedRaw {
+            width,
+            height,
+            develop_params: None,
+        });
 
         let wg_hr_x = (half_w as u32).div_ceil(16);
         let wg_hr_y = (half_h as u32).div_ceil(16);
@@ -1161,5 +1293,251 @@ impl FocusGpuEngine {
                 finalize_ms,
             },
         ))
+    }
+
+    pub fn set_last_develop_params(&mut self, dev_params: RawDevelopParams) {
+        if let Some(ref mut last) = self.last_raw {
+            last.develop_params = Some(dev_params);
+        } else if let Some(ref s) = self.scratch {
+            self.last_raw = Some(LastUploadedRaw {
+                width: s.width,
+                height: s.height,
+                develop_params: Some(dev_params),
+            });
+        }
+    }
+
+    pub fn upload_raw_for_develop(
+        &mut self,
+        data: &[u16],
+        width: usize,
+        height: usize,
+        dev_params: RawDevelopParams,
+    ) -> Result<(), String> {
+        if width < 2 || height < 2 {
+            return Err(format!("Image too small for RAW develop: {width}x{height}"));
+        }
+        let pixel_count = width
+            .checked_mul(height)
+            .ok_or_else(|| "Image dimensions overflow pixel count".to_string())?;
+        if data.len() < pixel_count {
+            return Err(format!(
+                "RAW buffer length {} is smaller than {}x{} ({})",
+                data.len(),
+                width,
+                height,
+                pixel_count
+            ));
+        }
+
+        let cell_sz = FocusParams::default().cell_size_half_res.max(1);
+        let grid_w = (width / 2).div_ceil(cell_sz).max(1);
+        let grid_h = (height / 2).div_ceil(cell_sz).max(1);
+        self.ensure_scratch(width, height, grid_w, grid_h)?;
+
+        let raw_slice = &data[..pixel_count];
+        let padded_storage: Vec<u16>;
+        let raw_bytes: &[u8] = if raw_slice.len() % 2 == 0 {
+            bytemuck::cast_slice(raw_slice)
+        } else {
+            padded_storage = {
+                let mut v = Vec::with_capacity(raw_slice.len() + 1);
+                v.extend_from_slice(raw_slice);
+                v.push(0);
+                v
+            };
+            bytemuck::cast_slice(&padded_storage)
+        };
+
+        let scratch = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| "GPU scratch buffers missing after allocation".to_string())?;
+        self.queue.write_buffer(&scratch.raw_buf, 0, raw_bytes);
+        self.queue.submit(None);
+        self.device.poll(wgpu::Maintain::Wait);
+
+        self.last_raw = Some(LastUploadedRaw {
+            width,
+            height,
+            develop_params: Some(dev_params),
+        });
+        Ok(())
+    }
+
+    pub fn develop_resident_raw(
+        &mut self,
+        exposure_ev: f32,
+        dst_color_space: ColorSpace,
+        show_clip: bool,
+    ) -> Result<RawDevelopOutput, String> {
+        let t0 = Instant::now();
+        let last = self
+            .last_raw
+            .as_ref()
+            .ok_or_else(|| "No RAW image resident in GPU VRAM".to_string())?;
+        let dev_params = last
+            .develop_params
+            .ok_or_else(|| "Resident RAW image missing develop parameters".to_string())?;
+        dev_params.layout.validate()?;
+
+        let width = last.width;
+        let height = last.height;
+        let scratch = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| "GPU scratch buffers missing".to_string())?;
+        if scratch.width != width || scratch.height != height {
+            return Err("Resident RAW dimensions do not match GPU scratch buffers".to_string());
+        }
+
+        let half_w = width / 2;
+        let half_h = height / 2;
+        let (crop_x, crop_y, crop_w, crop_h) = dev_params.crop_rect.unwrap_or((0, 0, width, height));
+        let crop_x_even = crop_x & !1;
+        let crop_y_even = crop_y & !1;
+        let avail_w = width.saturating_sub(crop_x_even);
+        let avail_h = height.saturating_sub(crop_y_even);
+        let out_w = crop_w.min(avail_w) / 2;
+        let out_h = crop_h.min(avail_h) / 2;
+        if out_w == 0 || out_h == 0 || out_w > half_w || out_h > half_h {
+            return Err(format!(
+                "Invalid RAW develop output dimensions {out_w}x{out_h} for {width}x{height}"
+            ));
+        }
+
+        let r_idx = dev_params.layout.r.1 * 2 + dev_params.layout.r.0;
+        let g1_idx = dev_params.layout.g1.1 * 2 + dev_params.layout.g1.0;
+        let g2_idx = dev_params.layout.g2.1 * 2 + dev_params.layout.g2.0;
+        let b_idx = dev_params.layout.b.1 * 2 + dev_params.layout.b.0;
+
+        let black_r = dev_params.black_bayer[r_idx] as f32;
+        let black_g1 = dev_params.black_bayer[g1_idx] as f32;
+        let black_g2 = dev_params.black_bayer[g2_idx] as f32;
+        let black_b = dev_params.black_bayer[b_idx] as f32;
+        let black_g = 0.5 * (black_g1 + black_g2);
+
+        let white_r = dev_params.white_bayer[r_idx] as f32;
+        let white_g =
+            0.5 * (dev_params.white_bayer[g1_idx] + dev_params.white_bayer[g2_idx]) as f32;
+        let white_b = dev_params.white_bayer[b_idx] as f32;
+
+        let inv_range_r = 1.0 / (white_r - black_r).max(1.0);
+        let inv_range_g = 1.0 / (white_g - black_g).max(1.0);
+        let inv_range_b = 1.0 / (white_b - black_b).max(1.0);
+
+        let wb_g_norm = if dev_params.wb_coeffs[1].is_finite() && dev_params.wb_coeffs[1] > 0.0 {
+            dev_params.wb_coeffs[1]
+        } else {
+            1.0
+        };
+        let wb_r = if dev_params.wb_coeffs[0].is_finite() && dev_params.wb_coeffs[0] > 0.0 {
+            dev_params.wb_coeffs[0] / wb_g_norm
+        } else {
+            1.0
+        };
+        let wb_g = 1.0f32;
+        let wb_b = if dev_params.wb_coeffs[2].is_finite() && dev_params.wb_coeffs[2] > 0.0 {
+            dev_params.wb_coeffs[2] / wb_g_norm
+        } else {
+            1.0
+        };
+
+        let min_white = dev_params
+            .white_bayer
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let clip_thresh = if min_white.is_finite() {
+            (min_white * 0.99).floor().max(1.0) as f32
+        } else {
+            16383.0
+        };
+
+        let ev = if exposure_ev.is_finite() {
+            exposure_ev.clamp(-10.0, 10.0)
+        } else {
+            0.0
+        };
+        let exposure_scale = 2.0f32.powf(ev);
+
+        let oetf_mode = match dst_color_space {
+            ColorSpace::AdobeRgb => 1u32,
+            ColorSpace::Srgb | ColorSpace::DisplayP3 => 0u32,
+        };
+
+        let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, dst_color_space);
+        let encode_pos = |p: (usize, usize)| -> u32 { (p.0 as u32) | ((p.1 as u32) << 1) };
+
+        let gpu_dev_params = GpuDevelopParams {
+            width: width as u32,
+            height: height as u32,
+            out_w: out_w as u32,
+            out_h: out_h as u32,
+            crop_x: crop_x_even as u32,
+            crop_y: crop_y_even as u32,
+            r_pos: encode_pos(dev_params.layout.r),
+            g1_pos: encode_pos(dev_params.layout.g1),
+            g2_pos: encode_pos(dev_params.layout.g2),
+            b_pos: encode_pos(dev_params.layout.b),
+            oetf_mode,
+            show_clip: u32::from(show_clip),
+            black_r,
+            black_g1,
+            black_g2,
+            black_b,
+            inv_range_r,
+            inv_range_g,
+            inv_range_b,
+            exposure_scale,
+            wb_r,
+            wb_g,
+            wb_b,
+            clip_thresh,
+            m0: [mat[0][0], mat[0][1], mat[0][2], 0.0],
+            m1: [mat[1][0], mat[1][1], mat[1][2], 0.0],
+            m2: [mat[2][0], mat[2][1], mat[2][2], 0.0],
+        };
+
+        self.queue
+            .write_buffer(&self.dev_params_buf, 0, bytemuck::bytes_of(&gpu_dev_params));
+
+        let out_byte_size = (out_w * out_h * 4) as u64;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("develop_raw_encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pass_develop_raw"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_develop_raw);
+            pass.set_bind_group(0, &scratch.bg_develop_raw, &[]);
+            pass.dispatch_workgroups((out_w as u32).div_ceil(16), (out_h as u32).div_ceil(16), 1);
+        }
+        encoder.copy_buffer_to_buffer(
+            &scratch.buf_dev_rgba,
+            0,
+            &scratch.buf_dev_readback,
+            0,
+            out_byte_size,
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let rgba = read_mapped_buffer(&self.device, &scratch.buf_dev_readback, |bytes| {
+            let len = (out_byte_size as usize).min(bytes.len());
+            bytes[..len].to_vec()
+        })?;
+        let develop_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(RawDevelopOutput {
+            width: out_w,
+            height: out_h,
+            rgba,
+            develop_ms,
+        })
     }
 }
