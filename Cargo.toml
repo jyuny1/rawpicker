@@ -1,0 +1,13 @@
+[package]
+name = "rawpicker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rawler = "0.8"
+zune-jpeg = "0.5"
+rayon = "1.12"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
