@@ -186,7 +186,10 @@ impl CellRect {
     /// True if cell `(cx, cy)` lies inside this rectangle.
     #[inline]
     pub fn contains(&self, cx: usize, cy: usize) -> bool {
-        cx >= self.x && cx < self.x + self.w && cy >= self.y && cy < self.y + self.h
+        cx >= self.x
+            && cx < self.x.saturating_add(self.w)
+            && cy >= self.y
+            && cy < self.y.saturating_add(self.h)
     }
 
     /// True if two rectangles overlap with non-zero area.
@@ -196,10 +199,10 @@ impl CellRect {
             && self.h > 0
             && other.w > 0
             && other.h > 0
-            && self.x < other.x + other.w
-            && other.x < self.x + self.w
-            && self.y < other.y + other.h
-            && other.y < self.y + self.h
+            && self.x < other.x.saturating_add(other.w)
+            && other.x < self.x.saturating_add(self.w)
+            && self.y < other.y.saturating_add(other.h)
+            && other.y < self.y.saturating_add(self.h)
     }
 
     /// Expand rectangle by `margin` cells on each side, clamped to `[0..grid_w, 0..grid_h]`.
@@ -390,7 +393,7 @@ fn quantile_sorted(sorted: &[f32], q: f32) -> f32 {
 /// Step 1: Fit `v = a * mu + b` over flat 64x64-cell (128x128 sensor px) tiles.
 ///
 /// For each tile:
-/// - `mu = mean(max((G1 + G2)/2 - black_g, 0))`
+/// - `mu = mean((G1 + G2)/2 - black_g)` (unclamped so zero-mean read noise near black level is unbiased)
 /// - `d = G1 - G2` (unclamped raw green difference so zero-mean read noise is preserved at level 0)
 /// - `v = (1.4826 * MAD(d) / sqrt(2))^2`
 /// - Flat tile iff `std((G1 + G2)/2) < flat_std_factor * sqrt(v)` and `v > 0`.
@@ -443,8 +446,8 @@ pub fn fit_noise_model<T: BayerSample>(
                     let g1 = row_g1[x0 + g1x].to_f32();
                     let g2 = row_g2[x0 + g2x].to_f32();
 
-                    // Mean of black-subtracted cell average clamped >= 0.
-                    let avg = (0.5 * (g1 + g2) - black_g).max(0.0);
+                    // Unclamped black-subtracted green average preserves unbiased mean near black level.
+                    let avg = 0.5 * (g1 + g2) - black_g;
                     g_avgs.push(avg);
                     sum_mu += avg as f64;
 
@@ -1277,9 +1280,17 @@ pub fn photo_state(
     let mut best_qualifying: Option<(f32, bool, (usize, usize))> = None;
 
     for comp in &components {
-        if comp.is_speck || comp.total_n_e < params.cluster_min_edge_pixels {
+        if comp.is_speck {
             continue;
         }
+        let connected_to_af = comp
+            .cells
+            .iter()
+            .any(|&(cx, cy)| af_margin_rect.contains(cx, cy));
+        if !connected_to_af && comp.total_n_e < params.cluster_min_edge_pixels {
+            continue;
+        }
+
         let cl_score = match score_cell_coords(
             grid,
             comp.cells.iter().copied(),
@@ -1301,11 +1312,6 @@ pub fn photo_state(
             continue;
         }
 
-        let connected_to_af = comp
-            .cells
-            .iter()
-            .any(|&(cx, cy)| af_margin_rect.contains(cx, cy));
-
         // Locate peak p80 active cell in this component.
         let mut peak_cell = comp.cells[0];
         let mut peak_score = -1.0_f32;
@@ -1318,6 +1324,10 @@ pub fn photo_state(
                     }
                 }
             }
+        }
+
+        if connected_to_af && af_rect.contains(peak_cell.0, peak_cell.1) {
+            continue;
         }
 
         let replace = match best_qualifying {
@@ -1516,5 +1526,40 @@ mod tests {
         *g_adj.get_mut(4, 3).unwrap() = make_cell_with_s(4, 3, 40, 8.0, &params);
         *g_adj.get_mut(5, 3).unwrap() = make_cell_with_s(5, 3, 40, 8.0, &params);
         assert_eq!(photo_state(&g_adj, Some(af), &params), PhotoState::PeakAdjacent);
+
+        // PeakAdjacent does not require cluster_min_edge_pixels (150), only non-speck.
+        let mut g_adj_small = CellGrid::new_empty(12, 12);
+        *g_adj_small.get_mut(3, 3).unwrap() = make_cell_with_s(3, 3, 10, 1.0, &params);
+        *g_adj_small.get_mut(4, 3).unwrap() = make_cell_with_s(4, 3, 20, 8.0, &params);
+        assert_eq!(
+            photo_state(&g_adj_small, Some(af), &params),
+            PhotoState::PeakAdjacent
+        );
+
+        // Disconnected component below cluster_min_edge_pixels (150) does not trigger Elsewhere.
+        let mut g_small_else = CellGrid::new_empty(12, 12);
+        *g_small_else.get_mut(2, 2).unwrap() = make_cell_with_s(2, 2, 30, 1.0, &params);
+        for x in 8..11 {
+            *g_small_else.get_mut(x, 8).unwrap() = make_cell_with_s(x, 8, 20, 8.0, &params);
+        }
+        assert_eq!(
+            photo_state(&g_small_else, Some(af), &params),
+            PhotoState::SharpestHere
+        );
+
+        // Connected component with peak inside af_rect and higher p80 than a valid
+        // disconnected Elsewhere component must be skipped so Elsewhere still wins.
+        let af_wide = CellRect::new(1, 1, 3, 3);
+        let mut g_peak_in_af = CellGrid::new_empty(12, 12);
+        *g_peak_in_af.get_mut(1, 1).unwrap() = make_cell_with_s(1, 1, 100, 1.0, &params);
+        *g_peak_in_af.get_mut(3, 3).unwrap() = make_cell_with_s(3, 3, 10, 16.0, &params);
+        *g_peak_in_af.get_mut(4, 3).unwrap() = make_cell_with_s(4, 3, 80, 8.0, &params);
+        for x in 8..11 {
+            *g_peak_in_af.get_mut(x, 8).unwrap() = make_cell_with_s(x, 8, 30, 4.0, &params);
+        }
+        assert_eq!(
+            photo_state(&g_peak_in_af, Some(af_wide), &params),
+            PhotoState::Elsewhere
+        );
     }
 }
