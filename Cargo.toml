@@ -7,6 +7,9 @@ edition = "2021"
 rawler = "0.8"
 zune-jpeg = "0.5"
 rayon = "1.12"
+wgpu = "24"
+pollster = "1.0"
+bytemuck = { version = "1.25", features = ["derive"] }
 
 [profile.release]
 lto = "thin"

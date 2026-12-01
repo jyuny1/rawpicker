@@ -12,6 +12,8 @@ use rayon::prelude::*;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::JpegDecoder;
 
+mod gpu;
+
 #[derive(Debug, Clone, Copy)]
 struct Roi {
     x: usize,
@@ -734,6 +736,93 @@ fn run() -> Result<(), Box<dyn Error>> {
         ms: clip_ms,
     });
 
+    // 2f. wgpu GPU Compute Benchmark
+    let cpu_compute_total_ms = demosaic_ms + sharp_ms + clip_ms;
+    let gpu_cfg = gpu::GpuBenchConfig {
+        width: raw.width,
+        height: raw.height,
+        r_pos: layout.r_pos,
+        g1_pos: layout.g1_pos,
+        g2_pos: layout.g2_pos,
+        b_pos: layout.b_pos,
+        black_bayer,
+        white_level,
+        wb_coeffs: raw.wb_coeffs,
+        peaking_threshold: peaking_thresh,
+        clip_threshold: clip_thresh as u32,
+        roi_x: roi.x,
+        roi_y: roi.y,
+        roi_w: roi.w,
+        roi_h: roi.h,
+    };
+
+    println!("[Step 6] wgpu GPU Compute Benchmark:");
+    let gpu_result = match gpu::run_gpu_benchmark(data, &gpu_cfg) {
+        Ok(res) => {
+            println!(
+                "  Selected   : {} ({}, {})",
+                res.adapter_name, res.adapter_backend, res.adapter_device_type
+            );
+            println!(
+                "  Output     : {}x{} RGBA8 ({:.2} MB, checksum={})",
+                res.out_width,
+                res.out_height,
+                (res.out_width * res.out_height * 4) as f64 / (1024.0 * 1024.0),
+                res.output_checksum
+            );
+            println!(
+                "  Timings    : init={:.2} ms, upload={:.2} ms, cold={:.2} ms, warm(avg5)={:.2} ms",
+                res.init_ms, res.upload_ms, res.dispatch_cold_ms, res.dispatch_warm_ms
+            );
+            println!(
+                "  Readback   : stats(32B)={:.2} ms, full({:.2} MB)={:.2} ms",
+                res.stats_readback_ms,
+                (res.out_width * res.out_height * 4) as f64 / (1024.0 * 1024.0),
+                res.full_readback_ms
+            );
+            let gpu_roi_mean = if res.roi_count > 0 {
+                res.roi_sum as f64 / res.roi_count as f64
+            } else {
+                0.0
+            };
+            println!(
+                "  GPU Stats  : peaking_cells={}, clipped(R/G/B)={}/{}/{}, ROI(samples={}, mean={:.2}, max={})",
+                res.peaking_count,
+                res.clipped_r,
+                res.clipped_g,
+                res.clipped_b,
+                res.roi_count,
+                gpu_roi_mean,
+                res.roi_max
+            );
+            timings.push(StepTiming {
+                name: "GPU init",
+                ms: res.init_ms,
+            });
+            timings.push(StepTiming {
+                name: "GPU upload",
+                ms: res.upload_ms,
+            });
+            timings.push(StepTiming {
+                name: "GPU compute (cold)",
+                ms: res.dispatch_cold_ms,
+            });
+            timings.push(StepTiming {
+                name: "GPU compute (warm avg5)",
+                ms: res.dispatch_warm_ms,
+            });
+            timings.push(StepTiming {
+                name: "GPU stats readback (32B)",
+                ms: res.stats_readback_ms,
+            });
+            Some(res)
+        }
+        Err(err) => {
+            println!("  GPU benchmark unavailable/failed: {err}");
+            None
+        }
+    };
+
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     println!();
     println!("=== Summary ===");
@@ -744,6 +833,70 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     println!("{:-<28}-+-{:-<10}", "", "");
     println!("{:<28} | {:>10.2}", "Total wall-clock", total_ms);
+
+    println!();
+    println!("=== CPU (rayon) vs GPU (wgpu) Comparison ===");
+    println!(
+        "{:<42} | {:>10} | {:>12}",
+        "Workload", "Time (ms)", "vs CPU"
+    );
+    println!("{:-<42}-+-{:-<10}-+-{:-<12}", "", "", "");
+    println!(
+        "{:<42} | {:>10.2} | {:>12}",
+        "CPU (rayon) demosaic + peaking + clip", cpu_compute_total_ms, "1.00x"
+    );
+    if let Some(res) = &gpu_result {
+        let gpu_first_frame_ms = res.upload_ms + res.dispatch_cold_ms + res.stats_readback_ms;
+        let gpu_interactive_ms = res.dispatch_warm_ms + res.stats_readback_ms;
+        let fmt_speedup = |gpu_ms: f64| -> String {
+            if gpu_ms > 0.0 {
+                format!("{:.2}x", cpu_compute_total_ms / gpu_ms)
+            } else {
+                "N/A".to_string()
+            }
+        };
+        println!(
+            "{:<42} | {:>10.2} | {:>12}",
+            "GPU upload (RAW -> VRAM)", res.upload_ms, "-"
+        );
+        println!(
+            "{:<42} | {:>10.2} | {:>12}",
+            "GPU cold compute",
+            res.dispatch_cold_ms,
+            fmt_speedup(res.dispatch_cold_ms)
+        );
+        println!(
+            "{:<42} | {:>10.2} | {:>12}",
+            "GPU warm compute (avg 5)",
+            res.dispatch_warm_ms,
+            fmt_speedup(res.dispatch_warm_ms)
+        );
+        println!(
+            "{:<42} | {:>10.2} | {:>12}",
+            "GPU stats readback (32B)", res.stats_readback_ms, "-"
+        );
+        println!(
+            "{:<42} | {:>10.2} | {:>12}",
+            "GPU first frame (upload + cold + stats)",
+            gpu_first_frame_ms,
+            fmt_speedup(gpu_first_frame_ms)
+        );
+        println!(
+            "{:<42} | {:>10.2} | {:>12}",
+            "GPU interactive (warm + stats)",
+            gpu_interactive_ms,
+            fmt_speedup(gpu_interactive_ms)
+        );
+        println!(
+            "{:<42} | {:>10.2} | {:>12}",
+            "GPU full RGBA8 readback (staging copy)", res.full_readback_ms, "-"
+        );
+    } else {
+        println!(
+            "{:<42} | {:>10} | {:>12}",
+            "GPU (wgpu)", "unavailable", "-"
+        );
+    }
 
     Ok(())
 }
