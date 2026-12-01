@@ -19,6 +19,12 @@ pub const MISMATCH_EQUALIZE_SE_MULT: f64 = 3.0;
 /// Step 12 multi-file tie-group threshold multiplier: |Delta lnR| < 3 * SE_comb.
 pub const TIE_GROUP_SE_MULT: f64 = 3.0;
 
+/// Minimum variance floor factor for covariance-adjusted SE(lnR): 0.25 * (rel_k^2 + rel_{k+1}^2).
+pub const SE_LNR_COV_FLOOR_FACTOR: f64 = 0.25;
+
+/// Minimum number of AF cells with `n_r > 0` required for leave-one-cell-out jackknife.
+pub const JACKKNIFE_MIN_CELLS: usize = 4;
+
 /// Derivative order used for multi-band energy computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
@@ -143,6 +149,8 @@ pub struct FocusParams {
     /// Fixed noise model `(a, b)`; skips the noise fit (SE = 0, eps = 0, not equalized).
     /// For tests and diagnostics only.
     pub noise_override: Option<(f64, f64)>,
+    /// Low-SNR threshold on AF coarse-band `z_{k+1}` (`0.0` = not set).
+    pub z_low: f64,
 }
 
 impl Default for FocusParams {
@@ -168,11 +176,12 @@ impl Default for FocusParams {
             frame_min_valid_cells: 20,
             parallel_inner: true,
             noise_override: None,
+            z_low: 0.0,
         }
     }
 }
 
-/// Startup Monte Carlo calibration constants (n_k, c_k, s_analytic).
+/// Startup Monte Carlo calibration constants (n_k, c_k, rho0_k, s_analytic).
 #[derive(Debug, Clone, Copy)]
 pub struct ReferenceStats {
     /// Numeric noise gains n_k[order][band] for unit-variance white noise.
@@ -181,6 +190,8 @@ pub struct ReferenceStats {
     pub n_k_analytic: [[f64; 3]; 2],
     /// Cell-sum correlation factors c_k[order][band] from MC noise images.
     pub c_k: [[f64; 3]; 2],
+    /// Noise-only adjacent-band cell-sum correlations `rho0_k[order][pair]` for pairs `(0,1)` and `(1,2)`.
+    pub rho0_k: [[f64; 2]; 2],
     /// Gate noise scale s_analytic = p25(E_c) / 0.7585 on unit-variance white noise.
     pub s_analytic: f64,
 }
@@ -277,6 +288,9 @@ pub struct RatioStats {
     pub detected: bool,
     pub ln_r: Option<f64>,
     pub se: Option<f64>,
+    pub se_lnr_cov: Option<f64>,
+    pub se_lnr_indep: Option<f64>,
+    pub se_cov_clamped: bool,
 }
 
 impl Default for RatioStats {
@@ -286,6 +300,9 @@ impl Default for RatioStats {
             detected: false,
             ln_r: None,
             se: None,
+            se_lnr_cov: None,
+            se_lnr_indep: None,
+            se_cov_clamped: false,
         }
     }
 }
@@ -319,6 +336,9 @@ pub struct RegionSummary {
     pub state: RegionState,
     pub ln_r: Option<f64>,
     pub se: Option<f64>,
+    pub se_lnr_cov: Option<f64>,
+    pub se_lnr_indep: Option<f64>,
+    pub se_cov_clamped: bool,
     pub z_k: Option<f64>,
     pub z_k1: Option<f64>,
     pub textured_cells: usize,
@@ -328,6 +348,25 @@ pub struct RegionSummary {
 }
 
 impl RegionSummary {
+    /// Construct a `NoTexture` summary with zeroed counts.
+    pub fn no_texture() -> Self {
+        Self {
+            pair: None,
+            state: RegionState::NoTexture,
+            ln_r: None,
+            se: None,
+            se_lnr_cov: None,
+            se_lnr_indep: None,
+            se_cov_clamped: false,
+            z_k: None,
+            z_k1: None,
+            textured_cells: 0,
+            clipped_frac: 0.0,
+            n_r: 0,
+            s_g: 0.0,
+        }
+    }
+
     /// True when the coarse band of the pair is significant (`z_{k+1} >= z_thresh`).
     #[inline]
     pub fn is_valid(&self) -> bool {
@@ -350,6 +389,18 @@ pub struct AfSummary {
     pub detected_frac: f64,
     pub n_valid_cells: usize,
     pub af_cell_rect: Option<CellRect>,
+    /// Leave-one-cell-out jackknife standard error `sigma_jk` across AF cells with `n_r > 0`.
+    pub sigma_jk: Option<f64>,
+    /// True when AF jackknife could not be computed (`< 4` cells with `n_r > 0` or invalid LOO ratio).
+    pub jk_insufficient: bool,
+    /// Total single-photo SE: `sqrt(se_lnr_cov^2 + sigma_jk^2)`.
+    pub se_tot_photo: Option<f64>,
+    /// Mean black-subtracted `H_lin` (DN) over AF `R` pixels.
+    pub mean_level_dn: Option<f64>,
+    /// Coarse-band `z_{k+1}` of the selected AF pair.
+    pub z_k1: Option<f64>,
+    /// True when `z_low > 0.0` and `z_{k+1} < z_low`.
+    pub low_snr: bool,
 }
 
 /// Frame map summary (Step 11) for one derivative order.
@@ -380,6 +431,7 @@ pub struct FocusAnalysis {
     pub grid_w: usize,
     pub grid_h: usize,
     pub z_thresh: f64,
+    pub rho0_k: [[f64; 2]; 2],
     pub noise_fit: NoiseFitResult,
     pub mismatch: MismatchResult,
     pub gate: GateResult,
@@ -843,10 +895,23 @@ pub fn compute_reference_stats(params: &FocusParams) -> Result<ReferenceStats, S
             }
             let (b0_l, b0_g) = compute_b0_energies(&full_noise, full_w, full_h, layout, 0.0, 0.0, 1.0, false);
 
-            // Independent unit-variance N(0, 1) half-res plane for B1, B2, and s_analytic.
+            // Derive unit-variance N(0, 1) half-res plane from the same green samples:
+            // (G1 + G2) / sqrt(2) preserves the shared-sample noise coupling between B0 and B1/B2.
+            let (g1x, g1y) = layout.g1;
+            let (g2x, g2y) = layout.g2;
+            let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
             let mut half_noise = vec![0.0_f64; half_w * half_h];
-            for v in &mut half_noise {
-                *v = rng.next_normal();
+            for hy in 0..half_h {
+                let y0 = hy * 2;
+                let row0 = &full_noise[y0 * full_w..(y0 + 1) * full_w];
+                let row1 = &full_noise[(y0 + 1) * full_w..(y0 + 2) * full_w];
+                let rows = [row0, row1];
+                for hx in 0..half_w {
+                    let x0 = hx * 2;
+                    let g1 = rows[g1y][x0 + g1x] as f64;
+                    let g2 = rows[g2y][x0 + g2x] as f64;
+                    half_noise[hy * half_w + hx] = (g1 + g2) * inv_sqrt2;
+                }
             }
 
             let b1_l = compute_log_energy(&half_noise, half_w, half_h, params.b1_sigma, false);
@@ -936,6 +1001,7 @@ pub fn compute_reference_stats(params: &FocusParams) -> Result<ReferenceStats, S
 
     let mut n_k = [[0.0_f64; 3]; 2];
     let mut c_k = [[0.0_f64; 3]; 2];
+    let mut rho0_k = [[0.0_f64; 2]; 2];
 
     for o in 0..2 {
         for k in 0..3 {
@@ -953,6 +1019,30 @@ pub fn compute_reference_stats(params: &FocusParams) -> Result<ReferenceStats, S
             let var_indep = cell_px * 2.0 * nk * nk;
             c_k[o][k] = var_emp / var_indep;
         }
+
+        for k in 0..2 {
+            let sk = &all_cell_sums[o][k];
+            let sk1 = &all_cell_sums[o][k + 1];
+            let m = sk.len();
+            let mean_k = sk.iter().sum::<f64>() / m as f64;
+            let mean_k1 = sk1.iter().sum::<f64>() / m as f64;
+            let mut var_k = 0.0_f64;
+            let mut var_k1 = 0.0_f64;
+            let mut cov = 0.0_f64;
+            for (&vk, &vk1) in sk.iter().zip(sk1.iter()) {
+                let dk = vk - mean_k;
+                let dk1 = vk1 - mean_k1;
+                var_k += dk * dk;
+                var_k1 += dk1 * dk1;
+                cov += dk * dk1;
+            }
+            let denom = (var_k * var_k1).sqrt();
+            rho0_k[o][k] = if denom > 0.0 {
+                (cov / denom).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
     }
 
     all_ec.sort_unstable_by(f64::total_cmp);
@@ -962,6 +1052,7 @@ pub fn compute_reference_stats(params: &FocusParams) -> Result<ReferenceStats, S
         n_k,
         n_k_analytic: analytic_noise_gains(params.b1_sigma, params.b2_sigma),
         c_k,
+        rho0_k,
         s_analytic,
     })
 }
@@ -1728,13 +1819,129 @@ fn accumulate_region_bands(
     }
 }
 
-fn summarize_region_pair(acc: &RegionAccum, pair: usize, z_thresh: f64) -> RegionSummary {
+/// Compute covariance-adjusted SE(lnR) and independent SE(lnR) from relative errors
+/// `rel_k = SE_k / P_k` and `rel_k1 = SE_{k+1} / P_{k+1}`, plus noise-only correlation `rho0`.
+///
+/// Returns `(se_lnr_cov, se_lnr_indep, clamped)` where `se_lnr_cov` is clamped at
+/// `sqrt(0.25 * (rel_k^2 + rel_k1^2))`.
+#[inline]
+pub fn se_lnr_with_cov(rel_k: f64, rel_k1: f64, rho0: f64) -> (f64, f64, bool) {
+    let indep_var = rel_k * rel_k + rel_k1 * rel_k1;
+    let cov_var = indep_var - 2.0 * rho0 * rel_k * rel_k1;
+    let floor_var = SE_LNR_COV_FLOOR_FACTOR * indep_var;
+    let clamped = cov_var < floor_var;
+    let se_cov = cov_var.max(floor_var).sqrt();
+    let se_indep = indep_var.sqrt();
+    (se_cov, se_indep, clamped)
+}
+
+/// Total single-photo standard error `sqrt(se_lnr_cov^2 + sigma_jk^2)`.
+#[inline]
+pub fn se_tot_photo(se_lnr_cov: f64, sigma_jk: f64) -> f64 {
+    (se_lnr_cov * se_lnr_cov + sigma_jk * sigma_jk).sqrt()
+}
+
+/// Leave-one-cell-out jackknife standard error `sigma_jk` of aggregate `lnR` on `pair`
+/// across cells in `rect` with `n_r > 0`.
+///
+/// Returns `None` if `pair >= 2`, fewer than 4 cells have `n_r > 0`, or any leave-one-out
+/// `P_k` / `P_{k+1}` sum is non-positive.
+pub fn jackknife_sigma_for_rect(
+    cells: &[CellData],
+    grid_w: usize,
+    grid_h: usize,
+    rect: CellRect,
+    order: Order,
+    pair: usize,
+) -> Option<f64> {
+    if pair >= 2 || grid_w == 0 || grid_h == 0 {
+        return None;
+    }
+    let o = order.idx();
+    let y0 = rect.y.min(grid_h);
+    let x0 = rect.x.min(grid_w);
+    let y1 = rect.y.saturating_add(rect.h).min(grid_h);
+    let x1 = rect.x.saturating_add(rect.w).min(grid_w);
+
+    let mut cell_ps: Vec<(f64, f64)> = Vec::new();
+    let mut p_k_tot = 0.0_f64;
+    let mut p_k1_tot = 0.0_f64;
+
+    for cy in y0..y1 {
+        for cx in x0..x1 {
+            let idx = cy * grid_w + cx;
+            if idx >= cells.len() {
+                continue;
+            }
+            let c = &cells[idx];
+            if c.n_r > 0 {
+                let pk = c.bands[o][pair].p;
+                let pk1 = c.bands[o][pair + 1].p;
+                p_k_tot += pk;
+                p_k1_tot += pk1;
+                cell_ps.push((pk, pk1));
+            }
+        }
+    }
+
+    let n = cell_ps.len();
+    if n < JACKKNIFE_MIN_CELLS {
+        return None;
+    }
+
+    let mut lnr_loo = Vec::with_capacity(n);
+    for (pk, pk1) in cell_ps {
+        let pk_minus = p_k_tot - pk;
+        let pk1_minus = p_k1_tot - pk1;
+        if pk_minus <= 0.0 || pk1_minus <= 0.0 {
+            return None;
+        }
+        let v = (pk_minus / pk1_minus).ln();
+        if !v.is_finite() {
+            return None;
+        }
+        lnr_loo.push(v);
+    }
+
+    let n_f = n as f64;
+    let mean = lnr_loo.iter().sum::<f64>() / n_f;
+    let ss = lnr_loo.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>();
+    let sigma_jk = (((n - 1) as f64 / n_f) * ss).sqrt();
+    if sigma_jk.is_finite() {
+        Some(sigma_jk)
+    } else {
+        None
+    }
+}
+
+/// Leave-one-cell-out jackknife standard error `sigma_jk` for the AF region on a given `pair`.
+pub fn af_jackknife_sigma(analysis: &FocusAnalysis, order: Order, pair: usize) -> Option<f64> {
+    let rect = analysis.af[order.idx()].af_cell_rect?;
+    jackknife_sigma_for_rect(
+        &analysis.cells,
+        analysis.grid_w,
+        analysis.grid_h,
+        rect,
+        order,
+        pair,
+    )
+}
+
+fn summarize_region_pair(
+    acc: &RegionAccum,
+    pair: usize,
+    z_thresh: f64,
+    rho0: f64,
+) -> RegionSummary {
     if pair >= 2 {
         return RegionSummary {
             pair: None,
             state: RegionState::NoTexture,
             ln_r: None,
             se: None,
+            se_lnr_cov: None,
+            se_lnr_indep: None,
+            se_cov_clamped: false,
             z_k: None,
             z_k1: None,
             textured_cells: acc.textured_cells,
@@ -1751,6 +1958,9 @@ fn summarize_region_pair(acc: &RegionAccum, pair: usize, z_thresh: f64) -> Regio
             state: RegionState::NoTexture,
             ln_r: None,
             se: None,
+            se_lnr_cov: None,
+            se_lnr_indep: None,
+            se_cov_clamped: false,
             z_k: Some(acc.z[pair]),
             z_k1: Some(acc.z[pair + 1]),
             textured_cells: acc.textured_cells,
@@ -1764,12 +1974,15 @@ fn summarize_region_pair(acc: &RegionAccum, pair: usize, z_thresh: f64) -> Regio
         let ln_r = (acc.p[pair] / acc.p[pair + 1]).ln();
         let rel_k = acc.se[pair] / acc.p[pair];
         let rel_k1 = acc.se[pair + 1] / acc.p[pair + 1];
-        let se_ln_r = (rel_k * rel_k + rel_k1 * rel_k1).sqrt();
+        let (se_cov, se_indep, clamped) = se_lnr_with_cov(rel_k, rel_k1, rho0);
         RegionSummary {
             pair: Some(pair),
             state: RegionState::Detected,
             ln_r: Some(ln_r),
-            se: Some(se_ln_r),
+            se: Some(se_cov),
+            se_lnr_cov: Some(se_cov),
+            se_lnr_indep: Some(se_indep),
+            se_cov_clamped: clamped,
             z_k: Some(acc.z[pair]),
             z_k1: Some(acc.z[pair + 1]),
             textured_cells: acc.textured_cells,
@@ -1783,6 +1996,9 @@ fn summarize_region_pair(acc: &RegionAccum, pair: usize, z_thresh: f64) -> Regio
             state: RegionState::NotDetected,
             ln_r: None,
             se: None,
+            se_lnr_cov: None,
+            se_lnr_indep: None,
+            se_cov_clamped: false,
             z_k: Some(acc.z[pair]),
             z_k1: Some(acc.z[pair + 1]),
             textured_cells: acc.textured_cells,
@@ -1802,25 +2018,34 @@ pub fn region_stats_for_pair(
     pair: usize,
 ) -> RegionSummary {
     let acc = accumulate_region_bands(analysis, rect, order);
-    summarize_region_pair(&acc, pair, analysis.z_thresh)
+    let rho0 = if pair < 2 {
+        analysis.rho0_k[order.idx()][pair]
+    } else {
+        0.0
+    };
+    summarize_region_pair(&acc, pair, analysis.z_thresh, rho0)
 }
 
 /// Aggregate region statistics (Step 9) over any rectangular set of cells.
 pub fn region_stats(analysis: &FocusAnalysis, rect: CellRect, order: Order) -> RegionSummary {
     let acc = accumulate_region_bands(analysis, rect, order);
     let z_thresh = analysis.z_thresh;
+    let o = order.idx();
 
     // Finest pair k in {0, 1} that is valid (z_{k+1} >= z_thresh).
     if acc.z[1] >= z_thresh {
-        summarize_region_pair(&acc, 0, z_thresh)
+        summarize_region_pair(&acc, 0, z_thresh, analysis.rho0_k[o][0])
     } else if acc.z[2] >= z_thresh {
-        summarize_region_pair(&acc, 1, z_thresh)
+        summarize_region_pair(&acc, 1, z_thresh, analysis.rho0_k[o][1])
     } else {
         RegionSummary {
             pair: None,
             state: RegionState::NoTexture,
             ln_r: None,
             se: None,
+            se_lnr_cov: None,
+            se_lnr_indep: None,
+            se_cov_clamped: false,
             z_k: None,
             z_k1: None,
             textured_cells: acc.textured_cells,
@@ -1881,29 +2106,26 @@ fn compute_af_summary(
     noise_a: f64,
     noise_b: f64,
     n_k: &[[f64; 3]; 2],
+    rho0_k: &[[f64; 2]; 2],
     af_cell_rect: Option<CellRect>,
     z_thresh: f64,
+    z_low: f64,
     order: Order,
 ) -> AfSummary {
     let Some(rect) = af_cell_rect else {
         return AfSummary {
-            aggregate: RegionSummary {
-                pair: None,
-                state: RegionState::NoTexture,
-                ln_r: None,
-                se: None,
-                z_k: None,
-                z_k1: None,
-                textured_cells: 0,
-                clipped_frac: 0.0,
-                n_r: 0,
-                s_g: 0.0,
-            },
+            aggregate: RegionSummary::no_texture(),
             p75_ln_r: None,
             p75_state: RegionState::NoTexture,
             detected_frac: 0.0,
             n_valid_cells: 0,
             af_cell_rect: None,
+            sigma_jk: None,
+            jk_insufficient: false,
+            se_tot_photo: None,
+            mean_level_dn: None,
+            z_k1: None,
+            low_snr: false,
         };
     };
 
@@ -1941,6 +2163,11 @@ fn compute_af_summary(
     } else {
         0.0
     };
+    let mean_level_dn = if n_r > 0 {
+        Some(s_g / n_r as f64)
+    } else {
+        None
+    };
 
     let mut p = [0.0_f64; 3];
     let mut se = [0.0_f64; 3];
@@ -1967,6 +2194,9 @@ fn compute_af_summary(
             state: RegionState::NoTexture,
             ln_r: None,
             se: None,
+            se_lnr_cov: None,
+            se_lnr_indep: None,
+            se_cov_clamped: false,
             z_k: None,
             z_k1: None,
             textured_cells,
@@ -1979,11 +2209,15 @@ fn compute_af_summary(
                 let ln_r = (p[k] / p[k + 1]).ln();
                 let rk = se[k] / p[k];
                 let rk1 = se[k + 1] / p[k + 1];
+                let (se_cov, se_indep, clamped) = se_lnr_with_cov(rk, rk1, rho0_k[o][k]);
                 RegionSummary {
                     pair: Some(k),
                     state: RegionState::Detected,
                     ln_r: Some(ln_r),
-                    se: Some((rk * rk + rk1 * rk1).sqrt()),
+                    se: Some(se_cov),
+                    se_lnr_cov: Some(se_cov),
+                    se_lnr_indep: Some(se_indep),
+                    se_cov_clamped: clamped,
                     z_k: Some(z[k]),
                     z_k1: Some(z[k + 1]),
                     textured_cells,
@@ -1997,6 +2231,9 @@ fn compute_af_summary(
                     state: RegionState::NotDetected,
                     ln_r: None,
                     se: None,
+                    se_lnr_cov: None,
+                    se_lnr_indep: None,
+                    se_cov_clamped: false,
                     z_k: Some(z[k]),
                     z_k1: Some(z[k + 1]),
                     textured_cells,
@@ -2008,6 +2245,19 @@ fn compute_af_summary(
         }
     };
 
+    let z_k1 = aggregate.z_k1;
+    let low_snr = z_low > 0.0 && z_k1.is_some_and(|zv| zv < z_low);
+
+    let (sigma_jk, jk_insufficient, se_tot_photo) =
+        if let (Some(k), Some(se_cov)) = (aggregate.pair, aggregate.se_lnr_cov) {
+            let sjk = jackknife_sigma_for_rect(cells, grid_w, grid_h, rect, order, k);
+            let insuff = sjk.is_none();
+            let tot = sjk.map(|s| se_tot_photo(se_cov, s));
+            (sjk, insuff, tot)
+        } else {
+            (None, false, None)
+        };
+
     // AF statistic 2 (p75): per-cell lnR on the AF pair k, over AF cells with z_{k+1} >= 3.
     let Some(k) = aggregate.pair else {
         return AfSummary {
@@ -2017,6 +2267,12 @@ fn compute_af_summary(
             detected_frac: 0.0,
             n_valid_cells: 0,
             af_cell_rect: Some(rect),
+            sigma_jk,
+            jk_insufficient,
+            se_tot_photo,
+            mean_level_dn,
+            z_k1,
+            low_snr,
         };
     };
 
@@ -2044,6 +2300,12 @@ fn compute_af_summary(
             detected_frac: 0.0,
             n_valid_cells: 0,
             af_cell_rect: Some(rect),
+            sigma_jk,
+            jk_insufficient,
+            se_tot_photo,
+            mean_level_dn,
+            z_k1,
+            low_snr,
         };
     }
 
@@ -2069,6 +2331,12 @@ fn compute_af_summary(
         detected_frac,
         n_valid_cells: n_valid,
         af_cell_rect: Some(rect),
+        sigma_jk,
+        jk_insufficient,
+        se_tot_photo,
+        mean_level_dn,
+        z_k1,
+        low_snr,
     }
 }
 
@@ -2477,19 +2745,31 @@ pub fn analyze_image<T: BayerSample>(
             for k in 0..2 {
                 let valid = bands[o][k + 1].z >= params.z_thresh;
                 let detected = valid && bands[o][k].z >= params.z_thresh;
-                let (ln_r, se) = if detected && bands[o][k].p > 0.0 && bands[o][k + 1].p > 0.0 {
-                    let lr = (bands[o][k].p / bands[o][k + 1].p).ln();
-                    let rk = bands[o][k].se / bands[o][k].p;
-                    let rk1 = bands[o][k + 1].se / bands[o][k + 1].p;
-                    (Some(lr), Some((rk * rk + rk1 * rk1).sqrt()))
-                } else {
-                    (None, None)
-                };
+                let (ln_r, se, se_lnr_cov, se_lnr_indep, se_cov_clamped) =
+                    if detected && bands[o][k].p > 0.0 && bands[o][k + 1].p > 0.0 {
+                        let lr = (bands[o][k].p / bands[o][k + 1].p).ln();
+                        let rk = bands[o][k].se / bands[o][k].p;
+                        let rk1 = bands[o][k + 1].se / bands[o][k + 1].p;
+                        let (se_cov, se_indep, clamped) =
+                            se_lnr_with_cov(rk, rk1, ref_stats.rho0_k[o][k]);
+                        (
+                            Some(lr),
+                            Some(se_cov),
+                            Some(se_cov),
+                            Some(se_indep),
+                            clamped,
+                        )
+                    } else {
+                        (None, None, None, None, false)
+                    };
                 ratios[o][k] = RatioStats {
                     valid,
                     detected,
                     ln_r,
                     se,
+                    se_lnr_cov,
+                    se_lnr_indep,
+                    se_cov_clamped,
                 };
             }
         }
@@ -2535,8 +2815,10 @@ pub fn analyze_image<T: BayerSample>(
         a,
         b,
         n_k,
+        &ref_stats.rho0_k,
         af_cell_rect,
         params.z_thresh,
+        params.z_low,
         Order::L,
     );
     let af_g = compute_af_summary(
@@ -2546,8 +2828,10 @@ pub fn analyze_image<T: BayerSample>(
         a,
         b,
         n_k,
+        &ref_stats.rho0_k,
         af_cell_rect,
         params.z_thresh,
+        params.z_low,
         Order::G,
     );
 
@@ -2562,6 +2846,7 @@ pub fn analyze_image<T: BayerSample>(
         grid_w,
         grid_h,
         z_thresh: params.z_thresh,
+        rho0_k: ref_stats.rho0_k,
         noise_fit,
         mismatch,
         gate,
@@ -2728,7 +3013,7 @@ pub fn compare_files(analyses: &[Option<&FocusAnalysis>], order: Order) -> Multi
             let ln_r = (p0 / p1).ln();
             let rk0 = se0 / p0;
             let rk1 = se1 / p1;
-            let se_ln_r = (rk0 * rk0 + rk1 * rk1).sqrt();
+            let (se_ln_r, _, _) = se_lnr_with_cov(rk0, rk1, an.rho0_k[o][kc]);
             detected_list.push((file_idx, ln_r, se_ln_r));
             entries[file_idx] = Some(FileComparisonEntry {
                 af_ln_r: Some(ln_r),
@@ -3069,5 +3354,156 @@ mod tests {
         assert_eq!(an_hi.af[0].aggregate.state, RegionState::NoTexture);
         let cmp = compare_files(&[Some(&an_hi)], Order::L);
         assert_eq!(cmp.common_pair, None);
+    }
+
+    fn make_test_cell(cx: usize, cy: usize, n_r: usize, p0: f64, p1: f64, p2: f64) -> CellData {
+        let mut bands = [[BandCellStats::default(); 3]; 2];
+        bands[0][0].p = p0;
+        bands[0][1].p = p1;
+        bands[0][2].p = p2;
+        CellData {
+            cx,
+            cy,
+            x0: cx * 64,
+            y0: cy * 64,
+            w_hr: 32,
+            h_hr: 32,
+            textured: n_r > 0,
+            clumps: if n_r > 0 { 2 } else { 0 },
+            clip_px: 0,
+            n_r,
+            s_g: n_r as f64 * 100.0,
+            bands,
+            ratios: [[RatioStats::default(); 2]; 2],
+        }
+    }
+
+    #[test]
+    fn jackknife_sigma_known_answer_and_insufficient_cells() {
+        // 4 cells with n_r > 0 in a 3x2 grid (2 cells have n_r == 0 and must be skipped):
+        // P0 = [200, 400, 200, 400] (sum 1200), P1 = [100, 100, 100, 100] (sum 400).
+        // LOO ratios: 1000/300 = 10/3 (x2) and 800/300 = 8/3 (x2).
+        // Mean = 0.5*(ln(10/3) + ln(8/3)), deviations = +-0.5*ln(1.25).
+        // sigma_jk = sqrt(3/4 * 4 * (0.5*ln(1.25))^2) = sqrt(0.75) * ln(1.25).
+        let cells = vec![
+            make_test_cell(0, 0, 10, 200.0, 100.0, 50.0),
+            make_test_cell(1, 0, 10, 400.0, 100.0, 50.0),
+            make_test_cell(2, 0, 0, 0.0, 0.0, 0.0),
+            make_test_cell(0, 1, 10, 200.0, 100.0, 50.0),
+            make_test_cell(1, 1, 10, 400.0, 100.0, 50.0),
+            make_test_cell(2, 1, 0, 0.0, 0.0, 0.0),
+        ];
+        let rect = CellRect::new(0, 0, 3, 2);
+        let sjk = jackknife_sigma_for_rect(&cells, 3, 2, rect, Order::L, 0)
+            .expect("jackknife with 4 active cells");
+        let expected = 0.75_f64.sqrt() * 1.25_f64.ln();
+        assert!(
+            (sjk - expected).abs() < 1e-12,
+            "sigma_jk={sjk:.12} vs expected={expected:.12}"
+        );
+
+        let tot = se_tot_photo(0.03, sjk);
+        assert!((tot - (0.03_f64 * 0.03 + expected * expected).sqrt()).abs() < 1e-12);
+
+        // Fewer than 4 cells with n_r > 0 (even with a 4th n_r==0 cell) must return None.
+        let sub_rect = CellRect::new(0, 0, 2, 2);
+        let mut three_cells = cells.clone();
+        three_cells[4].n_r = 0; // (cx=1, cy=1) now has n_r == 0 -> only 3 active cells in 2x2
+        assert!(jackknife_sigma_for_rect(&three_cells, 3, 2, sub_rect, Order::L, 0).is_none());
+        assert!(jackknife_sigma_for_rect(&cells, 3, 2, rect, Order::L, 2).is_none());
+    }
+
+    #[test]
+    fn se_lnr_cov_le_indep_and_clamp_floor() {
+        let (se_cov0, se_indep0, clamped0) = se_lnr_with_cov(0.04, 0.03, 0.0);
+        assert!(!clamped0);
+        assert!((se_indep0 - 0.05).abs() < 1e-12);
+        assert!((se_cov0 - 0.05).abs() < 1e-12);
+
+        let (se_cov1, se_indep1, clamped1) = se_lnr_with_cov(0.04, 0.03, 0.4);
+        assert!(!clamped1);
+        assert!(se_cov1 <= se_indep1);
+        let expected1 = (0.04_f64 * 0.04 + 0.03 * 0.03 - 2.0 * 0.4 * 0.04 * 0.03).sqrt();
+        assert!((se_cov1 - expected1).abs() < 1e-12);
+
+        // Strong positive correlation hits the 0.25 variance floor -> se_cov = 0.5 * se_indep.
+        let (se_cov2, se_indep2, clamped2) = se_lnr_with_cov(0.04, 0.04, 0.95);
+        assert!(clamped2);
+        assert!(se_cov2 <= se_indep2);
+        assert!((se_cov2 - 0.5 * se_indep2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rho0_k_in_unit_interval_for_default_params() {
+        let params = FocusParams::default();
+        let ref_stats = compute_reference_stats(&params).expect("ref stats");
+        for o in 0..2 {
+            for k in 0..2 {
+                let rho = ref_stats.rho0_k[o][k];
+                assert!(
+                    rho > 0.0 && rho < 1.0,
+                    "Order {} pair ({}, {}): rho0_k={rho} not in (0, 1)",
+                    if o == 0 { "L" } else { "G" },
+                    k,
+                    k + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn af_mean_level_and_low_snr_flag() {
+        let mut params = FocusParams::default();
+        params.parallel_inner = false;
+        let ref_stats = compute_reference_stats(&params).expect("ref stats");
+        let layout = BayerLayout::rggb();
+        let black = [BLACK_LEVEL as f64; 4];
+        let white = [MAX_DN as f64; 4];
+
+        let mut rad = vec![0.0_f32; WIDTH * HEIGHT];
+        let angle = 5.0_f64.to_radians();
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        for y in 0..HEIGHT {
+            for x in 320..WIDTH {
+                let d = (x as f64 - 672.0) * cos_a + (y as f64 - 512.0) * sin_a;
+                if d >= 0.0 {
+                    rad[y * WIDTH + x] = 4800.0;
+                }
+            }
+        }
+        let blurred = blur_separable(&rad, WIDTH, HEIGHT, 0.85);
+        let cal_img = generate_multilevel_flat(Iso::Iso64, 77);
+        let mut img = vec![0u16; WIDTH * HEIGHT];
+        for y in 0..HEIGHT {
+            for x in 0..256 {
+                img[y * WIDTH + x] = cal_img[y * WIDTH + x];
+            }
+            for x in 256..WIDTH {
+                img[y * WIDTH + x] = (blurred[y * WIDTH + x].max(0.0) + BLACK_LEVEL).round() as u16;
+            }
+        }
+        let af_box = Some(AfBox {
+            cx: 672.0,
+            cy: 512.0,
+            w: 256.0,
+            h: 256.0,
+        });
+
+        let an_default = analyze_image(&img, WIDTH, HEIGHT, layout, black, white, None, af_box, &ref_stats, &params)
+            .expect("analysis default z_low");
+        let af = &an_default.af[0];
+        assert!(!af.low_snr);
+        assert_eq!(af.z_k1, af.aggregate.z_k1);
+        assert!(af.mean_level_dn.expect("mean_level_dn") > 1000.0);
+        assert!(!af.jk_insufficient);
+        assert!(af.sigma_jk.is_some());
+        assert!(af.se_tot_photo.is_some());
+        assert!(af.aggregate.se_lnr_cov.unwrap() <= af.aggregate.se_lnr_indep.unwrap());
+
+        params.z_low = 1e9;
+        let an_low = analyze_image(&img, WIDTH, HEIGHT, layout, black, white, None, af_box, &ref_stats, &params)
+            .expect("analysis high z_low");
+        assert!(an_low.af[0].low_snr);
     }
 }
