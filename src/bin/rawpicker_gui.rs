@@ -24,6 +24,7 @@ use rawpicker::focus::{
     self, BayerLayout, FocusParams, NoiseFitKind, Order, ReferenceStats, RegionState,
 };
 use rawpicker::focus_gpu::{FocusGpuEngine, RawDevelopOutput, RawDevelopParams};
+use rawpicker::nef_writer::{self, NefExportReport};
 use rawpicker::nikon_af::{self, AfAreaMode, FocusMode, FocusResult, NikonExifSummary};
 
 const LRU_CAPACITY: usize = 6;
@@ -145,6 +146,7 @@ struct AnalysisMetrics {
     pub gpu_adapter: Option<String>,
     pub gpu_compute_ms: Option<f64>,
     pub gpu_upload_ms: Option<f64>,
+    black_level: u16,
     black_level_fix_enabled: bool,
     black_level_fix: Option<BlackLevelFixResult>,
     black_level_fix_ms: Option<f64>,
@@ -226,6 +228,16 @@ enum WorkerEvent {
         path: PathBuf,
         message: String,
     },
+}
+
+enum ExportStatus {
+    Running,
+    Success(String),
+    Error(String),
+}
+
+enum ExportEvent {
+    Finished(Result<NefExportReport, String>),
 }
 
 struct JpegPreview {
@@ -321,6 +333,11 @@ struct RawPickerApp {
     show_heatmap: bool,
     heatmap_opacity: f32,
     viewport: ViewportState,
+
+    export_in_progress: bool,
+    export_status: Option<ExportStatus>,
+    export_evt_tx: mpsc::Sender<ExportEvent>,
+    export_evt_rx: mpsc::Receiver<ExportEvent>,
 }
 
 impl RawPickerApp {
@@ -347,6 +364,8 @@ impl RawPickerApp {
         thread::spawn(move || {
             thumb_worker_loop(thumb_req_rx, thumb_evt_tx, thumb_worker_gen, thumb_ctx)
         });
+
+        let (export_evt_tx, export_evt_rx) = mpsc::channel::<ExportEvent>();
 
         let mut app = Self {
             folder: None,
@@ -385,6 +404,10 @@ impl RawPickerApp {
             show_heatmap: false,
             heatmap_opacity: DEFAULT_HEATMAP_OPACITY,
             viewport: ViewportState::default(),
+            export_in_progress: false,
+            export_status: None,
+            export_evt_tx,
+            export_evt_rx,
         };
 
         if let Some(folder) = initial_folder {
@@ -505,6 +528,9 @@ impl RawPickerApp {
         self.scroll_filmstrip_to_selected = true;
         self.status_error = None;
         self.viewport = ViewportState::default();
+        if !self.export_in_progress {
+            self.export_status = None;
+        }
 
         let path = self.files[idx].clone();
 
@@ -1216,12 +1242,71 @@ impl RawPickerApp {
             self.load_folder(picked, None);
         }
     }
+
+    fn drain_export_events(&mut self) {
+        while let Ok(evt) = self.export_evt_rx.try_recv() {
+            match evt {
+                ExportEvent::Finished(res) => {
+                    self.export_in_progress = false;
+                    match res {
+                        Ok(report) => {
+                            let name = report
+                                .out_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("output.NEF");
+                            self.export_status = Some(ExportStatus::Success(format!(
+                                "Exported {name} (fixed {} px, verified)",
+                                report.fix_result.pixels_fixed
+                            )));
+                        }
+                        Err(err) => {
+                            self.export_status = Some(ExportStatus::Error(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_export_dialog(&mut self, ctx: &egui::Context, src_path: &Path, black_level: u16) {
+        if self.export_in_progress {
+            return;
+        }
+        let stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("photo");
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}_fixed.NEF"))
+            .add_filter("Nikon NEF", &["NEF", "nef"]);
+        if let Some(parent) = src_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(dst_path) = dialog.save_file() else {
+            return;
+        };
+
+        self.export_in_progress = true;
+        self.export_status = Some(ExportStatus::Running);
+
+        let src = src_path.to_path_buf();
+        let tx = self.export_evt_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = nef_writer::export_fixed_nef_file(&src, &dst_path, black_level, true);
+            let _ = tx.send(ExportEvent::Finished(res));
+            ctx_clone.request_repaint();
+        });
+    }
 }
 
 impl eframe::App for RawPickerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_thumb_events(ctx);
         self.drain_worker_events(ctx);
+        self.drain_export_events();
         self.handle_keyboard(ctx);
 
         // Top toolbar
@@ -1577,7 +1662,7 @@ impl RawPickerApp {
         }
     }
 
-    fn render_side_panel(&self, ui: &mut egui::Ui) {
+    fn render_side_panel(&mut self, ui: &mut egui::Ui) {
         let Some(photo) = self.current_photo() else {
             ui.add_space(16.0);
             ui.heading("Inspector");
@@ -1798,6 +1883,43 @@ impl RawPickerApp {
                 ui.label("Analyzing 14-bit RAW...");
             });
             ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
+        }
+
+        let export_src_path = photo.path.clone();
+        let export_black_level = photo
+            .analysis
+            .as_ref()
+            .map(|a| a.black_level)
+            .unwrap_or(black_level_fix::BLACK_LEVEL_DEFAULT);
+
+        ui.add_space(6.0);
+        let export_clicked = ui
+            .add_enabled(
+                !self.export_in_progress,
+                egui::Button::new("Export Fixed NEF..."),
+            )
+            .clicked();
+
+        if let Some(ref status) = self.export_status {
+            ui.add_space(2.0);
+            match status {
+                ExportStatus::Running => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Exporting fixed NEF...");
+                    });
+                }
+                ExportStatus::Success(msg) => {
+                    ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
+                }
+                ExportStatus::Error(err) => {
+                    ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
+                }
+            }
+        }
+
+        if export_clicked {
+            self.start_export_dialog(ui.ctx(), &export_src_path, export_black_level);
         }
     }
 
@@ -2097,6 +2219,28 @@ fn render_metrics_grid(ui: &mut egui::Ui, m: &AnalysisMetrics, preview_ms: f64) 
             ui.end_row();
         });
 
+    if m.low_snr || m.noise_model_suspect {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if m.low_snr {
+                draw_pill(
+                    ui,
+                    "LOW SNR",
+                    egui::Color32::from_rgb(60, 42, 10),
+                    egui::Color32::from_rgb(255, 195, 55),
+                );
+            }
+            if m.noise_model_suspect {
+                draw_pill(
+                    ui,
+                    "NOISE MODEL SUSPECT",
+                    egui::Color32::from_rgb(65, 20, 14),
+                    egui::Color32::from_rgb(255, 100, 75),
+                );
+            }
+        });
+    }
+
     ui.add_space(4.0);
     if !m.black_level_fix_enabled {
         ui.colored_label(egui::Color32::from_gray(145), "Black level fix: off");
@@ -2124,28 +2268,6 @@ fn render_metrics_grid(ui: &mut egui::Ui, m: &AnalysisMetrics, preview_ms: f64) 
             egui::Color32::from_gray(145),
             "Black level fix: not needed",
         );
-    }
-
-    if m.low_snr || m.noise_model_suspect {
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if m.low_snr {
-                draw_pill(
-                    ui,
-                    "LOW SNR",
-                    egui::Color32::from_rgb(60, 42, 10),
-                    egui::Color32::from_rgb(255, 195, 55),
-                );
-            }
-            if m.noise_model_suspect {
-                draw_pill(
-                    ui,
-                    "NOISE MODEL SUSPECT",
-                    egui::Color32::from_rgb(65, 20, 14),
-                    egui::Color32::from_rgb(255, 100, 75),
-                );
-            }
-        });
     }
 }
 
@@ -4096,18 +4218,18 @@ fn run_stage2_analysis(
         return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
 
+    let black_level =
+        black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
     let (black_level_fix, black_level_fix_ms) = if black_level_fix_enabled
         && black_level_fix::is_nikon_z8_or_z9(&clean_make, &clean_model)
     {
-            let bl =
-                black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
-            let t_bl = Instant::now();
-            let res = black_level_fix::fix_black_level_in_place(&mut data, width, height, bl);
-            let ms = t_bl.elapsed().as_secs_f64() * 1000.0;
-            (Some(res), Some(ms))
-        } else {
-            (None, None)
-        };
+        let t_bl = Instant::now();
+        let res = black_level_fix::fix_black_level_in_place(&mut data, width, height, black_level);
+        let ms = t_bl.elapsed().as_secs_f64() * 1000.0;
+        (Some(res), Some(ms))
+    } else {
+        (None, None)
+    };
 
     let black = [
         black_f32[0] as f64,
@@ -4259,6 +4381,7 @@ fn run_stage2_analysis(
         gpu_adapter,
         gpu_compute_ms,
         gpu_upload_ms,
+        black_level,
         black_level_fix_enabled,
         black_level_fix,
         black_level_fix_ms,
