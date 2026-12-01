@@ -704,6 +704,7 @@ fn format_v11_cols(an: Option<&FocusAnalysis>, grp_res: &GroupFileResult, order:
             "NA".to_string(),
             "NA".to_string(),
             "NA".to_string(),
+            "NA".to_string(),
         ];
     };
 
@@ -733,6 +734,7 @@ fn format_v11_cols(an: Option<&FocusAnalysis>, grp_res: &GroupFileResult, order:
         fmt_opt_f64(af.mean_level_dn, 2),
         fmt_opt_f64(af.z_k1, 3),
         af.low_snr.to_string(),
+        af.af_clipped_warn.to_string(),
     ]
 }
 
@@ -941,6 +943,7 @@ fn run() -> Result<(), String> {
             "af_mean_dn",
             "af_z_k1",
             "low_snr",
+            "af_clipped_warn",
         ]
         .iter()
         .map(|s| (*s).to_string()),
