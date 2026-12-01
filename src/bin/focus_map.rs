@@ -1,0 +1,749 @@
+use std::env;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use rawler::decoders::RawDecodeParams;
+use rawler::rawsource::RawSource;
+use rawler::RawImageData;
+use rayon::prelude::*;
+
+use rawpicker::focus::{
+    analyze_image, compare_files, compute_reference_stats, AfBox, BayerLayout, FocusAnalysis,
+    FocusParams, Order, ReferenceStats, RegionState,
+};
+
+struct CliArgs {
+    manifest: PathBuf,
+    out_dir: PathBuf,
+    order: Order,
+    gate_k: Option<f64>,
+    gate_n_min: Option<u32>,
+    force_equalize: bool,
+}
+
+struct ManifestRow {
+    raw_fields: Vec<String>,
+    file_path: String,
+    af_box: Option<AfBox>,
+}
+
+fn print_usage(program: &str) {
+    eprintln!(
+        "Usage: {program} --manifest <manifest.tsv> --out <dir> [--order L|G] [--gate-k <f64>] [--gate-nmin <u32>] [--force-equalize]"
+    );
+}
+
+fn parse_order(s: &str) -> Result<Order, String> {
+    match s.trim() {
+        "L" | "l" => Ok(Order::L),
+        "G" | "g" => Ok(Order::G),
+        other => Err(format!("Invalid --order '{other}': expected L or G")),
+    }
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = env::args();
+    let program = args.next().unwrap_or_else(|| "focus_map".to_string());
+
+    let mut manifest: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut order = Order::L;
+    let mut gate_k: Option<f64> = None;
+    let mut gate_n_min: Option<u32> = None;
+    let mut force_equalize = false;
+
+    while let Some(arg) = args.next() {
+        if arg == "-h" || arg == "--help" {
+            print_usage(&program);
+            process::exit(0);
+        } else if arg == "--manifest" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --manifest".to_string())?;
+            manifest = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--manifest=") {
+            manifest = Some(PathBuf::from(v));
+        } else if arg == "--out" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --out".to_string())?;
+            out_dir = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--out=") {
+            out_dir = Some(PathBuf::from(v));
+        } else if arg == "--order" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --order".to_string())?;
+            order = parse_order(&v)?;
+        } else if let Some(v) = arg.strip_prefix("--order=") {
+            order = parse_order(v)?;
+        } else if arg == "--gate-k" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --gate-k".to_string())?;
+            gate_k = Some(
+                v.trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid --gate-k '{v}'"))?,
+            );
+        } else if let Some(v) = arg.strip_prefix("--gate-k=") {
+            gate_k = Some(
+                v.trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid --gate-k '{v}'"))?,
+            );
+        } else if arg == "--gate-nmin" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --gate-nmin".to_string())?;
+            gate_n_min = Some(
+                v.trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --gate-nmin '{v}'"))?,
+            );
+        } else if let Some(v) = arg.strip_prefix("--gate-nmin=") {
+            gate_n_min = Some(
+                v.trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid --gate-nmin '{v}'"))?,
+            );
+        } else if arg == "--force-equalize" {
+            force_equalize = true;
+        } else {
+            return Err(format!("Unknown argument '{arg}'"));
+        }
+    }
+
+    let manifest = manifest.ok_or_else(|| "Missing required --manifest <manifest.tsv>".to_string())?;
+    let out_dir = out_dir.ok_or_else(|| "Missing required --out <dir>".to_string())?;
+    if let Some(k) = gate_k {
+        if !k.is_finite() || k <= 0.0 {
+            return Err(format!("--gate-k must be positive finite, got {k}"));
+        }
+    }
+    if let Some(n) = gate_n_min {
+        if n == 0 {
+            return Err("--gate-nmin must be >= 1".to_string());
+        }
+    }
+
+    Ok(CliArgs {
+        manifest,
+        out_dir,
+        order,
+        gate_k,
+        gate_n_min,
+        force_equalize,
+    })
+}
+
+fn parse_optional_f64(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("na") || t.eq_ignore_ascii_case("none") || t == "-" {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn read_manifest(path: &Path) -> Result<(Vec<String>, Vec<ManifestRow>), String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read manifest '{}': {e}", path.display()))?;
+    let mut lines = content.lines().filter(|l| !l.trim().is_empty());
+
+    let header_line = lines
+        .next()
+        .ok_or_else(|| format!("Manifest '{}' is empty", path.display()))?;
+    let headers: Vec<String> = header_line.split('\t').map(|s| s.to_string()).collect();
+
+    let find_col = |name: &str| -> Result<usize, String> {
+        headers
+            .iter()
+            .position(|h| h.trim() == name)
+            .ok_or_else(|| format!("Manifest '{}' missing required column '{name}'", path.display()))
+    };
+
+    let idx_file = find_col("file")?;
+    let idx_x = find_col("af_x")?;
+    let idx_y = find_col("af_y")?;
+    let idx_w = find_col("af_w")?;
+    let idx_h = find_col("af_h")?;
+
+    let mut rows = Vec::new();
+    for (line_no, line) in lines.enumerate() {
+        let mut fields: Vec<String> = line.split('\t').map(|s| s.to_string()).collect();
+        if fields.len() < headers.len() {
+            fields.resize(headers.len(), String::new());
+        } else if fields.len() > headers.len() {
+            return Err(format!(
+                "Manifest line {} has {} columns, expected {}",
+                line_no + 2,
+                fields.len(),
+                headers.len()
+            ));
+        }
+
+        let file_path = fields[idx_file].trim().to_string();
+        if file_path.is_empty() {
+            return Err(format!("Manifest line {} has empty 'file' column", line_no + 2));
+        }
+
+        let af_box = match (
+            parse_optional_f64(&fields[idx_x]),
+            parse_optional_f64(&fields[idx_y]),
+            parse_optional_f64(&fields[idx_w]),
+            parse_optional_f64(&fields[idx_h]),
+        ) {
+            (Some(cx), Some(cy), Some(w), Some(h)) if w > 0.0 && h > 0.0 => {
+                Some(AfBox { cx, cy, w, h })
+            }
+            _ => None,
+        };
+
+        rows.push(ManifestRow {
+            raw_fields: fields,
+            file_path,
+            af_box,
+        });
+    }
+
+    Ok((headers, rows))
+}
+
+fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
+    if cfa.width != 2 || cfa.height != 2 {
+        return Err(format!(
+            "Unsupported CFA dimensions {}x{} (expected 2x2 Bayer)",
+            cfa.width, cfa.height
+        ));
+    }
+
+    let mut r = None;
+    let mut b = None;
+    let mut g = Vec::with_capacity(2);
+
+    for dy in 0..2 {
+        for dx in 0..2 {
+            match cfa.color_at(dy, dx) {
+                0 => r = Some((dx, dy)),
+                1 => g.push((dx, dy)),
+                2 => b = Some((dx, dy)),
+                other => {
+                    return Err(format!(
+                        "Unsupported CFA color index {other} at ({dx},{dy}) in '{cfa}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    let r = r.ok_or_else(|| format!("CFA '{cfa}' is missing Red channel"))?;
+    let b = b.ok_or_else(|| format!("CFA '{cfa}' is missing Blue channel"))?;
+    if g.len() != 2 {
+        return Err(format!("CFA '{cfa}' expected 2 Green pixels, found {}", g.len()));
+    }
+
+    let layout = BayerLayout {
+        r,
+        g1: g[0],
+        g2: g[1],
+        b,
+    };
+    layout.validate()?;
+    Ok(layout)
+}
+
+fn process_one_file(
+    row: &ManifestRow,
+    manifest_dir: Option<&Path>,
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+) -> Result<FocusAnalysis, String> {
+    let direct_path = Path::new(&row.file_path);
+    let resolved = if direct_path.exists() {
+        direct_path.to_path_buf()
+    } else if let Some(dir) = manifest_dir {
+        let candidate = dir.join(direct_path);
+        if candidate.exists() {
+            candidate
+        } else {
+            direct_path.to_path_buf()
+        }
+    } else {
+        direct_path.to_path_buf()
+    };
+
+    let bytes = fs::read(&resolved)
+        .map_err(|e| format!("Failed to read '{}': {e}", resolved.display()))?;
+    let rawfile = RawSource::new_from_slice(&bytes);
+    let decoder =
+        rawler::get_decoder(&rawfile).map_err(|e| format!("Decoder init failed: {e}"))?;
+    let raw = decoder
+        .raw_image(&rawfile, &RawDecodeParams::default(), false)
+        .map_err(|e| format!("RAW decode failed: {e}"))?;
+
+    let data = match raw.data {
+        RawImageData::Integer(ref buf) => buf,
+        RawImageData::Float(_) => {
+            return Err("Expected RawImageData::Integer(u16), got Float".to_string());
+        }
+    };
+    if raw.cpp != 1 {
+        return Err(format!("Expected cpp=1 Bayer data, got cpp={}", raw.cpp));
+    }
+    if raw.whitelevel.0.is_empty() {
+        return Err("RAW metadata missing whitelevel".to_string());
+    }
+
+    let layout = detect_bayer_layout(&raw.camera.cfa)?;
+    let black_f32 = raw.blacklevel.as_bayer_array();
+    let white_f32 = raw.whitelevel.as_bayer_array();
+    let black = [
+        black_f32[0] as f64,
+        black_f32[1] as f64,
+        black_f32[2] as f64,
+        black_f32[3] as f64,
+    ];
+    let white = [
+        white_f32[0] as f64,
+        white_f32[1] as f64,
+        white_f32[2] as f64,
+        white_f32[3] as f64,
+    ];
+    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
+
+    analyze_image(
+        data,
+        raw.width,
+        raw.height,
+        layout,
+        black,
+        white,
+        crop_area,
+        row.af_box,
+        ref_stats,
+        params,
+    )
+}
+
+fn fmt_opt_f64(v: Option<f64>, prec: usize) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{x:.prec$}"),
+        _ => "NA".to_string(),
+    }
+}
+
+fn fmt_opt_usize(v: Option<usize>) -> String {
+    match v {
+        Some(x) => x.to_string(),
+        None => "NA".to_string(),
+    }
+}
+
+fn write_cells_csv(path: &Path, an: &FocusAnalysis, default_order: Order) -> Result<(), String> {
+    let file =
+        File::create(path).map_err(|e| format!("Failed to create '{}': {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+
+    writeln!(
+        w,
+        "cx,cy,x0,y0,textured,clumps,clip_px,n_R,\
+        L_P0,L_SE0,L_z0,L_P1,L_SE1,L_z1,L_P2,L_SE2,L_z2,\
+        G_P0,G_SE0,G_z0,G_P1,G_SE1,G_z1,G_P2,G_SE2,G_z2,\
+        L_lnR0,L_se0,L_lnR1,L_se1,G_lnR0,G_se0,G_lnR1,G_se1,\
+        frame_lnR,frame_se,frame_state,in_focus"
+    )
+    .map_err(|e| format!("Write failed for '{}': {e}", path.display()))?;
+
+    let frame = &an.frame[default_order.idx()];
+    for (idx, c) in an.cells.iter().enumerate() {
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{},{},\
+            {:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},\
+            {:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},\
+            {},{},{},{},{},{},{},{},\
+            {},{},{},{}",
+            c.cx,
+            c.cy,
+            c.x0,
+            c.y0,
+            c.textured,
+            c.clumps,
+            c.clip_px,
+            c.n_r,
+            c.bands[0][0].p,
+            c.bands[0][0].se,
+            c.bands[0][0].z,
+            c.bands[0][1].p,
+            c.bands[0][1].se,
+            c.bands[0][1].z,
+            c.bands[0][2].p,
+            c.bands[0][2].se,
+            c.bands[0][2].z,
+            c.bands[1][0].p,
+            c.bands[1][0].se,
+            c.bands[1][0].z,
+            c.bands[1][1].p,
+            c.bands[1][1].se,
+            c.bands[1][1].z,
+            c.bands[1][2].p,
+            c.bands[1][2].se,
+            c.bands[1][2].z,
+            fmt_opt_f64(c.ratios[0][0].ln_r, 5),
+            fmt_opt_f64(c.ratios[0][0].se, 5),
+            fmt_opt_f64(c.ratios[0][1].ln_r, 5),
+            fmt_opt_f64(c.ratios[0][1].se, 5),
+            fmt_opt_f64(c.ratios[1][0].ln_r, 5),
+            fmt_opt_f64(c.ratios[1][0].se, 5),
+            fmt_opt_f64(c.ratios[1][1].ln_r, 5),
+            fmt_opt_f64(c.ratios[1][1].se, 5),
+            fmt_opt_f64(frame.cell_frame_ln_r[idx], 5),
+            fmt_opt_f64(frame.cell_frame_se[idx], 5),
+            frame.cell_frame_state[idx].label(),
+            frame.cell_in_focus[idx]
+        )
+        .map_err(|e| format!("Write failed for '{}': {e}", path.display()))?;
+    }
+
+    w.flush()
+        .map_err(|e| format!("Flush failed for '{}': {e}", path.display()))?;
+    Ok(())
+}
+
+fn write_params_txt(path: &Path, params: &FocusParams, ref_stats: &ReferenceStats) -> Result<(), String> {
+    let file =
+        File::create(path).map_err(|e| format!("Failed to create '{}': {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+
+    writeln!(w, "focus_map v1 parameters")
+        .and_then(|_| writeln!(w, "default_order={}", params.default_order.label()))
+        .and_then(|_| writeln!(w, "alt_order={}", params.default_order.other().label()))
+        .and_then(|_| writeln!(w, "tile_cells={}", params.tile_cells))
+        .and_then(|_| writeln!(w, "cell_size_half_res={}", params.cell_size_half_res))
+        .and_then(|_| writeln!(w, "pre_fit_clip_margin={:.2}", params.pre_fit_clip_margin))
+        .and_then(|_| writeln!(w, "clip_margin_sigma={:.2}", params.clip_margin_sigma))
+        .and_then(|_| writeln!(w, "b1_sigma={:.3}", params.b1_sigma))
+        .and_then(|_| writeln!(w, "b2_sigma={:.3}", params.b2_sigma))
+        .and_then(|_| writeln!(w, "r_max={}", params.r_max))
+        .and_then(|_| writeln!(w, "gate_sigma={:.3}", params.gate_sigma))
+        .and_then(|_| writeln!(w, "gate_k={:.4}", params.gate_k))
+        .and_then(|_| writeln!(w, "gate_n_min={}", params.gate_n_min))
+        .and_then(|_| writeln!(w, "gate_dilate_r={}", params.gate_dilate_r))
+        .and_then(|_| writeln!(w, "force_equalize={}", params.force_equalize))
+        .and_then(|_| writeln!(w, "z_thresh={:.2}", params.z_thresh))
+        .and_then(|_| writeln!(w, "frame_min_valid_cells={}", params.frame_min_valid_cells))
+        .and_then(|_| writeln!(w, "mc_images={}", params.mc_images))
+        .and_then(|_| writeln!(w, "mc_size={}", params.mc_size))
+        .and_then(|_| writeln!(w, "s_analytic={:.8}", ref_stats.s_analytic))
+        .and_then(|_| {
+            writeln!(
+                w,
+                "n_k_L=[{:.8}, {:.8}, {:.8}]",
+                ref_stats.n_k[0][0], ref_stats.n_k[0][1], ref_stats.n_k[0][2]
+            )
+        })
+        .and_then(|_| {
+            writeln!(
+                w,
+                "n_k_L_analytic=[{:.8}, {:.8}, {:.8}]",
+                ref_stats.n_k_analytic[0][0],
+                ref_stats.n_k_analytic[0][1],
+                ref_stats.n_k_analytic[0][2]
+            )
+        })
+        .and_then(|_| {
+            writeln!(
+                w,
+                "c_k_L=[{:.6}, {:.6}, {:.6}]",
+                ref_stats.c_k[0][0], ref_stats.c_k[0][1], ref_stats.c_k[0][2]
+            )
+        })
+        .and_then(|_| {
+            writeln!(
+                w,
+                "n_k_G=[{:.8}, {:.8}, {:.8}]",
+                ref_stats.n_k[1][0], ref_stats.n_k[1][1], ref_stats.n_k[1][2]
+            )
+        })
+        .and_then(|_| {
+            writeln!(
+                w,
+                "n_k_G_analytic=[{:.8}, {:.8}, {:.8}]",
+                ref_stats.n_k_analytic[1][0],
+                ref_stats.n_k_analytic[1][1],
+                ref_stats.n_k_analytic[1][2]
+            )
+        })
+        .and_then(|_| {
+            writeln!(
+                w,
+                "c_k_G=[{:.6}, {:.6}, {:.6}]",
+                ref_stats.c_k[1][0], ref_stats.c_k[1][1], ref_stats.c_k[1][2]
+            )
+        })
+        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+
+    w.flush()
+        .map_err(|e| format!("Failed to flush '{}': {e}", path.display()))?;
+    Ok(())
+}
+
+fn format_order_cols(
+    an: Option<&FocusAnalysis>,
+    comp: &rawpicker::focus::MultiFileComparison,
+    file_idx: usize,
+    order: Order,
+) -> Vec<String> {
+    let Some(an) = an else {
+        return vec!["NA".to_string(); 21];
+    };
+    let oi = order.idx();
+    let fr = &an.frame[oi];
+    let af = &an.af[oi];
+    let agg = &af.aggregate;
+
+    let bbox_str = match fr.in_focus_bbox {
+        Some((x, y, w, h)) => format!("{x},{y},{w},{h}"),
+        None => "NA".to_string(),
+    };
+    let cent_str = match fr.in_focus_centroid {
+        Some((cx, cy)) => format!("{cx:.1},{cy:.1}"),
+        None => "NA".to_string(),
+    };
+
+    let (kc_str, c_lnr, c_se, c_p75, c_rank, c_grp) = match (comp.common_pair, &comp.entries[file_idx]) {
+        (Some(kc), Some(ent)) => {
+            let lnr_s = match ent.state {
+                RegionState::Detected => fmt_opt_f64(ent.af_ln_r, 5),
+                _ => ent.state.label().to_string(),
+            };
+            (
+                kc.to_string(),
+                lnr_s,
+                fmt_opt_f64(ent.af_se, 5),
+                fmt_opt_f64(ent.af_p75_ln_r, 5),
+                fmt_opt_usize(ent.rank),
+                fmt_opt_usize(ent.tie_group),
+            )
+        }
+        _ => (
+            "no common band".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+        ),
+    };
+
+    let af_lnr_str = match agg.state {
+        RegionState::Detected => fmt_opt_f64(agg.ln_r, 5),
+        _ => agg.state.label().to_string(),
+    };
+    let af_p75_str = match af.p75_state {
+        RegionState::Detected => fmt_opt_f64(af.p75_ln_r, 5),
+        _ => af.p75_state.label().to_string(),
+    };
+
+    vec![
+        fmt_opt_usize(fr.frame_pair),
+        fr.in_focus_cells.to_string(),
+        bbox_str,
+        cent_str,
+        fr.af_overlap.to_string(),
+        fmt_opt_usize(agg.pair),
+        agg.state.label().to_string(),
+        af_lnr_str,
+        fmt_opt_f64(agg.se, 5),
+        fmt_opt_f64(agg.z_k, 3),
+        fmt_opt_f64(agg.z_k1, 3),
+        af_p75_str,
+        af.p75_state.label().to_string(),
+        format!("{:.4}", af.detected_frac),
+        format!("{:.4}", agg.clipped_frac),
+        kc_str,
+        c_lnr,
+        c_se,
+        c_p75,
+        c_rank,
+        c_grp,
+    ]
+}
+
+fn run() -> Result<(), String> {
+    let cli = parse_args()?;
+    fs::create_dir_all(&cli.out_dir)
+        .map_err(|e| format!("Failed to create output dir '{}': {e}", cli.out_dir.display()))?;
+
+    let (headers, rows) = read_manifest(&cli.manifest)?;
+    let manifest_dir = cli.manifest.parent();
+
+    let mut params = FocusParams::default();
+    params.default_order = cli.order;
+    if let Some(k) = cli.gate_k {
+        params.gate_k = k;
+    }
+    if let Some(n) = cli.gate_n_min {
+        params.gate_n_min = n;
+    }
+    params.force_equalize = cli.force_equalize;
+
+    let ref_stats = compute_reference_stats(&params)?;
+    write_params_txt(&cli.out_dir.join("params.txt"), &params, &ref_stats)?;
+
+    let total = rows.len();
+    let done_counter = AtomicUsize::new(0);
+
+    let results: Vec<Result<FocusAnalysis, String>> = rows
+        .par_iter()
+        .map(|row| {
+            let t0 = Instant::now();
+            let res = process_one_file(row, manifest_dir, &ref_stats, &params);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let idx = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            match &res {
+                Ok(_) => println!("[{idx}/{total}] {}: ok ({ms:.1} ms)", row.file_path),
+                Err(err) => println!("[{idx}/{total}] {}: ERR ({err}) ({ms:.1} ms)", row.file_path),
+            }
+            res
+        })
+        .collect();
+
+    let mut n_ok = 0usize;
+    let mut n_err = 0usize;
+    for (row, res) in rows.iter().zip(results.iter()) {
+        match res {
+            Ok(an) => {
+                n_ok += 1;
+                let stem = Path::new(&row.file_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image");
+                let csv_path = cli.out_dir.join(format!("{stem}.cells.csv"));
+                write_cells_csv(&csv_path, an, cli.order)?;
+            }
+            Err(_) => n_err += 1,
+        }
+    }
+
+    let opt_refs: Vec<Option<&FocusAnalysis>> =
+        results.iter().map(|r| r.as_ref().ok()).collect();
+    let comp_main = compare_files(&opt_refs, cli.order);
+    let comp_alt = compare_files(&opt_refs, cli.order.other());
+
+    // Write summary.tsv.
+    let summary_path = cli.out_dir.join("summary.tsv");
+    let summary_file = File::create(&summary_path)
+        .map_err(|e| format!("Failed to create '{}': {e}", summary_path.display()))?;
+    let mut sw = BufWriter::new(summary_file);
+
+    let mut out_headers = headers.clone();
+    out_headers.extend(
+        [
+            "status",
+            "noise_fit",
+            "a",
+            "b",
+            "se_a",
+            "se_b",
+            "eps",
+            "se_eps",
+            "equalized",
+            "s_emp_ratio",
+            "noise_model_suspect",
+            "frame_pair",
+            "in_focus_cells",
+            "in_focus_bbox",
+            "in_focus_centroid",
+            "af_overlap",
+            "af_pair",
+            "af_state",
+            "af_lnR",
+            "af_se",
+            "af_zk",
+            "af_zk1",
+            "af_p75_lnR",
+            "af_p75_state",
+            "af_detected_frac",
+            "af_clipped_frac",
+            "common_pair",
+            "common_lnR",
+            "common_se",
+            "common_p75_lnR",
+            "rank",
+            "tie_group",
+            "frame_pair_alt",
+            "in_focus_cells_alt",
+            "in_focus_bbox_alt",
+            "in_focus_centroid_alt",
+            "af_overlap_alt",
+            "af_pair_alt",
+            "af_state_alt",
+            "af_lnR_alt",
+            "af_se_alt",
+            "af_zk_alt",
+            "af_zk1_alt",
+            "af_p75_lnR_alt",
+            "af_p75_state_alt",
+            "af_detected_frac_alt",
+            "af_clipped_frac_alt",
+            "common_pair_alt",
+            "common_lnR_alt",
+            "common_se_alt",
+            "common_p75_lnR_alt",
+            "rank_alt",
+            "tie_group_alt",
+        ]
+        .iter()
+        .map(|s| (*s).to_string()),
+    );
+    writeln!(sw, "{}", out_headers.join("\t"))
+        .map_err(|e| format!("Failed to write '{}': {e}", summary_path.display()))?;
+
+    for (idx, (row, res)) in rows.iter().zip(results.iter()).enumerate() {
+        let mut cols = row.raw_fields.clone();
+        match res {
+            Ok(an) => {
+                cols.push("ok".to_string());
+                cols.push(an.noise_fit.kind.label().to_string());
+                cols.push(format!("{:.6}", an.noise_fit.a));
+                cols.push(format!("{:.4}", an.noise_fit.b));
+                cols.push(format!("{:.6}", an.noise_fit.se_a));
+                cols.push(format!("{:.4}", an.noise_fit.se_b));
+                cols.push(format!("{:.6}", an.mismatch.eps));
+                cols.push(format!("{:.6}", an.mismatch.se_eps));
+                cols.push(an.mismatch.equalized.to_string());
+                cols.push(fmt_opt_f64(an.gate.s_ratio, 4));
+                cols.push(an.gate.noise_model_suspect.to_string());
+                cols.extend(format_order_cols(Some(an), &comp_main, idx, cli.order));
+                cols.extend(format_order_cols(Some(an), &comp_alt, idx, cli.order.other()));
+            }
+            Err(err) => {
+                let sanitized = err.replace(['\t', '\n', '\r'], " ");
+                cols.push(format!("error: {sanitized}"));
+                cols.extend(vec!["NA".to_string(); 10]);
+                cols.extend(format_order_cols(None, &comp_main, idx, cli.order));
+                cols.extend(format_order_cols(None, &comp_alt, idx, cli.order.other()));
+            }
+        }
+        writeln!(sw, "{}", cols.join("\t"))
+            .map_err(|e| format!("Failed to write '{}': {e}", summary_path.display()))?;
+    }
+
+    sw.flush()
+        .map_err(|e| format!("Failed to flush '{}': {e}", summary_path.display()))?;
+
+    println!("done: {n_ok} ok, {n_err} errors");
+    Ok(())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("Error: {err}");
+        process::exit(1);
+    }
+}
