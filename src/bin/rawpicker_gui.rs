@@ -188,6 +188,7 @@ struct RawPickerApp {
     cache: VecDeque<CachedPhoto>,
     active_job_id: u64,
     latest_job_id: Arc<AtomicU64>,
+    in_flight_path: Option<PathBuf>,
     req_tx: mpsc::Sender<LoadRequest>,
     evt_rx: mpsc::Receiver<WorkerEvent>,
 
@@ -245,6 +246,7 @@ impl RawPickerApp {
             cache: VecDeque::with_capacity(LRU_CAPACITY),
             active_job_id: 0,
             latest_job_id,
+            in_flight_path: None,
             req_tx,
             evt_rx,
             thumbs: Vec::new(),
@@ -280,6 +282,18 @@ impl RawPickerApp {
                 self.files = files;
                 self.cache.clear();
                 self.viewport = ViewportState::default();
+                self.view_mode = if select_file.is_some() {
+                    ViewMode::Single
+                } else {
+                    ViewMode::Grid
+                };
+
+                self.active_job_id = self.active_job_id.saturating_add(1);
+                self.latest_job_id
+                    .store(self.active_job_id, Ordering::Relaxed);
+                self.in_flight_path = None;
+                self.loading_preview = false;
+                self.loading_analysis = false;
 
                 self.active_thumb_gen = self
                     .thumb_gen
@@ -290,8 +304,6 @@ impl RawPickerApp {
 
                 if self.files.is_empty() {
                     self.selected_idx = None;
-                    self.loading_preview = false;
-                    self.loading_analysis = false;
                     self.status_error = Some("No .NEF files found in folder.".to_string());
                     return;
                 }
@@ -331,11 +343,23 @@ impl RawPickerApp {
 
     fn open_selected_in_single_view(&mut self) {
         self.view_mode = ViewMode::Single;
-        if let Some(idx) = self.selected_idx {
-            self.select_index(idx);
-        } else if !self.files.is_empty() {
-            self.select_index(0);
+        self.load_selected();
+    }
+
+    fn load_selected(&mut self) {
+        if self.files.is_empty() {
+            return;
         }
+        let idx = self.selected_idx.unwrap_or(0).min(self.files.len() - 1);
+        let path = &self.files[idx];
+        let in_flight = self.in_flight_path.as_ref() == Some(path)
+            && (self.loading_preview || self.loading_analysis);
+        if in_flight {
+            self.selected_idx = Some(idx);
+            self.scroll_filmstrip_to_selected = true;
+            return;
+        }
+        self.select_index(idx);
     }
 
     fn move_grid_selection(&mut self, delta: isize) {
@@ -367,18 +391,27 @@ impl RawPickerApp {
                 self.loading_preview = false;
                 if !needs_analysis {
                     self.loading_analysis = false;
+                    self.in_flight_path = None;
                     return;
                 }
             }
         }
 
+        if self.in_flight_path.as_ref() == Some(&path)
+            && (self.loading_preview || self.loading_analysis)
+        {
+            return;
+        }
+
         self.active_job_id = self.active_job_id.saturating_add(1);
         let job_id = self.active_job_id;
         self.latest_job_id.store(job_id, Ordering::Relaxed);
+        self.in_flight_path = Some(path.clone());
         self.loading_preview = !self.has_cached_preview(&path);
         self.loading_analysis = true;
 
         if self.req_tx.send(LoadRequest { job_id, path }).is_err() {
+            self.in_flight_path = None;
             self.loading_preview = false;
             self.loading_analysis = false;
             self.status_error = Some("Background worker channel disconnected.".to_string());
@@ -447,11 +480,6 @@ impl RawPickerApp {
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 WorkerEvent::PreviewReady(payload) => {
-                    let is_current = self
-                        .selected_idx
-                        .and_then(|i| self.files.get(i))
-                        .is_some_and(|p| p == &payload.path);
-
                     let is_manual = payload.exif.focus_mode == FocusMode::Manual;
                     let badge = self
                         .analyzed_badges
@@ -498,7 +526,7 @@ impl RawPickerApp {
                         analysis_error: None,
                     });
 
-                    if is_current && payload.job_id == self.active_job_id {
+                    if payload.job_id == self.active_job_id {
                         self.loading_preview = false;
                     }
                 }
@@ -525,12 +553,9 @@ impl RawPickerApp {
                         entry.analysis = Some(payload.metrics);
                         entry.analysis_error = None;
                     }
-                    let is_current = self
-                        .selected_idx
-                        .and_then(|i| self.files.get(i))
-                        .is_some_and(|p| p == &payload.path);
-                    if is_current && payload.job_id == self.active_job_id {
+                    if payload.job_id == self.active_job_id {
                         self.loading_analysis = false;
+                        self.in_flight_path = None;
                     }
                 }
                 WorkerEvent::PreviewError {
@@ -542,10 +567,13 @@ impl RawPickerApp {
                         .selected_idx
                         .and_then(|i| self.files.get(i))
                         .is_some_and(|p| p == &path);
-                    if is_current && job_id == self.active_job_id {
+                    if job_id == self.active_job_id {
                         self.loading_preview = false;
                         self.loading_analysis = false;
-                        self.status_error = Some(message);
+                        self.in_flight_path = None;
+                        if is_current {
+                            self.status_error = Some(message);
+                        }
                     }
                 }
                 WorkerEvent::AnalysisError {
@@ -556,12 +584,9 @@ impl RawPickerApp {
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
                         entry.analysis_error = Some(message.clone());
                     }
-                    let is_current = self
-                        .selected_idx
-                        .and_then(|i| self.files.get(i))
-                        .is_some_and(|p| p == &path);
-                    if is_current && job_id == self.active_job_id {
+                    if job_id == self.active_job_id {
                         self.loading_analysis = false;
+                        self.in_flight_path = None;
                     }
                 }
             }
