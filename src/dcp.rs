@@ -257,7 +257,7 @@ impl<'a> DcpReader<'a> {
     }
 
     fn entry_ascii(&self, entry: &IfdEntry<'a>) -> Option<String> {
-        if entry.field_type != 2 {
+        if entry.field_type != 1 && entry.field_type != 2 {
             return None;
         }
         let bytes = self.entry_bytes(entry)?;
@@ -542,15 +542,23 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile, String> {
                 }
             }
             TAG_PROFILE_LOOK_TABLE_DIMS => {
-                if let Some(dims) = reader.entry_u32_list(entry, 3) {
-                    if dims.len() == 3 {
-                        look_table_dims = [dims[0], dims[1], dims[2]];
+                if entry.count == 3 {
+                    if let Some(dims) = reader.entry_u32_list(entry, 3) {
+                        if dims.len() == 3 {
+                            look_table_dims = [dims[0], dims[1], dims[2]];
+                        }
                     }
+                } else {
+                    look_table_dims = [0, 0, 0];
                 }
             }
             TAG_PROFILE_LOOK_TABLE_DATA => {
-                if let Some(data) = reader.entry_f32_list(entry, MAX_LOOK_TABLE_FLOATS) {
+                if (entry.count as usize) > MAX_LOOK_TABLE_FLOATS {
+                    look_table_data.clear();
+                } else if let Some(data) = reader.entry_f32_list(entry, MAX_LOOK_TABLE_FLOATS) {
                     look_table_data = data;
+                } else {
+                    look_table_data.clear();
                 }
             }
             TAG_PROFILE_LOOK_TABLE_ENCODING => {
@@ -567,6 +575,18 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile, String> {
 
     let color_matrix_1 =
         color_matrix_1.ok_or_else(|| "DCP missing required ColorMatrix1 (0xC621)".to_string())?;
+
+    let expected_look_floats = (look_table_dims[0] as usize)
+        .checked_mul(look_table_dims[1] as usize)
+        .and_then(|v| v.checked_mul(look_table_dims[2] as usize))
+        .and_then(|v| v.checked_mul(3));
+    if !matches!(
+        expected_look_floats,
+        Some(expected) if expected > 0 && look_table_data.len() == expected
+    ) {
+        look_table_dims = [0, 0, 0];
+        look_table_data.clear();
+    }
 
     let (tone_curve_lut, has_tone_curve) = match tone_curve_raw.as_deref().and_then(bake_tone_curve_lut) {
         Some(lut) => (lut, true),
@@ -795,14 +815,19 @@ impl DcpProfile {
             0.0
         };
 
-        let cam_to_prophoto = if let Some(fm1) = self.forward_matrix_1 {
+        let forward_cam_to_prophoto = self.forward_matrix_1.and_then(|fm1| {
             let fm = match self.forward_matrix_2 {
                 Some(fm2) if self.color_matrix_2.is_some() => lerp_mat3(fm1, fm2, g),
                 _ => fm1,
             };
-            let fm_norm = normalize_rows_to_target(fm, D50_XYZ).unwrap_or(fm);
+            let _ = invert_mat3(fm)?;
+            let fm_norm = normalize_rows_to_target(fm, D50_XYZ)?;
             let raw_prophoto = mat3_mul(XYZ_D50_TO_PROPHOTO, fm_norm);
-            normalize_rows_unit(raw_prophoto)
+            Some(normalize_rows_unit(raw_prophoto))
+        });
+
+        let cam_to_prophoto = if let Some(m) = forward_cam_to_prophoto {
+            m
         } else {
             let cm = match self.color_matrix_2 {
                 Some(cm2) => lerp_mat3(self.color_matrix_1, cm2, g),
@@ -1251,5 +1276,139 @@ mod tests {
             nikon_z8_dcp_filename(None),
             "NIKON Z 8 Camera Standard.dcp"
         );
+    }
+
+    #[test]
+    fn test_singular_forward_matrix_falls_back_to_color_matrix() {
+        let cm1 = [
+            [0.95, -0.30, -0.05],
+            [-0.45, 1.30, 0.15],
+            [-0.08, 0.18, 0.72],
+        ];
+        let cm2 = [
+            [0.84, -0.25, -0.08],
+            [-0.42, 1.25, 0.17],
+            [-0.06, 0.16, 0.68],
+        ];
+        let singular_fm = [
+            [0.50, 0.30, 0.16422],
+            [0.50, 0.30, 0.16422],
+            [0.02, 0.08, 0.72521],
+        ];
+        let zero_row_sum_fm = [
+            [1.0, -1.0, 0.0],
+            [0.24, 0.72, 0.04],
+            [0.02, 0.08, 0.72521],
+        ];
+
+        let base = DcpProfile {
+            profile_name: "Test".to_string(),
+            color_matrix_1: cm1,
+            color_matrix_2: Some(cm2),
+            forward_matrix_1: None,
+            forward_matrix_2: None,
+            illuminant_1: 17,
+            illuminant_2: Some(21),
+            baseline_exposure_offset: 0.0,
+            look_table_dims: [0, 0, 0],
+            look_table_data: Vec::new(),
+            look_table_encoding: 0,
+            tone_curve_lut: identity_tone_curve_lut(),
+            has_tone_curve: false,
+        };
+
+        let mut with_singular_fm = base.clone();
+        with_singular_fm.forward_matrix_1 = Some(singular_fm);
+
+        let mut with_zero_row_fm = base.clone();
+        with_zero_row_fm.forward_matrix_1 = Some(zero_row_sum_fm);
+
+        let wb = [2.05, 1.0, 1.48, 1.0];
+        let expected = base.compute_dcp_matrices(wb, ColorSpace::Srgb);
+        let singular_resolved = with_singular_fm.compute_dcp_matrices(wb, ColorSpace::Srgb);
+        let zero_row_resolved = with_zero_row_fm.compute_dcp_matrices(wb, ColorSpace::Srgb);
+
+        assert_ne!(expected.cam_to_prophoto, IDENTITY_MAT3);
+        assert_eq!(singular_resolved.cam_to_prophoto, expected.cam_to_prophoto);
+        assert_eq!(zero_row_resolved.cam_to_prophoto, expected.cam_to_prophoto);
+        for s in row_sums(&singular_resolved.cam_to_prophoto) {
+            assert!((s - 1.0).abs() <= 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_look_table_validation_and_byte_profile_name() {
+        let cm1 = [
+            [0.90, -0.25, -0.05],
+            [-0.40, 1.25, 0.15],
+            [-0.05, 0.15, 0.70],
+        ];
+
+        // 1) BYTE (field_type = 1) UTF-8 ProfileName + mismatched look table
+        let utf8_name = "Nikon Z 8 — Standard\0".as_bytes();
+        let short_look_data: Vec<f32> = vec![0.1; 12];
+        let mismatched_dcp = build_synthetic_dcp(
+            TIFF_MAGIC_DCP,
+            true,
+            &[
+                RawIfdEntry {
+                    tag: TAG_COLOR_MATRIX_1,
+                    field_type: 10,
+                    count: 9,
+                    data: srational_mat3_bytes(cm1, 1000, true),
+                },
+                RawIfdEntry {
+                    tag: TAG_PROFILE_NAME,
+                    field_type: 1,
+                    count: utf8_name.len() as u32,
+                    data: utf8_name.to_vec(),
+                },
+                RawIfdEntry {
+                    tag: TAG_PROFILE_LOOK_TABLE_DIMS,
+                    field_type: 4,
+                    count: 3,
+                    data: u32_slice_bytes(&[2, 2, 2], true),
+                },
+                RawIfdEntry {
+                    tag: TAG_PROFILE_LOOK_TABLE_DATA,
+                    field_type: 11,
+                    count: short_look_data.len() as u32,
+                    data: f32_slice_bytes(&short_look_data, true),
+                },
+            ],
+        );
+        let parsed = parse_dcp(&mismatched_dcp).expect("mismatched look table DCP should parse");
+        assert_eq!(parsed.profile_name, "Nikon Z 8 — Standard");
+        assert_eq!(parsed.look_table_dims, [0, 0, 0]);
+        assert!(parsed.look_table_data.is_empty());
+
+        // 2) Oversized look table count (> MAX_LOOK_TABLE_FLOATS) must clear both
+        let oversized_dcp = build_synthetic_dcp(
+            TIFF_MAGIC_DCP,
+            true,
+            &[
+                RawIfdEntry {
+                    tag: TAG_COLOR_MATRIX_1,
+                    field_type: 10,
+                    count: 9,
+                    data: srational_mat3_bytes(cm1, 1000, true),
+                },
+                RawIfdEntry {
+                    tag: TAG_PROFILE_LOOK_TABLE_DIMS,
+                    field_type: 4,
+                    count: 3,
+                    data: u32_slice_bytes(&[256, 256, 64], true),
+                },
+                RawIfdEntry {
+                    tag: TAG_PROFILE_LOOK_TABLE_DATA,
+                    field_type: 11,
+                    count: (MAX_LOOK_TABLE_FLOATS as u32) + 1,
+                    data: f32_slice_bytes(&[0.0; 4], true),
+                },
+            ],
+        );
+        let parsed_oversized = parse_dcp(&oversized_dcp).expect("oversized look table DCP should parse");
+        assert_eq!(parsed_oversized.look_table_dims, [0, 0, 0]);
+        assert!(parsed_oversized.look_table_data.is_empty());
     }
 }
