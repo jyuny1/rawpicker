@@ -431,7 +431,10 @@ struct SweepRecord {
     lvl_idx: usize,
     iso_idx: usize,
     seed: usize,
+    /// True when the image is excluded (clipped, or analysis errored; see `errored`).
     clipped: bool,
+    /// True when analysis of this case returned an error (case is excluded and printed).
+    errored: bool,
     /// Region summaries `[order_idx][pair_k]` for `k in {0, 1}`.
     regions_by_pair: [[RegionSummary; 2]; 2],
 }
@@ -459,6 +462,39 @@ impl SweepRecord {
             n_r: r0.n_r,
             s_g: r0.s_g,
         }
+    }
+}
+
+/// Split labelled per-case results into successes and an error count.
+/// Print one `ERROR,<test>,<case>,<error>` line per failed case. Never abort the suite.
+fn split_results<T>(test: &str, items: Vec<(String, Result<T, String>)>) -> (Vec<T>, usize) {
+    let mut ok = Vec::with_capacity(items.len());
+    let mut n_err = 0usize;
+    for (case, res) in items {
+        match res {
+            Ok(v) => ok.push(v),
+            Err(e) => {
+                n_err += 1;
+                println!("ERROR,{test},{case},{e}");
+            }
+        }
+    }
+    (ok, n_err)
+}
+
+/// Placeholder region for a failed sweep case (state `NoTexture`, no values).
+fn errored_region() -> RegionSummary {
+    RegionSummary {
+        pair: None,
+        state: RegionState::NoTexture,
+        ln_r: None,
+        se: None,
+        z_k: None,
+        z_k1: None,
+        textured_cells: 0,
+        clipped_frac: 0.0,
+        n_r: 0,
+        s_g: 0.0,
     }
 }
 
@@ -512,31 +548,37 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         })
         .collect();
 
-    let t1_res: Vec<_> = t1_cases
+    let t1_labelled: Vec<(String, Result<_, String>)> = t1_cases
         .par_iter()
         .map(|&(iso, seed)| {
-            let img = generate_multilevel_flat(iso, seed);
-            let an = analyze_image(
-                &img,
-                WIDTH,
-                HEIGHT,
-                layout,
-                black,
-                white,
-                None,
-                None,
-                &ref_stats,
-                &params,
-            )?;
-            Ok::<_, String>((iso, seed, an.noise_fit))
+            let res = (|| -> Result<_, String> {
+                let img = generate_multilevel_flat(iso, seed);
+                let an = analyze_image(
+                    &img,
+                    WIDTH,
+                    HEIGHT,
+                    layout,
+                    black,
+                    white,
+                    None,
+                    None,
+                    &ref_stats,
+                    &params,
+                )?;
+                Ok((iso, seed, an.noise_fit))
+            })();
+            (format!("{},{}", iso.label(), seed), res)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let (t1_res, t1_errors) = split_results("T1", t1_labelled);
 
     let mut t1_b_cov = 0usize;
     let mut t1_a_errs = Vec::with_capacity(t1_res.len());
     for &(iso, seed, fit) in &t1_res {
         let a_true = iso.a() as f64;
-        let b_true = iso.b() as f64;
+        // Integer DN rounding adds 1/12 DN^2 per sample: Var(d) gains 2/12, v = Var(d)/2 gains 1/12,
+        // so b_eff = b + 1/12 (ISO64: 9.083; ISO500: 70.083).
+        let b_true = iso.b() as f64 + 1.0 / 12.0;
         let a_rel_err = (fit.a - a_true).abs() / a_true;
         let b_in_ci = (fit.b - b_true).abs() <= 1.96 * fit.se_b;
         if b_in_ci {
@@ -558,9 +600,18 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             b_in_ci
         );
     }
-    let t1_cov_frac = t1_b_cov as f64 / t1_res.len() as f64;
-    let t1_med_a_err = median_f64(&mut t1_a_errs);
-    let t1_pass = t1_cov_frac >= 0.90 && t1_med_a_err < 0.02;
+    let t1_cov_frac = if t1_res.is_empty() {
+        0.0
+    } else {
+        t1_b_cov as f64 / t1_res.len() as f64
+    };
+    let t1_med_a_err = if t1_a_errs.is_empty() {
+        f64::INFINITY
+    } else {
+        median_f64(&mut t1_a_errs)
+    };
+    // Errored cases count as failures of T1.
+    let t1_pass = t1_errors == 0 && t1_cov_frac >= 0.90 && t1_med_a_err < 0.02;
 
     // =========================================================================
     // T2: Gate calibration (100 images) and validation (100 images)
@@ -573,11 +624,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         })
         .collect();
 
-    let cal_sweeps: Vec<(Iso, crate::focus::GateSweepData)> = cal_cases
+    // Errored calibration images are printed, excluded from the false-rate totals, and counted as T2 errors.
+    let cal_labelled: Vec<(String, Result<(Iso, crate::focus::GateSweepData), String>)> = cal_cases
         .par_iter()
         .map(|&(iso, seed)| {
             let img = generate_t2_flat_scene(iso, seed);
-            let gs = compute_gate_sweep_data(
+            let res = compute_gate_sweep_data(
                 &img,
                 WIDTH,
                 HEIGHT,
@@ -586,10 +638,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 white,
                 &ref_stats,
                 &params,
-            )?;
-            Ok::<_, String>((iso, gs))
+            )
+            .map(|gs| (iso, gs));
+            (format!("cal,{},{}", iso.label(), seed), res)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let (cal_sweeps, cal_errors) = split_results("T2", cal_labelled);
 
     // Sensitivity images: sigma_sys=1.1, sigma_b in {0, 0.5, 1}, L in {1200, 4800, L_nw}, ISO64, all T6 structures, 8 seeds.
     let mut sens_specs = Vec::new();
@@ -604,11 +658,12 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             }
         }
     }
-    let sens_sweeps: Vec<crate::focus::GateSweepData> = sens_specs
+    // Errored sensitivity images are printed, excluded from the sensitivity totals, and counted as T2 errors.
+    let sens_labelled: Vec<(String, Result<crate::focus::GateSweepData, String>)> = sens_specs
         .par_iter()
         .map(|&(st, s_tot, lvl, seed)| {
             let img = generate_focus_scene(st, s_tot, lvl, Iso::Iso64, 0.0, 30_000 + seed);
-            compute_gate_sweep_data(
+            let res = compute_gate_sweep_data(
                 &img,
                 WIDTH,
                 HEIGHT,
@@ -617,9 +672,14 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 white,
                 &ref_stats,
                 &params,
+            );
+            (
+                format!("sens,{},s_tot={:.3},L={},{}", st.label(), s_tot, lvl, seed),
+                res,
             )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let (sens_sweeps, sens_errors) = split_results("T2", sens_labelled);
 
     let struct_clipped_frac = |gs: &crate::focus::GateSweepData| -> f64 {
         let cell_sz = params.cell_size_half_res;
@@ -747,33 +807,40 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         })
         .collect();
 
-    let val_counts: Vec<(Iso, usize)> = val_cases
+    let val_labelled: Vec<(String, Result<(Iso, usize), String>)> = val_cases
         .par_iter()
         .map(|&(iso, seed)| {
-            let img = generate_t2_flat_scene(iso, seed);
-            let an = analyze_image(
-                &img,
-                WIDTH,
-                HEIGHT,
-                layout,
-                black,
-                white,
-                None,
-                None,
-                &ref_stats,
-                &params,
-            )?;
-            let mut false_cells = 0usize;
-            for cy in STRUCTURE_CELL_RECT.y..(STRUCTURE_CELL_RECT.y + STRUCTURE_CELL_RECT.h) {
-                for cx in STRUCTURE_CELL_RECT.x..(STRUCTURE_CELL_RECT.x + STRUCTURE_CELL_RECT.w) {
-                    if an.cells[cy * an.grid_w + cx].textured {
-                        false_cells += 1;
+            let res = (|| -> Result<(Iso, usize), String> {
+                let img = generate_t2_flat_scene(iso, seed);
+                let an = analyze_image(
+                    &img,
+                    WIDTH,
+                    HEIGHT,
+                    layout,
+                    black,
+                    white,
+                    None,
+                    None,
+                    &ref_stats,
+                    &params,
+                )?;
+                let mut false_cells = 0usize;
+                for cy in STRUCTURE_CELL_RECT.y..(STRUCTURE_CELL_RECT.y + STRUCTURE_CELL_RECT.h) {
+                    for cx in
+                        STRUCTURE_CELL_RECT.x..(STRUCTURE_CELL_RECT.x + STRUCTURE_CELL_RECT.w)
+                    {
+                        if an.cells[cy * an.grid_w + cx].textured {
+                            false_cells += 1;
+                        }
                     }
                 }
-            }
-            Ok::<_, String>((iso, false_cells))
+                Ok((iso, false_cells))
+            })();
+            (format!("val,{},{}", iso.label(), seed), res)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let (val_counts, val_errors) = split_results("T2", val_labelled);
+    let t2_errors = cal_errors + sens_errors + val_errors;
 
     let val_iso64: usize = val_counts
         .iter()
@@ -790,7 +857,8 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         "validation_k={:.2},validation_n_min={},iso64_false={},iso500_false={},total_false={}",
         chosen_k, chosen_n_min, val_iso64, val_iso500, val_total
     );
-    let t2_pass = best_choice.is_some() && val_total <= 6;
+    // Errored cases count as failures of T2.
+    let t2_pass = t2_errors == 0 && best_choice.is_some() && val_total <= 6;
 
     // =========================================================================
     // Main sweep (7,680 images) for T3, T4, T5, T6
@@ -828,7 +896,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 + (((((struct_idx * 4 + sys_idx) * 6 + b_idx) * 4 + lvl_idx) * 2 + iso_idx) * 8
                     + seed) as u64;
             let img = generate_focus_scene(st, s_tot, lvl, iso, 0.0, img_seed);
-            let an = analyze_image(
+            let an = match analyze_image(
                 &img,
                 WIDTH,
                 HEIGHT,
@@ -839,24 +907,66 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
                 None,
                 &ref_stats,
                 &params,
-            )?;
+            ) {
+                Ok(an) => an,
+                Err(e) => {
+                    // Keep the record slot (indexing in `rec_at`); exclude the case and print the error later.
+                    return (
+                        SweepRecord {
+                            struct_idx,
+                            sys_idx,
+                            b_idx,
+                            lvl_idx,
+                            iso_idx,
+                            seed,
+                            clipped: true,
+                            errored: true,
+                            regions_by_pair: [[errored_region(); 2]; 2],
+                        },
+                        Some(e),
+                    );
+                }
+            };
             let rl0 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::L, 0);
             let rl1 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::L, 1);
             let rg0 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::G, 0);
             let rg1 = region_stats_for_pair(&an, STRUCTURE_CELL_RECT, Order::G, 1);
             let clipped = rl0.clipped_frac > 0.05;
-            Ok::<_, String>(SweepRecord {
-                struct_idx,
-                sys_idx,
-                b_idx,
-                lvl_idx,
-                iso_idx,
-                seed,
-                clipped,
-                regions_by_pair: [[rl0, rl1], [rg0, rg1]],
-            })
+            (
+                SweepRecord {
+                    struct_idx,
+                    sys_idx,
+                    b_idx,
+                    lvl_idx,
+                    iso_idx,
+                    seed,
+                    clipped,
+                    errored: false,
+                    regions_by_pair: [[rl0, rl1], [rg0, rg1]],
+                },
+                None,
+            )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(rec, err)| {
+            if let Some(e) = err {
+                println!(
+                    "ERROR,sweep,{},{},{},{},{},{},{}",
+                    FocusStructure::ALL[rec.struct_idx].label(),
+                    SIGMA_SYS_LIST[rec.sys_idx],
+                    SIGMA_B_LIST[rec.b_idx],
+                    rec.lvl_idx,
+                    if rec.iso_idx == 0 { "ISO64" } else { "ISO500" },
+                    rec.seed,
+                    e
+                );
+            }
+            rec
+        })
+        .collect();
+    // Errored sweep cases are excluded from T3-T6 and count as failures of each of these tests.
+    let sweep_errors = sweep_records.iter().filter(|r| r.errored).count();
 
     let rec_at = |si: usize, syi: usize, bi: usize, li: usize, ii: usize, sd: usize| -> &SweepRecord {
         let idx = ((((si * 4 + syi) * 6 + bi) * 4 + li) * 2 + ii) * 8 + sd;
@@ -958,7 +1068,8 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         Order::G
     };
     let wo = winning_order.idx();
-    let t5_pass = disc_med[0] > 0.0 && disc_med[1] > 0.0;
+    // Errored sweep cases count as failures of T3-T6.
+    let t5_pass = sweep_errors == 0 && disc_med[0] > 0.0 && disc_med[1] > 0.0;
 
     // =========================================================================
     // T3: Monotonicity (winning order), evaluated per pair k separately
@@ -1083,7 +1194,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         }
     }
     println!("t3_evaluated_groups={},t3_skipped_groups={},t3_fails={}", t3_groups, t3_skipped, t3_fails);
-    let t3_pass = t3_groups > 0 && t3_fails == 0;
+    let t3_pass = sweep_errors == 0 && t3_groups > 0 && t3_fails == 0;
 
     // =========================================================================
     // T4: Invariance across L (>= 1200) and ISO (winning order)
@@ -1235,7 +1346,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     } else {
         1.0
     };
-    let t4_pass = t4_total_pairs > 0 && t4_frac >= 0.95 && t4_mean_bias < 0.05;
+    let t4_pass = sweep_errors == 0 && t4_total_pairs > 0 && t4_frac >= 0.95 && t4_mean_bias < 0.05;
 
     // =========================================================================
     // T6: Detection at sigma_sys = 1.1, sigma_b <= 1, L >= 1200, ISO64
@@ -1292,7 +1403,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     } else {
         0.0
     };
-    let t6_pass = t6_eligible > 0 && t6_det_rate >= 0.90;
+    let t6_pass = sweep_errors == 0 && t6_eligible > 0 && t6_det_rate >= 0.90;
 
     // =========================================================================
     // T7: Gain mismatch eps in {0, 0.2%, 0.5%} on SlantedEdge and Texture
@@ -1312,41 +1423,49 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
         }
     }
 
-    let t7_rows: Vec<_> = t7_jobs
+    // A job with any errored eps image is dropped (printed) and counted as a T7 failure.
+    let t7_labelled: Vec<(String, Result<_, String>)> = t7_jobs
         .par_iter()
         .map(|&(st, lvl, iso, s_b, seed)| {
-            let s_tot = (0.85_f64 * 0.85 + s_b * s_b).sqrt();
-            let mut per_eps = Vec::with_capacity(3);
-            for &eps in &[0.0_f64, 0.002, 0.005] {
-                let img = generate_focus_scene(
-                    st,
-                    s_tot,
-                    lvl,
-                    iso,
-                    eps,
-                    200_000 + seed as u64,
-                );
-                let an = analyze_image(
-                    &img,
-                    WIDTH,
-                    HEIGHT,
-                    layout,
-                    black,
-                    white,
-                    None,
-                    None,
-                    &ref_stats,
-                    &params,
-                )?;
-                let regs = [
-                    region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 0),
-                    region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 1),
-                ];
-                per_eps.push((eps, an.mismatch, regs));
-            }
-            Ok::<_, String>((st, lvl, iso, s_b, seed, per_eps))
+            let res = (|| -> Result<_, String> {
+                let s_tot = (0.85_f64 * 0.85 + s_b * s_b).sqrt();
+                let mut per_eps = Vec::with_capacity(3);
+                for &eps in &[0.0_f64, 0.002, 0.005] {
+                    let img = generate_focus_scene(
+                        st,
+                        s_tot,
+                        lvl,
+                        iso,
+                        eps,
+                        200_000 + seed as u64,
+                    );
+                    let an = analyze_image(
+                        &img,
+                        WIDTH,
+                        HEIGHT,
+                        layout,
+                        black,
+                        white,
+                        None,
+                        None,
+                        &ref_stats,
+                        &params,
+                    )?;
+                    let regs = [
+                        region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 0),
+                        region_stats_for_pair(&an, STRUCTURE_CELL_RECT, winning_order, 1),
+                    ];
+                    per_eps.push((eps, an.mismatch, regs));
+                }
+                Ok((st, lvl, iso, s_b, seed, per_eps))
+            })();
+            (
+                format!("{},{},{},{},{}", st.label(), lvl, iso.label(), s_b, seed),
+                res,
+            )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let (t7_rows, t7_errors) = split_results("T7", t7_labelled);
 
     let mut t7_max_bias_se_4800 = 0.0_f64;
     for (st, lvl, iso, s_b, seed, per_eps) in &t7_rows {
@@ -1395,7 +1514,7 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     }
     // Check mean bias at eps=0.5%, L=4800 across seeds per condition < 1 SE on finest common valid pair,
     // and fail the condition if any seed changes detection state between eps=0 and eps=0.5%.
-    let mut t7_pass = true;
+    let mut t7_pass = t7_errors == 0;
     for st in [FocusStructure::SlantedEdge, FocusStructure::Texture] {
         for iso in [Iso::Iso64, Iso::Iso500] {
             for s_b in [0.0_f64, 1.0] {
@@ -1451,51 +1570,56 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
             t9_jobs.push((iso, seed as u64));
         }
     }
-    let t9_res: Vec<_> = t9_jobs
+    let t9_labelled: Vec<(String, Result<_, String>)> = t9_jobs
         .par_iter()
         .map(|&(iso, seed)| {
-            let (img_c, img_r) = generate_t9_pair(iso, 300_000 + seed);
-            let an_c = analyze_image(
-                &img_c,
-                WIDTH,
-                HEIGHT,
-                layout,
-                black,
-                white,
-                None,
-                None,
-                &ref_stats,
-                &params,
-            )?;
-            let an_r = analyze_image(
-                &img_r,
-                WIDTH,
-                HEIGHT,
-                layout,
-                black,
-                white,
-                None,
-                None,
-                &ref_stats,
-                &params,
-            )?;
-            let sc = [
-                region_stats_for_pair(&an_c, sharp_rect, winning_order, 0),
-                region_stats_for_pair(&an_c, sharp_rect, winning_order, 1),
-            ];
-            let hic = [
-                region_stats_for_pair(&an_c, hi_rect, winning_order, 0),
-                region_stats_for_pair(&an_c, hi_rect, winning_order, 1),
-            ];
-            let sr = [
-                region_stats_for_pair(&an_r, sharp_rect, winning_order, 0),
-                region_stats_for_pair(&an_r, sharp_rect, winning_order, 1),
-            ];
-            Ok::<_, String>((iso, seed, sc, hic, sr))
+            let res = (|| -> Result<_, String> {
+                let (img_c, img_r) = generate_t9_pair(iso, 300_000 + seed);
+                let an_c = analyze_image(
+                    &img_c,
+                    WIDTH,
+                    HEIGHT,
+                    layout,
+                    black,
+                    white,
+                    None,
+                    None,
+                    &ref_stats,
+                    &params,
+                )?;
+                let an_r = analyze_image(
+                    &img_r,
+                    WIDTH,
+                    HEIGHT,
+                    layout,
+                    black,
+                    white,
+                    None,
+                    None,
+                    &ref_stats,
+                    &params,
+                )?;
+                let sc = [
+                    region_stats_for_pair(&an_c, sharp_rect, winning_order, 0),
+                    region_stats_for_pair(&an_c, sharp_rect, winning_order, 1),
+                ];
+                let hic = [
+                    region_stats_for_pair(&an_c, hi_rect, winning_order, 0),
+                    region_stats_for_pair(&an_c, hi_rect, winning_order, 1),
+                ];
+                let sr = [
+                    region_stats_for_pair(&an_r, sharp_rect, winning_order, 0),
+                    region_stats_for_pair(&an_r, sharp_rect, winning_order, 1),
+                ];
+                Ok((iso, seed, sc, hic, sr))
+            })();
+            (format!("{},{}", iso.label(), seed), res)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    let (t9_res, t9_errors) = split_results("T9", t9_labelled);
 
-    let mut t9_pass = true;
+    // Errored cases count as failures of T9.
+    let mut t9_pass = t9_errors == 0;
     for &(iso, seed, sc, hic, sr) in &t9_res {
         let common_sr = finest_common_valid_pair(&sc, &sr);
         let (sc_ref_row, sr_ref_row) = match common_sr {
@@ -1565,58 +1689,66 @@ pub fn run_all_synth_tests() -> Result<bool, String> {
     let elapsed_s = t_start.elapsed().as_secs_f64();
     println!("\n=== Summary ===");
     println!(
-        "T1_noise_fit: {} (b_95CI_coverage={:.3}, median_a_rel_err={:.4})",
+        "T1_noise_fit: {} (b_95CI_coverage={:.3}, median_a_rel_err={:.4}, errors={})",
         if t1_pass { "PASS" } else { "FAIL" },
         t1_cov_frac,
-        t1_med_a_err
+        t1_med_a_err,
+        t1_errors
     );
     println!(
-        "T2_gate: {} (chosen_k={:.2}, chosen_n_min={}, val_false={}/{} [iso64={}, iso500={}])",
+        "T2_gate: {} (chosen_k={:.2}, chosen_n_min={}, val_false={}/{} [iso64={}, iso500={}], errors={})",
         if t2_pass { "PASS" } else { "FAIL" },
         chosen_k,
         chosen_n_min,
         val_total,
         val_cases.len() * struct_cells_per_img,
         val_iso64,
-        val_iso500
+        val_iso500,
+        t2_errors
     );
     println!(
-        "T3_monotonicity: {} (groups={}, fails={}, order={})",
+        "T3_monotonicity: {} (groups={}, fails={}, order={}, errors={})",
         if t3_pass { "PASS" } else { "FAIL" },
         t3_groups,
         t3_fails,
-        winning_order.label()
+        winning_order.label(),
+        sweep_errors
     );
     println!(
-        "T4_invariance: {} (pairs={}, within_2se={:.4}, mean_rel_bias={:.4})",
+        "T4_invariance: {} (pairs={}, within_2se={:.4}, mean_rel_bias={:.4}, errors={})",
         if t4_pass { "PASS" } else { "FAIL" },
         t4_total_pairs,
         t4_frac,
-        t4_mean_bias
+        t4_mean_bias,
+        sweep_errors
     );
     println!(
-        "T5_order_choice: {} (L_disc={:.4}, G_disc={:.4}, winner={})",
+        "T5_order_choice: {} (L_disc={:.4}, G_disc={:.4}, winner={}, errors={})",
         if t5_pass { "PASS" } else { "FAIL" },
         disc_med[0],
         disc_med[1],
-        winning_order.label()
+        winning_order.label(),
+        sweep_errors
     );
     println!(
-        "T6_detection: {} (detected_frac={:.4}, max_not_detected_frac={:.4}, eligible={})",
+        "T6_detection: {} (detected_frac={:.4}, max_not_detected_frac={:.4}, eligible={}, errors={})",
         if t6_pass { "PASS" } else { "FAIL" },
         t6_det_rate,
         t6_max_nd_frac,
-        t6_eligible
+        t6_eligible,
+        sweep_errors
     );
     println!(
-        "T7_gain_mismatch: {} (max_seed_bias_in_se_4800={:.4})",
+        "T7_gain_mismatch: {} (max_seed_bias_in_se_4800={:.4}, errors={})",
         if t7_pass { "PASS" } else { "FAIL" },
-        t7_max_bias_se_4800
+        t7_max_bias_se_4800,
+        t7_errors
     );
     println!(
-        "T9_clipping: {} (trials={})",
+        "T9_clipping: {} (trials={}, errors={})",
         if t9_pass { "PASS" } else { "FAIL" },
-        t9_res.len()
+        t9_res.len(),
+        t9_errors
     );
     println!("elapsed_s={:.2}", elapsed_s);
 
