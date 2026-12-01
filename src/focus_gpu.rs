@@ -1,0 +1,1165 @@
+use std::mem::size_of;
+use std::sync::mpsc;
+use std::time::Instant;
+
+use crate::focus::{
+    finalize_gpu_order_g_analysis, fit_noise_for_external, gaussian_kernel_f64, grad_kernels_f64,
+    AfBoxInput, BayerLayout, CropRect, FocusAnalysis, FocusParams, GpuCellAccum, Order,
+    ReferenceStats,
+};
+
+const MIN_REQUIRED_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
+const KERNEL_BUF_CAP_FLOATS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FocusGpuTiming {
+    pub upload_ms: f64,
+    pub compute_ms: f64,
+    pub readback_ms: f64,
+    pub noise_fit_ms: f64,
+    pub finalize_ms: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuParams {
+    width: u32,
+    height: u32,
+    half_w: u32,
+    half_h: u32,
+
+    grid_w: u32,
+    grid_h: u32,
+    cell_size: u32,
+    g1x: u32,
+
+    g1y: u32,
+    g2x: u32,
+    g2y: u32,
+    r_max: u32,
+
+    gate_dilate_r: u32,
+    gate_r: u32,
+    gate_g_off: u32,
+    b1_r: u32,
+
+    b1_g_off: u32,
+    b1_gd_off: u32,
+    b2_r: u32,
+    b2_g_off: u32,
+
+    b2_gd_off: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+
+    black_g1: f32,
+    black_g2: f32,
+    g2_scale: f32,
+    noise_a: f32,
+
+    noise_b: f32,
+    a_half: f32,
+    inv_a_half_x2: f32,
+    anscombe_offset: f32,
+
+    post_thresh_00: f32,
+    post_thresh_01: f32,
+    post_thresh_10: f32,
+    post_thresh_11: f32,
+
+    edge_thresh: f32,
+    nk_g0: f32,
+    nk_g1: f32,
+    nk_g2: f32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuCellOut {
+    n_r: u32,
+    clip_px: u32,
+    edge_px: u32,
+    s_g_b0: f32,
+    s_g_half: f32,
+    s_e0: f32,
+    s_e1: f32,
+    s_e2: f32,
+    raw_var0: f32,
+    raw_var1: f32,
+    raw_var2: f32,
+    _pad: u32,
+}
+
+const _: () = assert!(size_of::<GpuCellOut>() == 48);
+
+fn device_type_rank(dt: wgpu::DeviceType) -> u8 {
+    match dt {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Cpu => 3,
+        wgpu::DeviceType::Other => 4,
+    }
+}
+
+fn backend_rank(backend: wgpu::Backend) -> u8 {
+    match backend {
+        wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
+        wgpu::Backend::BrowserWebGpu => 1,
+        wgpu::Backend::Gl => 2,
+        wgpu::Backend::Empty => 3,
+    }
+}
+
+fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn create_bgl_and_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    entry_point: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(&format!("{label}_bgl")),
+        entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{label}_layout")),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(&format!("{label}_pipeline")),
+        layout: Some(&pipeline_layout),
+        module: shader,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bgl, pipeline)
+}
+
+fn create_pipeline_with_bgl(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    entry_point: &str,
+    bgl: &wgpu::BindGroupLayout,
+) -> wgpu::ComputePipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{label}_layout")),
+        bind_group_layouts: &[bgl],
+        push_constant_ranges: &[],
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(&format!("{label}_pipeline")),
+        layout: Some(&pipeline_layout),
+        module: shader,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+fn read_mapped_buffer<T>(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Result<T, String> {
+    let slice = staging.slice(..);
+    let (tx, rx) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    let map_res = rx
+        .recv()
+        .map_err(|e| format!("Failed to receive staging buffer map status: {e}"))?;
+    map_res.map_err(|e| format!("Failed to map staging buffer: {e:?}"))?;
+
+    let result = {
+        let view = slice.get_mapped_range();
+        f(&view)
+    };
+    staging.unmap();
+    Ok(result)
+}
+
+struct ScratchBuffers {
+    width: usize,
+    height: usize,
+    grid_w: usize,
+    grid_h: usize,
+    raw_buf: wgpu::Buffer,
+    cells_out_buf: wgpu::Buffer,
+    cells_staging_buf: wgpu::Buffer,
+    bg_preprocess: wgpu::BindGroup,
+    bg_dilate_clip: wgpu::BindGroup,
+    bg_gate_conv_x: wgpu::BindGroup,
+    bg_gate_conv_y: wgpu::BindGroup,
+    bg_gate_edge: wgpu::BindGroup,
+    bg_dilate_edge: wgpu::BindGroup,
+    bg_grad_conv_x: wgpu::BindGroup,
+    bg_b1_conv_y: wgpu::BindGroup,
+    bg_b2_conv_y: wgpu::BindGroup,
+    bg_cell_reduce: wgpu::BindGroup,
+}
+
+pub struct FocusGpuEngine {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_name: String,
+    adapter_backend: wgpu::Backend,
+    adapter_device_type: wgpu::DeviceType,
+    max_buffer_size: u64,
+    max_storage_buffer_binding_size: u64,
+
+    params_buf: wgpu::Buffer,
+    kernels_buf: wgpu::Buffer,
+
+    bgl_preprocess: wgpu::BindGroupLayout,
+    bgl_dilate_clip: wgpu::BindGroupLayout,
+    bgl_gate_conv_x: wgpu::BindGroupLayout,
+    bgl_gate_conv_y: wgpu::BindGroupLayout,
+    bgl_gate_edge: wgpu::BindGroupLayout,
+    bgl_dilate_edge: wgpu::BindGroupLayout,
+    bgl_grad_conv_x: wgpu::BindGroupLayout,
+    bgl_b1_conv_y: wgpu::BindGroupLayout,
+    bgl_b2_conv_y: wgpu::BindGroupLayout,
+    bgl_cell_reduce: wgpu::BindGroupLayout,
+
+    pipe_preprocess: wgpu::ComputePipeline,
+    pipe_dilate_clip_x: wgpu::ComputePipeline,
+    pipe_dilate_clip_y: wgpu::ComputePipeline,
+    pipe_gate_conv_x: wgpu::ComputePipeline,
+    pipe_gate_conv_y: wgpu::ComputePipeline,
+    pipe_gate_edge: wgpu::ComputePipeline,
+    pipe_dilate_edge_x: wgpu::ComputePipeline,
+    pipe_dilate_edge_y: wgpu::ComputePipeline,
+    pipe_b1_conv_x: wgpu::ComputePipeline,
+    pipe_b1_conv_y: wgpu::ComputePipeline,
+    pipe_b2_conv_x: wgpu::ComputePipeline,
+    pipe_b2_conv_y: wgpu::ComputePipeline,
+    pipe_cell_reduce: wgpu::ComputePipeline,
+
+    scratch: Option<ScratchBuffers>,
+}
+
+impl FocusGpuEngine {
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+
+        let adapters = instance.enumerate_adapters(wgpu::Backends::all());
+        if adapters.is_empty() {
+            return Err("No wgpu adapters found".to_string());
+        }
+
+        let mut ranked: Vec<(usize, (u8, u8))> = adapters
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| {
+                let info = a.get_info();
+                (
+                    idx,
+                    (
+                        device_type_rank(info.device_type),
+                        backend_rank(info.backend),
+                    ),
+                )
+            })
+            .collect();
+        ranked.sort_by_key(|&(_, key)| key);
+
+        let mut chosen = None;
+        let mut limit_errors = Vec::new();
+        for &(idx, _) in &ranked {
+            let adapter = &adapters[idx];
+            let info = adapter.get_info();
+            let limits = adapter.limits();
+            let max_buf = limits.max_buffer_size;
+            let max_bind = limits.max_storage_buffer_binding_size as u64;
+            if max_buf >= MIN_REQUIRED_BUFFER_BYTES && max_bind >= MIN_REQUIRED_BUFFER_BYTES {
+                chosen = Some((adapter, info, limits));
+                break;
+            }
+            limit_errors.push(format!(
+                "{} ({:?}): max_buffer_size={}, max_storage_buffer_binding_size={}",
+                info.name, info.backend, max_buf, max_bind
+            ));
+        }
+
+        let (adapter, adapter_info, adapter_limits) = chosen.ok_or_else(|| {
+            format!(
+                "No wgpu adapter meets 128 MB buffer limits ({})",
+                limit_errors.join("; ")
+            )
+        })?;
+
+        let mut required_limits = wgpu::Limits::default();
+        required_limits.max_buffer_size = adapter_limits.max_buffer_size;
+        required_limits.max_storage_buffer_binding_size =
+            adapter_limits.max_storage_buffer_binding_size;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("rawpicker-focus-gpu-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits,
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("focus_v12_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("focus_v12.wgsl").into()),
+        });
+
+        let ty_u = wgpu::BufferBindingType::Uniform;
+        let ty_ro = wgpu::BufferBindingType::Storage { read_only: true };
+        let ty_rw = wgpu::BufferBindingType::Storage { read_only: false };
+
+        let (bgl_preprocess, pipe_preprocess) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "preprocess",
+            "cs_preprocess",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(2, ty_ro),
+                bgl_entry(3, ty_rw),
+                bgl_entry(4, ty_rw),
+                bgl_entry(5, ty_rw),
+                bgl_entry(7, ty_rw),
+            ],
+        );
+
+        let (bgl_dilate_clip, pipe_dilate_clip_x) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "dilate_clip_x",
+            "cs_dilate_clip_x",
+            &[bgl_entry(0, ty_u), bgl_entry(6, ty_rw), bgl_entry(7, ty_rw)],
+        );
+        let pipe_dilate_clip_y = create_pipeline_with_bgl(
+            &device,
+            &shader,
+            "dilate_clip_y",
+            "cs_dilate_clip_y",
+            &bgl_dilate_clip,
+        );
+
+        let (bgl_gate_conv_x, pipe_gate_conv_x) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "gate_conv_x",
+            "cs_gate_conv_x",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(1, ty_ro),
+                bgl_entry(5, ty_rw),
+                bgl_entry(8, ty_rw),
+            ],
+        );
+
+        let (bgl_gate_conv_y, pipe_gate_conv_y) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "gate_conv_y",
+            "cs_gate_conv_y",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(1, ty_ro),
+                bgl_entry(8, ty_rw),
+                bgl_entry(9, ty_rw),
+            ],
+        );
+
+        let (bgl_gate_edge, pipe_gate_edge) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "gate_edge",
+            "cs_gate_edge",
+            &[bgl_entry(0, ty_u), bgl_entry(7, ty_rw), bgl_entry(9, ty_rw)],
+        );
+
+        let (bgl_dilate_edge, pipe_dilate_edge_x) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "dilate_edge_x",
+            "cs_dilate_edge_x",
+            &[bgl_entry(0, ty_u), bgl_entry(7, ty_rw), bgl_entry(8, ty_rw)],
+        );
+        let pipe_dilate_edge_y = create_pipeline_with_bgl(
+            &device,
+            &shader,
+            "dilate_edge_y",
+            "cs_dilate_edge_y",
+            &bgl_dilate_edge,
+        );
+
+        let (bgl_grad_conv_x, pipe_b1_conv_x) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "b1_conv_x",
+            "cs_b1_conv_x",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(1, ty_ro),
+                bgl_entry(3, ty_rw),
+                bgl_entry(8, ty_rw),
+                bgl_entry(9, ty_rw),
+            ],
+        );
+        let pipe_b2_conv_x = create_pipeline_with_bgl(
+            &device,
+            &shader,
+            "b2_conv_x",
+            "cs_b2_conv_x",
+            &bgl_grad_conv_x,
+        );
+
+        let (bgl_b1_conv_y, pipe_b1_conv_y) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "b1_conv_y",
+            "cs_b1_conv_y",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(1, ty_ro),
+                bgl_entry(5, ty_rw),
+                bgl_entry(8, ty_rw),
+                bgl_entry(9, ty_rw),
+            ],
+        );
+
+        let (bgl_b2_conv_y, pipe_b2_conv_y) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "b2_conv_y",
+            "cs_b2_conv_y",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(1, ty_ro),
+                bgl_entry(6, ty_rw),
+                bgl_entry(8, ty_rw),
+                bgl_entry(9, ty_rw),
+            ],
+        );
+
+        let (bgl_cell_reduce, pipe_cell_reduce) = create_bgl_and_pipeline(
+            &device,
+            &shader,
+            "cell_reduce",
+            "cs_cell_reduce",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(3, ty_rw),
+                bgl_entry(4, ty_rw),
+                bgl_entry(5, ty_rw),
+                bgl_entry(6, ty_rw),
+                bgl_entry(7, ty_rw),
+                bgl_entry(10, ty_rw),
+            ],
+        );
+
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("focus_params_uniform"),
+            size: size_of::<GpuParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let kernels_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("focus_kernels_storage"),
+            size: (KERNEL_BUF_CAP_FLOATS * size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            adapter_name: adapter_info.name,
+            adapter_backend: adapter_info.backend,
+            adapter_device_type: adapter_info.device_type,
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size as u64,
+            params_buf,
+            kernels_buf,
+            bgl_preprocess,
+            bgl_dilate_clip,
+            bgl_gate_conv_x,
+            bgl_gate_conv_y,
+            bgl_gate_edge,
+            bgl_dilate_edge,
+            bgl_grad_conv_x,
+            bgl_b1_conv_y,
+            bgl_b2_conv_y,
+            bgl_cell_reduce,
+            pipe_preprocess,
+            pipe_dilate_clip_x,
+            pipe_dilate_clip_y,
+            pipe_gate_conv_x,
+            pipe_gate_conv_y,
+            pipe_gate_edge,
+            pipe_dilate_edge_x,
+            pipe_dilate_edge_y,
+            pipe_b1_conv_x,
+            pipe_b1_conv_y,
+            pipe_b2_conv_x,
+            pipe_b2_conv_y,
+            pipe_cell_reduce,
+            scratch: None,
+        })
+    }
+
+    pub fn adapter_info(&self) -> String {
+        format!(
+            "{} ({:?}, {:?})",
+            self.adapter_name, self.adapter_backend, self.adapter_device_type
+        )
+    }
+
+    fn ensure_scratch(
+        &mut self,
+        width: usize,
+        height: usize,
+        grid_w: usize,
+        grid_h: usize,
+    ) -> Result<(), String> {
+        if let Some(ref s) = self.scratch {
+            if s.width == width && s.height == height && s.grid_w == grid_w && s.grid_h == grid_h {
+                return Ok(());
+            }
+        }
+
+        let pixel_count = width
+            .checked_mul(height)
+            .ok_or_else(|| "Image dimensions overflow pixel count".to_string())?;
+        let raw_words = pixel_count.div_ceil(2);
+        let raw_byte_size = (raw_words * size_of::<u32>()) as u64;
+
+        let half_w = width / 2;
+        let half_h = height / 2;
+        let n_hr = half_w * half_h;
+        let hr_byte_size = (n_hr * size_of::<u32>()) as u64;
+
+        let n_cells = grid_w * grid_h;
+        let cells_byte_size = (n_cells * size_of::<GpuCellOut>()) as u64;
+
+        let max_needed = raw_byte_size.max(hr_byte_size).max(cells_byte_size);
+        if max_needed > self.max_buffer_size {
+            return Err(format!(
+                "Buffer size {max_needed} bytes exceeds adapter max_buffer_size {}",
+                self.max_buffer_size
+            ));
+        }
+        if max_needed > self.max_storage_buffer_binding_size {
+            return Err(format!(
+                "Buffer size {max_needed} bytes exceeds adapter max_storage_buffer_binding_size {}",
+                self.max_storage_buffer_binding_size
+            ));
+        }
+
+        // Drop old scratch first so VRAM can be reclaimed before allocating new buffers.
+        self.scratch = None;
+
+        let raw_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("focus_raw_packed"),
+            size: raw_byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let make_hr = |label: &str| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: hr_byte_size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+
+        let buf_h_lin = make_hr("focus_h_lin");
+        let buf_b0 = make_hr("focus_b0");
+        let buf_b1 = make_hr("focus_b1");
+        let buf_b2 = make_hr("focus_b2");
+        let buf_flags = make_hr("focus_flags");
+        let buf_tmp1 = make_hr("focus_tmp1");
+        let buf_tmp2 = make_hr("focus_tmp2");
+
+        let cells_out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("focus_cells_out"),
+            size: cells_byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let cells_staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("focus_cells_staging"),
+            size: cells_byte_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bg_preprocess = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_preprocess"),
+            layout: &self.bgl_preprocess,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: raw_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buf_h_lin.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buf_b0.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buf_b1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: buf_flags.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_dilate_clip = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_dilate_clip"),
+            layout: &self.bgl_dilate_clip,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: buf_b2.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: buf_flags.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_gate_conv_x = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_gate_conv_x"),
+            layout: &self.bgl_gate_conv_x,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.kernels_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buf_b1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: buf_tmp1.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_gate_conv_y = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_gate_conv_y"),
+            layout: &self.bgl_gate_conv_y,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.kernels_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: buf_tmp1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: buf_tmp2.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_gate_edge = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_gate_edge"),
+            layout: &self.bgl_gate_edge,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: buf_flags.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: buf_tmp2.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_dilate_edge = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_dilate_edge"),
+            layout: &self.bgl_dilate_edge,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: buf_flags.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: buf_tmp1.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_grad_conv_x = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_grad_conv_x"),
+            layout: &self.bgl_grad_conv_x,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.kernels_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buf_h_lin.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: buf_tmp1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: buf_tmp2.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_b1_conv_y = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_b1_conv_y"),
+            layout: &self.bgl_b1_conv_y,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.kernels_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buf_b1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: buf_tmp1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: buf_tmp2.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_b2_conv_y = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_b2_conv_y"),
+            layout: &self.bgl_b2_conv_y,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.kernels_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: buf_b2.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: buf_tmp1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: buf_tmp2.as_entire_binding(),
+                },
+            ],
+        });
+
+        let bg_cell_reduce = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_cell_reduce"),
+            layout: &self.bgl_cell_reduce,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buf_h_lin.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buf_b0.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buf_b1.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: buf_b2.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: buf_flags.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: cells_out_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        self.scratch = Some(ScratchBuffers {
+            width,
+            height,
+            grid_w,
+            grid_h,
+            raw_buf,
+            cells_out_buf,
+            cells_staging_buf,
+            bg_preprocess,
+            bg_dilate_clip,
+            bg_gate_conv_x,
+            bg_gate_conv_y,
+            bg_gate_edge,
+            bg_dilate_edge,
+            bg_grad_conv_x,
+            bg_b1_conv_y,
+            bg_b2_conv_y,
+            bg_cell_reduce,
+        });
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_image_u16(
+        &mut self,
+        data: &[u16],
+        width: usize,
+        height: usize,
+        layout: BayerLayout,
+        black_bayer: [f64; 4],
+        white_bayer: [f64; 4],
+        crop_rect: Option<CropRect>,
+        af_box: Option<AfBoxInput>,
+        ref_stats: &ReferenceStats,
+        params: &FocusParams,
+    ) -> Result<(FocusAnalysis, FocusGpuTiming), String> {
+        let t_noise = Instant::now();
+        let (noise_fit, mismatch) = fit_noise_for_external(
+            data,
+            width,
+            height,
+            layout,
+            black_bayer,
+            white_bayer,
+            params,
+        )?;
+        let noise_fit_ms = t_noise.elapsed().as_secs_f64() * 1000.0;
+
+        let half_w = width / 2;
+        let half_h = height / 2;
+        let cell_sz = params.cell_size_half_res;
+        let grid_w = half_w.div_ceil(cell_sz);
+        let grid_h = half_h.div_ceil(cell_sz);
+
+        self.ensure_scratch(width, height, grid_w, grid_h)?;
+
+        let (gate_g, gate_r) = gaussian_kernel_f64(params.gate_sigma);
+        let (b1_g, b1_gd, b1_r) = grad_kernels_f64(params.b1_sigma);
+        let (b2_g, b2_gd, b2_r) = grad_kernels_f64(params.b2_sigma);
+
+        let mut kernels: Vec<f32> = Vec::with_capacity(
+            gate_g.len() + b1_g.len() + b1_gd.len() + b2_g.len() + b2_gd.len(),
+        );
+        let gate_g_off = kernels.len() as u32;
+        kernels.extend(gate_g.iter().map(|&v| v as f32));
+        let b1_g_off = kernels.len() as u32;
+        kernels.extend(b1_g.iter().map(|&v| v as f32));
+        let b1_gd_off = kernels.len() as u32;
+        kernels.extend(b1_gd.iter().map(|&v| v as f32));
+        let b2_g_off = kernels.len() as u32;
+        kernels.extend(b2_g.iter().map(|&v| v as f32));
+        let b2_gd_off = kernels.len() as u32;
+        kernels.extend(b2_gd.iter().map(|&v| v as f32));
+
+        if kernels.len() > KERNEL_BUF_CAP_FLOATS {
+            return Err(format!(
+                "Convolution kernel table {} floats exceeds GPU capacity {}",
+                kernels.len(),
+                KERNEL_BUF_CAP_FLOATS
+            ));
+        }
+
+        let (g1x, g1y) = layout.g1;
+        let (g2x, g2y) = layout.g2;
+        let black_g1 = black_bayer[g1y * 2 + g1x];
+        let black_g2 = black_bayer[g2y * 2 + g2x];
+        let g2_scale = if mismatch.equalized {
+            1.0 + mismatch.eps
+        } else {
+            1.0
+        };
+
+        let a_half_f64 = noise_fit.a.max(1e-6) * 0.5;
+        let b_half_f64 = noise_fit.b * 0.5;
+        let inv_a_half_x2_f64 = 2.0 / a_half_f64;
+        let anscombe_offset_f64 = 0.375 * a_half_f64 * a_half_f64 + b_half_f64;
+
+        let clip_thresh = |idx: usize| -> f32 {
+            (white_bayer[idx]
+                - params.clip_margin_sigma
+                    * (noise_fit.a * (white_bayer[idx] - black_bayer[idx]).max(0.0)
+                        + noise_fit.b.max(0.0))
+                    .sqrt()) as f32
+        };
+
+        let order_g = Order::G.idx();
+        let gpu_params = GpuParams {
+            width: width as u32,
+            height: height as u32,
+            half_w: half_w as u32,
+            half_h: half_h as u32,
+            grid_w: grid_w as u32,
+            grid_h: grid_h as u32,
+            cell_size: cell_sz as u32,
+            g1x: g1x as u32,
+            g1y: g1y as u32,
+            g2x: g2x as u32,
+            g2y: g2y as u32,
+            r_max: params.r_max as u32,
+            gate_dilate_r: params.gate_dilate_r as u32,
+            gate_r: gate_r as u32,
+            gate_g_off,
+            b1_r: b1_r as u32,
+            b1_g_off,
+            b1_gd_off,
+            b2_r: b2_r as u32,
+            b2_g_off,
+            b2_gd_off,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            black_g1: black_g1 as f32,
+            black_g2: black_g2 as f32,
+            g2_scale: g2_scale as f32,
+            noise_a: noise_fit.a as f32,
+            noise_b: noise_fit.b as f32,
+            a_half: a_half_f64 as f32,
+            inv_a_half_x2: inv_a_half_x2_f64 as f32,
+            anscombe_offset: anscombe_offset_f64 as f32,
+            post_thresh_00: clip_thresh(0),
+            post_thresh_01: clip_thresh(1),
+            post_thresh_10: clip_thresh(2),
+            post_thresh_11: clip_thresh(3),
+            edge_thresh: (params.gate_k * ref_stats.s_analytic) as f32,
+            nk_g0: ref_stats.n_k[order_g][0] as f32,
+            nk_g1: ref_stats.n_k[order_g][1] as f32,
+            nk_g2: ref_stats.n_k[order_g][2] as f32,
+        };
+
+        let pixel_count = width * height;
+        let raw_slice = &data[..pixel_count];
+        let padded_storage: Vec<u16>;
+        let raw_bytes: &[u8] = if raw_slice.len() % 2 == 0 {
+            bytemuck::cast_slice(raw_slice)
+        } else {
+            padded_storage = {
+                let mut v = Vec::with_capacity(raw_slice.len() + 1);
+                v.extend_from_slice(raw_slice);
+                v.push(0);
+                v
+            };
+            bytemuck::cast_slice(&padded_storage)
+        };
+
+        let scratch = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| "GPU scratch buffers missing after allocation".to_string())?;
+
+        let t_upload = Instant::now();
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&gpu_params));
+        self.queue
+            .write_buffer(&self.kernels_buf, 0, bytemuck::cast_slice(&kernels));
+        self.queue.write_buffer(&scratch.raw_buf, 0, raw_bytes);
+        self.queue.submit(None);
+        self.device.poll(wgpu::Maintain::Wait);
+        let upload_ms = t_upload.elapsed().as_secs_f64() * 1000.0;
+
+        let wg_hr_x = (half_w as u32).div_ceil(16);
+        let wg_hr_y = (half_h as u32).div_ceil(16);
+
+        let t_compute = Instant::now();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("focus_v12_compute_encoder"),
+            });
+
+        let dispatch_hr = |encoder: &mut wgpu::CommandEncoder,
+                           label: &str,
+                           pipeline: &wgpu::ComputePipeline,
+                           bg: &wgpu::BindGroup| {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(wg_hr_x, wg_hr_y, 1);
+        };
+
+        dispatch_hr(&mut encoder, "pass_preprocess", &self.pipe_preprocess, &scratch.bg_preprocess);
+        dispatch_hr(&mut encoder, "pass_dilate_clip_x", &self.pipe_dilate_clip_x, &scratch.bg_dilate_clip);
+        dispatch_hr(&mut encoder, "pass_dilate_clip_y", &self.pipe_dilate_clip_y, &scratch.bg_dilate_clip);
+        dispatch_hr(&mut encoder, "pass_gate_conv_x", &self.pipe_gate_conv_x, &scratch.bg_gate_conv_x);
+        dispatch_hr(&mut encoder, "pass_gate_conv_y", &self.pipe_gate_conv_y, &scratch.bg_gate_conv_y);
+        dispatch_hr(&mut encoder, "pass_gate_edge", &self.pipe_gate_edge, &scratch.bg_gate_edge);
+        dispatch_hr(&mut encoder, "pass_dilate_edge_x", &self.pipe_dilate_edge_x, &scratch.bg_dilate_edge);
+        dispatch_hr(&mut encoder, "pass_dilate_edge_y", &self.pipe_dilate_edge_y, &scratch.bg_dilate_edge);
+        dispatch_hr(&mut encoder, "pass_b1_conv_x", &self.pipe_b1_conv_x, &scratch.bg_grad_conv_x);
+        dispatch_hr(&mut encoder, "pass_b1_conv_y", &self.pipe_b1_conv_y, &scratch.bg_b1_conv_y);
+        dispatch_hr(&mut encoder, "pass_b2_conv_x", &self.pipe_b2_conv_x, &scratch.bg_grad_conv_x);
+        dispatch_hr(&mut encoder, "pass_b2_conv_y", &self.pipe_b2_conv_y, &scratch.bg_b2_conv_y);
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pass_cell_reduce"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_cell_reduce);
+            pass.set_bind_group(0, &scratch.bg_cell_reduce, &[]);
+            pass.dispatch_workgroups(grid_w as u32, grid_h as u32, 1);
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+        self.device.poll(wgpu::Maintain::Wait);
+        let compute_ms = t_compute.elapsed().as_secs_f64() * 1000.0;
+
+        let t_readback = Instant::now();
+        let n_cells = grid_w * grid_h;
+        let cells_byte_size = (n_cells * size_of::<GpuCellOut>()) as u64;
+        let mut copy_encoder =
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("focus_cells_readback_encoder"),
+                });
+        copy_encoder.copy_buffer_to_buffer(
+            &scratch.cells_out_buf,
+            0,
+            &scratch.cells_staging_buf,
+            0,
+            cells_byte_size,
+        );
+        self.queue.submit(Some(copy_encoder.finish()));
+
+        let gpu_cells: Vec<GpuCellAccum> =
+            read_mapped_buffer(&self.device, &scratch.cells_staging_buf, |bytes| {
+                let raw_cells: &[GpuCellOut] = bytemuck::cast_slice(bytes);
+                raw_cells
+                    .iter()
+                    .take(n_cells)
+                    .map(|c| GpuCellAccum {
+                        n_r: c.n_r,
+                        clip_px: c.clip_px,
+                        edge_px: c.edge_px,
+                        s_g_b0: c.s_g_b0 as f64,
+                        s_g_half: c.s_g_half as f64,
+                        s_e: [c.s_e0 as f64, c.s_e1 as f64, c.s_e2 as f64],
+                        raw_var: [c.raw_var0 as f64, c.raw_var1 as f64, c.raw_var2 as f64],
+                    })
+                    .collect()
+            })?;
+        let readback_ms = t_readback.elapsed().as_secs_f64() * 1000.0;
+
+        let t_finalize = Instant::now();
+        let analysis = finalize_gpu_order_g_analysis(
+            width,
+            height,
+            grid_w,
+            grid_h,
+            noise_fit,
+            mismatch,
+            &gpu_cells,
+            crop_rect,
+            af_box,
+            ref_stats,
+            params,
+        );
+        let finalize_ms = t_finalize.elapsed().as_secs_f64() * 1000.0;
+
+        Ok((
+            analysis,
+            FocusGpuTiming {
+                upload_ms,
+                compute_ms,
+                readback_ms,
+                noise_fit_ms,
+                finalize_ms,
+            },
+        ))
+    }
+}

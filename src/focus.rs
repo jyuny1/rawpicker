@@ -218,6 +218,24 @@ pub struct AfBox {
     pub h: f64,
 }
 
+/// Crop rectangle `(x, y, w, h)` in sensor coordinates.
+pub type CropRect = (usize, usize, usize, usize);
+
+/// AF box input in AF-image coordinates.
+pub type AfBoxInput = AfBox;
+
+/// Per-cell (`32x32` half-res) Order G accumulators exported from GPU reduction.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuCellAccum {
+    pub n_r: u32,
+    pub clip_px: u32,
+    pub edge_px: u32,
+    pub s_g_b0: f64,
+    pub s_g_half: f64,
+    pub s_e: [f64; 3],
+    pub raw_var: [f64; 3],
+}
+
 /// Noise model fit strategy used for an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoiseFitKind {
@@ -1723,6 +1741,22 @@ fn fit_noise_and_mismatch<T: BayerSample>(
     Ok((fit, mismatch, unclipped_tiles))
 }
 
+/// Shared noise-model and G1/G2 mismatch fitting entry point for external (e.g., GPU) callers.
+pub fn fit_noise_for_external<T: BayerSample>(
+    data: &[T],
+    width: usize,
+    height: usize,
+    layout: BayerLayout,
+    black_bayer: [f64; 4],
+    white_bayer: [f64; 4],
+    params: &FocusParams,
+) -> Result<(NoiseFitResult, MismatchResult), String> {
+    validate_image_and_params(data, width, height, layout, params)?;
+    let (noise_fit, mismatch, _) =
+        fit_noise_and_mismatch(data, width, height, layout, black_bayer, white_bayer, params)?;
+    Ok((noise_fit, mismatch))
+}
+
 /// Count 8-connected edge clumps touching each cell (`32x32` half-res) and return textured flags.
 pub fn count_clumps_per_cell(
     e_c: &[f64],
@@ -3007,52 +3041,20 @@ pub fn analyze_image<T: BayerSample>(
         let mut ratios = [[RatioStats::default(); 2]; 2];
 
         for o in 0..2 {
-            for k in 0..3 {
-                let scale = if k == 0 { 1.0 } else { 0.5 };
-                let noise_exp = n_k[o][k] * scale * (a * s_g + b * n_r as f64);
-                let p_k = s_e[o][k] - noise_exp;
-                let vsum = c_k[o][k] * raw_var_sum[o][k];
-                let se_k = vsum.sqrt();
-                let z_k = if se_k > 0.0 { p_k / se_k } else { 0.0 };
-                bands[o][k] = BandCellStats {
-                    s_e: s_e[o][k],
-                    p: p_k,
-                    var_sum: vsum,
-                    se: se_k,
-                    z: z_k,
-                };
-            }
-
-            for k in 0..2 {
-                let valid = bands[o][k + 1].z >= params.z_thresh;
-                let detected = valid && bands[o][k].z >= params.z_thresh;
-                let (ln_r, se, se_lnr_cov, se_lnr_indep, se_cov_clamped) =
-                    if detected && bands[o][k].p > 0.0 && bands[o][k + 1].p > 0.0 {
-                        let lr = (bands[o][k].p / bands[o][k + 1].p).ln();
-                        let rk = bands[o][k].se / bands[o][k].p;
-                        let rk1 = bands[o][k + 1].se / bands[o][k + 1].p;
-                        let (se_cov, se_indep, clamped) =
-                            se_lnr_with_cov(rk, rk1, ref_stats.rho0_k[o][k]);
-                        (
-                            Some(lr),
-                            Some(se_cov),
-                            Some(se_cov),
-                            Some(se_indep),
-                            clamped,
-                        )
-                    } else {
-                        (None, None, None, None, false)
-                    };
-                ratios[o][k] = RatioStats {
-                    valid,
-                    detected,
-                    ln_r,
-                    se,
-                    se_lnr_cov,
-                    se_lnr_indep,
-                    se_cov_clamped,
-                };
-            }
+            let (b_o, r_o) = finalize_order_cell(
+                o,
+                n_r,
+                s_g,
+                s_g,
+                &s_e[o],
+                &raw_var_sum[o],
+                a,
+                b,
+                ref_stats,
+                params.z_thresh,
+            );
+            bands[o] = b_o;
+            ratios[o] = r_o;
         }
 
         CellData {
@@ -3153,6 +3155,240 @@ pub fn analyze_image<T: BayerSample>(
         af: [af_l, af_g],
         frame: [frame_l, frame_g],
     })
+}
+
+fn finalize_order_cell(
+    o: usize,
+    n_r: usize,
+    s_g_b0: f64,
+    s_g_half: f64,
+    s_e: &[f64; 3],
+    raw_var: &[f64; 3],
+    noise_a: f64,
+    noise_b: f64,
+    ref_stats: &ReferenceStats,
+    z_thresh: f64,
+) -> ([BandCellStats; 3], [RatioStats; 2]) {
+    let mut bands = [BandCellStats::default(); 3];
+    let mut ratios = [RatioStats::default(); 2];
+    let n_k = &ref_stats.n_k[o];
+    let c_k = &ref_stats.c_k[o];
+
+    for k in 0..3 {
+        let scale = if k == 0 { 1.0 } else { 0.5 };
+        let s_g_band = if k == 0 { s_g_b0 } else { s_g_half };
+        let noise_exp = n_k[k] * scale * (noise_a * s_g_band + noise_b * n_r as f64);
+        let p_k = s_e[k] - noise_exp;
+        let vsum = c_k[k] * raw_var[k];
+        let se_k = vsum.sqrt();
+        let z_k = if se_k > 0.0 { p_k / se_k } else { 0.0 };
+        bands[k] = BandCellStats {
+            s_e: s_e[k],
+            p: p_k,
+            var_sum: vsum,
+            se: se_k,
+            z: z_k,
+        };
+    }
+
+    for k in 0..2 {
+        let valid = bands[k + 1].z >= z_thresh;
+        let detected = valid && bands[k].z >= z_thresh;
+        let (ln_r, se, se_lnr_cov, se_lnr_indep, se_cov_clamped) =
+            if detected && bands[k].p > 0.0 && bands[k + 1].p > 0.0 {
+                let lr = (bands[k].p / bands[k + 1].p).ln();
+                let rk = bands[k].se / bands[k].p;
+                let rk1 = bands[k + 1].se / bands[k + 1].p;
+                let (se_cov, se_indep, clamped) =
+                    se_lnr_with_cov(rk, rk1, ref_stats.rho0_k[o][k]);
+                (
+                    Some(lr),
+                    Some(se_cov),
+                    Some(se_cov),
+                    Some(se_indep),
+                    clamped,
+                )
+            } else {
+                (None, None, None, None, false)
+            };
+        ratios[k] = RatioStats {
+            valid,
+            detected,
+            ln_r,
+            se,
+            se_lnr_cov,
+            se_lnr_indep,
+            se_cov_clamped,
+        };
+    }
+
+    (bands, ratios)
+}
+
+/// Finalize Order G `FocusAnalysis` on CPU from GPU-reduced per-cell accumulators.
+pub fn finalize_gpu_order_g_analysis(
+    width: usize,
+    height: usize,
+    grid_w: usize,
+    grid_h: usize,
+    noise_fit: NoiseFitResult,
+    mismatch: MismatchResult,
+    gpu_cells: &[GpuCellAccum],
+    crop_rect: Option<CropRect>,
+    af_box: Option<AfBoxInput>,
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+) -> FocusAnalysis {
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let cell_sz = params.cell_size_half_res;
+    let n_cells = grid_w * grid_h;
+    let order_g = Order::G.idx();
+
+    let build_cell = |cell_idx: usize| -> CellData {
+        let cx = cell_idx % grid_w;
+        let cy = cell_idx / grid_w;
+        let hx0 = cx * cell_sz;
+        let hy0 = cy * cell_sz;
+        let hx1 = (hx0 + cell_sz).min(half_w);
+        let hy1 = (hy0 + cell_sz).min(half_h);
+        let w_hr = hx1.saturating_sub(hx0);
+        let h_hr = hy1.saturating_sub(hy0);
+
+        let gc = gpu_cells.get(cell_idx).copied().unwrap_or_default();
+        let n_r = gc.n_r as usize;
+        let clip_px = gc.clip_px as usize;
+        let clumps = gc.edge_px;
+        let textured = clumps >= params.gate_n_min;
+
+        let mut bands = [[BandCellStats::default(); 3]; 2];
+        let mut ratios = [[RatioStats::default(); 2]; 2];
+        let (b_g, r_g) = finalize_order_cell(
+            order_g,
+            n_r,
+            gc.s_g_b0,
+            gc.s_g_half,
+            &gc.s_e,
+            &gc.raw_var,
+            noise_fit.a,
+            noise_fit.b,
+            ref_stats,
+            params.z_thresh,
+        );
+        bands[order_g] = b_g;
+        ratios[order_g] = r_g;
+
+        CellData {
+            cx,
+            cy,
+            x0: hx0 * 2,
+            y0: hy0 * 2,
+            w_hr,
+            h_hr,
+            textured,
+            clumps,
+            clip_px,
+            n_r,
+            s_g: gc.s_g_half,
+            bands,
+            ratios,
+        }
+    };
+
+    let cells: Vec<CellData> = if params.parallel_inner {
+        (0..n_cells).into_par_iter().map(build_cell).collect()
+    } else {
+        (0..n_cells).map(build_cell).collect()
+    };
+
+    let (af_sensor_rect, af_cell_rect) = compute_af_rects(
+        af_box,
+        crop_rect,
+        width,
+        height,
+        grid_w,
+        grid_h,
+        cell_sz * 2,
+    );
+
+    let af_l = compute_af_summary(
+        &cells,
+        grid_w,
+        grid_h,
+        noise_fit.a,
+        noise_fit.b,
+        &ref_stats.n_k,
+        &ref_stats.rho0_k,
+        af_cell_rect,
+        params.z_thresh,
+        params.z_low,
+        Order::L,
+    );
+    let af_g = compute_af_summary(
+        &cells,
+        grid_w,
+        grid_h,
+        noise_fit.a,
+        noise_fit.b,
+        &ref_stats.n_k,
+        &ref_stats.rho0_k,
+        af_cell_rect,
+        params.z_thresh,
+        params.z_low,
+        Order::G,
+    );
+
+    let frame_l = compute_frame_map(
+        &cells,
+        grid_w,
+        grid_h,
+        width,
+        height,
+        af_sensor_rect,
+        params,
+        Order::L,
+    );
+    let frame_g = compute_frame_map(
+        &cells,
+        grid_w,
+        grid_h,
+        width,
+        height,
+        af_sensor_rect,
+        params,
+        Order::G,
+    );
+
+    let noise_model_suspect = match noise_fit.kind {
+        NoiseFitKind::Envelope => {
+            (noise_fit.a > 0.0 && noise_fit.se_a / noise_fit.a > 0.25)
+                || noise_fit.unconstrained_b_z.is_some_and(|z| z < -2.0)
+        }
+        NoiseFitKind::Flat | NoiseFitKind::Override => false,
+    };
+    let gate = GateResult {
+        s_emp: None,
+        s_analytic: ref_stats.s_analytic,
+        s_ratio: None,
+        noise_model_suspect,
+    };
+
+    FocusAnalysis {
+        width,
+        height,
+        half_w,
+        half_h,
+        grid_w,
+        grid_h,
+        z_thresh: params.z_thresh,
+        rho0_k: ref_stats.rho0_k,
+        noise_fit,
+        mismatch,
+        gate,
+        cells,
+        af: [af_l, af_g],
+        frame: [frame_l, frame_g],
+    }
 }
 
 /// Assign tie-group IDs (`1, 2, ...` in descending rank order) to `(lnR, SE)` items

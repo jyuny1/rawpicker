@@ -3,6 +3,7 @@
 
 pub mod color;
 pub mod focus;
+pub mod focus_gpu;
 pub mod focus_synth;
 pub mod nikon_af;
 pub mod sharpness;

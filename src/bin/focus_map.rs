@@ -16,6 +16,7 @@ use rawpicker::focus::{
     FocusAnalysis, FocusParams, GroupFileEntry, GroupFileResult, Order, PairwiseComparisonRow,
     ReferenceStats, RegionState, DEFAULT_SIGMA_SCALE,
 };
+use rawpicker::focus_gpu::{FocusGpuEngine, FocusGpuTiming};
 
 struct CliArgs {
     manifest: PathBuf,
@@ -27,6 +28,7 @@ struct CliArgs {
     force_equalize: bool,
     z_low: Option<f64>,
     sigma_scale: f64,
+    gpu: bool,
 }
 
 struct ManifestRow {
@@ -37,7 +39,7 @@ struct ManifestRow {
 
 fn print_usage(program: &str) {
     eprintln!(
-        "Usage: {program} --manifest <manifest.tsv> --out <dir> [--groups <groups.tsv>] [--order L|G] [--gate-k <f64>] [--gate-nmin <u32>] [--force-equalize] [--z-low <f64>] [--sigma-scale <f64>]"
+        "Usage: {program} --manifest <manifest.tsv> --out <dir> [--groups <groups.tsv>] [--order L|G] [--gate-k <f64>] [--gate-nmin <u32>] [--force-equalize] [--z-low <f64>] [--sigma-scale <f64>] [--gpu]"
     );
 }
 
@@ -57,11 +59,13 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut groups: Option<PathBuf> = None;
     let mut order = Order::L;
+    let mut order_set = false;
     let mut gate_k: Option<f64> = None;
     let mut gate_n_min: Option<u32> = None;
     let mut force_equalize = false;
     let mut z_low: Option<f64> = None;
     let mut sigma_scale: f64 = DEFAULT_SIGMA_SCALE;
+    let mut gpu = false;
 
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
@@ -93,8 +97,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 .next()
                 .ok_or_else(|| "Missing value after --order".to_string())?;
             order = parse_order(&v)?;
+            order_set = true;
         } else if let Some(v) = arg.strip_prefix("--order=") {
             order = parse_order(v)?;
+            order_set = true;
         } else if arg == "--gate-k" {
             let v = args
                 .next()
@@ -155,6 +161,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 .trim()
                 .parse::<f64>()
                 .map_err(|_| format!("Invalid --sigma-scale '{v}'"))?;
+        } else if arg == "--gpu" {
+            gpu = true;
         } else {
             return Err(format!("Unknown argument '{arg}'"));
         }
@@ -183,6 +191,10 @@ fn parse_args() -> Result<CliArgs, String> {
         ));
     }
 
+    if gpu && !order_set {
+        order = Order::G;
+    }
+
     Ok(CliArgs {
         manifest,
         out_dir,
@@ -193,6 +205,7 @@ fn parse_args() -> Result<CliArgs, String> {
         force_equalize,
         z_low,
         sigma_scale,
+        gpu,
     })
 }
 
@@ -311,12 +324,17 @@ fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
     Ok(layout)
 }
 
-fn process_one_file(
-    row: &ManifestRow,
-    manifest_dir: Option<&Path>,
-    ref_stats: &ReferenceStats,
-    params: &FocusParams,
-) -> Result<FocusAnalysis, String> {
+struct DecodedRaw {
+    data: Vec<u16>,
+    width: usize,
+    height: usize,
+    layout: BayerLayout,
+    black: [f64; 4],
+    white: [f64; 4],
+    crop_area: Option<(usize, usize, usize, usize)>,
+}
+
+fn decode_raw_for_focus(row: &ManifestRow, manifest_dir: Option<&Path>) -> Result<DecodedRaw, String> {
     let direct_path = Path::new(&row.file_path);
     let resolved = if direct_path.exists() {
         direct_path.to_path_buf()
@@ -341,7 +359,7 @@ fn process_one_file(
         .map_err(|e| format!("RAW decode failed: {e}"))?;
 
     let data = match raw.data {
-        RawImageData::Integer(ref buf) => buf,
+        RawImageData::Integer(buf) => buf,
         RawImageData::Float(_) => {
             return Err("Expected RawImageData::Integer(u16), got Float".to_string());
         }
@@ -370,14 +388,54 @@ fn process_one_file(
     ];
     let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
 
-    analyze_image(
+    Ok(DecodedRaw {
         data,
-        raw.width,
-        raw.height,
+        width: raw.width,
+        height: raw.height,
         layout,
         black,
         white,
         crop_area,
+    })
+}
+
+fn process_one_file(
+    row: &ManifestRow,
+    manifest_dir: Option<&Path>,
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+) -> Result<FocusAnalysis, String> {
+    let raw = decode_raw_for_focus(row, manifest_dir)?;
+    analyze_image(
+        &raw.data,
+        raw.width,
+        raw.height,
+        raw.layout,
+        raw.black,
+        raw.white,
+        raw.crop_area,
+        row.af_box,
+        ref_stats,
+        params,
+    )
+}
+
+fn process_one_file_gpu(
+    gpu_engine: &mut FocusGpuEngine,
+    row: &ManifestRow,
+    manifest_dir: Option<&Path>,
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+) -> Result<(FocusAnalysis, FocusGpuTiming), String> {
+    let raw = decode_raw_for_focus(row, manifest_dir)?;
+    gpu_engine.analyze_image_u16(
+        &raw.data,
+        raw.width,
+        raw.height,
+        raw.layout,
+        raw.black,
+        raw.white,
+        raw.crop_area,
         row.af_box,
         ref_stats,
         params,
@@ -805,29 +863,66 @@ fn run() -> Result<(), String> {
     write_params_txt(&cli.out_dir.join("params.txt"), &params, &ref_stats, &cli)?;
 
     let total = rows.len();
-    let done_counter = AtomicUsize::new(0);
-
-    let results: Vec<Result<FocusAnalysis, String>> = rows
-        .par_iter()
-        .map(|row| {
+    let results: Vec<Result<FocusAnalysis, String>> = if cli.gpu {
+        let mut gpu_engine =
+            FocusGpuEngine::new().map_err(|e| format!("GPU engine init failed: {e}"))?;
+        println!("GPU adapter: {}", gpu_engine.adapter_info());
+        let mut out = Vec::with_capacity(total);
+        for (i, row) in rows.iter().enumerate() {
+            let idx = i + 1;
             let t0 = Instant::now();
-            let res = process_one_file(row, manifest_dir, &ref_stats, &params);
+            let res = process_one_file_gpu(&mut gpu_engine, row, manifest_dir, &ref_stats, &params);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let idx = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            match &res {
-                Ok(an) => {
+            match res {
+                Ok((an, timing)) => {
                     let clamped_note = if an.af[cli.order.idx()].aggregate.se_cov_clamped {
                         " [se_cov clamped]"
                     } else {
                         ""
                     };
-                    println!("[{idx}/{total}] {}: ok ({ms:.1} ms){clamped_note}", row.file_path);
+                    println!(
+                        "[{idx}/{total}] {}: ok ({ms:.1} ms; gpu upload_ms={:.2} compute_ms={:.2} readback_ms={:.2} noise_fit_ms={:.2} finalize_ms={:.2}){clamped_note}",
+                        row.file_path,
+                        timing.upload_ms,
+                        timing.compute_ms,
+                        timing.readback_ms,
+                        timing.noise_fit_ms,
+                        timing.finalize_ms
+                    );
+                    out.push(Ok(an));
                 }
-                Err(err) => println!("[{idx}/{total}] {}: ERR ({err}) ({ms:.1} ms)", row.file_path),
+                Err(err) => {
+                    println!("[{idx}/{total}] {}: ERR ({err}) ({ms:.1} ms)", row.file_path);
+                    out.push(Err(err));
+                }
             }
-            res
-        })
-        .collect();
+        }
+        out
+    } else {
+        let done_counter = AtomicUsize::new(0);
+        rows.par_iter()
+            .map(|row| {
+                let t0 = Instant::now();
+                let res = process_one_file(row, manifest_dir, &ref_stats, &params);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let idx = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                match &res {
+                    Ok(an) => {
+                        let clamped_note = if an.af[cli.order.idx()].aggregate.se_cov_clamped {
+                            " [se_cov clamped]"
+                        } else {
+                            ""
+                        };
+                        println!("[{idx}/{total}] {}: ok ({ms:.1} ms){clamped_note}", row.file_path);
+                    }
+                    Err(err) => {
+                        println!("[{idx}/{total}] {}: ERR ({err}) ({ms:.1} ms)", row.file_path)
+                    }
+                }
+                res
+            })
+            .collect()
+    };
 
     let mut n_ok = 0usize;
     let mut n_err = 0usize;
