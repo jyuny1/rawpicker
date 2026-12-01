@@ -1,5 +1,5 @@
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use eframe::egui;
 use rawler::decoders::RawDecodeParams;
 use rawler::rawsource::RawSource;
 use rawler::RawImageData;
+use rayon::prelude::*;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::JpegDecoder;
@@ -24,11 +25,51 @@ use rawpicker::nikon_af::{self, AfAreaMode, FocusMode, FocusResult, NikonExifSum
 const LRU_CAPACITY: usize = 6;
 const LOUPE_SIZE: usize = 512;
 const SIDE_PANEL_WIDTH: f32 = 300.0;
-const BOTTOM_PANEL_HEIGHT: f32 = 52.0;
+const BOTTOM_PANEL_HEIGHT: f32 = 112.0;
 const LOUPE_DISPLAY_SIZE: f32 = 260.0;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
 const HEATMAP_SE_GATED: f64 = 0.08;
 const HEATMAP_SE_KEEP: f64 = 0.15;
+
+const THUMB_MAX_W: usize = 240;
+const THUMB_MAX_H: usize = 180;
+const FILMSTRIP_CARD_W: f32 = 134.0;
+const FILMSTRIP_CARD_H: f32 = 102.0;
+const FILMSTRIP_IMG_W: f32 = 128.0;
+const FILMSTRIP_IMG_H: f32 = 86.0;
+const GRID_CARD_W: f32 = 206.0;
+const GRID_CARD_H: f32 = 176.0;
+const GRID_IMG_W: f32 = 196.0;
+const GRID_IMG_H: f32 = 130.0;
+const GRID_COL_STEP_W: f32 = 220.0;
+const CYAN_BORDER: egui::Color32 = egui::Color32::from_rgb(0, 210, 240);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Single,
+    Grid,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PhotoBadge {
+    analyzed: bool,
+    af_ln_r: Option<f64>,
+    af_clipped_warn: bool,
+    is_manual: bool,
+}
+
+struct ThumbBatchRequest {
+    batch_gen: u64,
+    paths: Vec<PathBuf>,
+}
+
+enum ThumbEvent {
+    Ready {
+        batch_gen: u64,
+        index: usize,
+        image: Option<egui::ColorImage>,
+    },
+}
 
 struct LoadRequest {
     job_id: u64,
@@ -139,13 +180,24 @@ struct RawPickerApp {
     folder: Option<PathBuf>,
     files: Vec<PathBuf>,
     selected_idx: Option<usize>,
+    view_mode: ViewMode,
     scroll_filmstrip_to_selected: bool,
+    scroll_grid_to_selected: bool,
+    grid_cols: usize,
 
     cache: VecDeque<CachedPhoto>,
     active_job_id: u64,
     latest_job_id: Arc<AtomicU64>,
     req_tx: mpsc::Sender<LoadRequest>,
     evt_rx: mpsc::Receiver<WorkerEvent>,
+
+    thumbs: Vec<Option<egui::TextureHandle>>,
+    thumbs_done: usize,
+    active_thumb_gen: u64,
+    thumb_gen: Arc<AtomicU64>,
+    thumb_req_tx: mpsc::Sender<ThumbBatchRequest>,
+    thumb_evt_rx: mpsc::Receiver<ThumbEvent>,
+    analyzed_badges: HashMap<PathBuf, PhotoBadge>,
 
     loading_preview: bool,
     loading_analysis: bool,
@@ -173,16 +225,35 @@ impl RawPickerApp {
         let worker_job_id = Arc::clone(&latest_job_id);
         thread::spawn(move || worker_loop(req_rx, evt_tx, worker_job_id, worker_ctx));
 
+        let thumb_gen = Arc::new(AtomicU64::new(0));
+        let (thumb_req_tx, thumb_req_rx) = mpsc::channel::<ThumbBatchRequest>();
+        let (thumb_evt_tx, thumb_evt_rx) = mpsc::channel::<ThumbEvent>();
+        let thumb_ctx = cc.egui_ctx.clone();
+        let thumb_worker_gen = Arc::clone(&thumb_gen);
+        thread::spawn(move || {
+            thumb_worker_loop(thumb_req_rx, thumb_evt_tx, thumb_worker_gen, thumb_ctx)
+        });
+
         let mut app = Self {
             folder: None,
             files: Vec::new(),
             selected_idx: None,
+            view_mode: ViewMode::Single,
             scroll_filmstrip_to_selected: false,
+            scroll_grid_to_selected: false,
+            grid_cols: 1,
             cache: VecDeque::with_capacity(LRU_CAPACITY),
             active_job_id: 0,
             latest_job_id,
             req_tx,
             evt_rx,
+            thumbs: Vec::new(),
+            thumbs_done: 0,
+            active_thumb_gen: 0,
+            thumb_gen,
+            thumb_req_tx,
+            thumb_evt_rx,
+            analyzed_badges: HashMap::new(),
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
@@ -210,6 +281,13 @@ impl RawPickerApp {
                 self.cache.clear();
                 self.viewport = ViewportState::default();
 
+                self.active_thumb_gen = self
+                    .thumb_gen
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                self.thumbs = vec![None; self.files.len()];
+                self.thumbs_done = 0;
+
                 if self.files.is_empty() {
                     self.selected_idx = None;
                     self.loading_preview = false;
@@ -218,15 +296,57 @@ impl RawPickerApp {
                     return;
                 }
 
+                let _ = self.thumb_req_tx.send(ThumbBatchRequest {
+                    batch_gen: self.active_thumb_gen,
+                    paths: self.files.clone(),
+                });
+
                 let idx = select_file
                     .and_then(|target| find_matching_file(&self.files, target))
                     .unwrap_or(0);
-                self.select_index(idx);
+                if self.view_mode == ViewMode::Single {
+                    self.select_index(idx);
+                } else {
+                    self.selected_idx = Some(idx);
+                    self.scroll_grid_to_selected = true;
+                }
             }
             Err(err) => {
                 self.status_error = Some(err);
             }
         }
+    }
+
+    fn toggle_view_mode(&mut self) {
+        match self.view_mode {
+            ViewMode::Single => {
+                self.view_mode = ViewMode::Grid;
+                self.scroll_grid_to_selected = true;
+            }
+            ViewMode::Grid => {
+                self.open_selected_in_single_view();
+            }
+        }
+    }
+
+    fn open_selected_in_single_view(&mut self) {
+        self.view_mode = ViewMode::Single;
+        if let Some(idx) = self.selected_idx {
+            self.select_index(idx);
+        } else if !self.files.is_empty() {
+            self.select_index(0);
+        }
+    }
+
+    fn move_grid_selection(&mut self, delta: isize) {
+        if self.files.is_empty() {
+            return;
+        }
+        let current = self.selected_idx.unwrap_or(0) as isize;
+        let len = self.files.len() as isize;
+        let next = (current + delta).clamp(0, len - 1) as usize;
+        self.selected_idx = Some(next);
+        self.scroll_grid_to_selected = true;
     }
 
     fn select_index(&mut self, idx: usize) {
@@ -287,6 +407,42 @@ impl RawPickerApp {
         }
     }
 
+    fn drain_thumb_events(&mut self, ctx: &egui::Context) {
+        const MAX_UPLOADS_PER_FRAME: usize = 32;
+        let mut uploaded = 0usize;
+        while uploaded < MAX_UPLOADS_PER_FRAME {
+            let Ok(evt) = self.thumb_evt_rx.try_recv() else {
+                break;
+            };
+            match evt {
+                ThumbEvent::Ready {
+                    batch_gen,
+                    index,
+                    image,
+                } => {
+                    if batch_gen != self.active_thumb_gen {
+                        continue;
+                    }
+                    self.thumbs_done = (self.thumbs_done + 1).min(self.files.len());
+                    if let Some(img) = image {
+                        if index < self.thumbs.len() {
+                            let tex = ctx.load_texture(
+                                format!("thumb_{batch_gen}_{index}"),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.thumbs[index] = Some(tex);
+                            uploaded += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if uploaded >= MAX_UPLOADS_PER_FRAME {
+            ctx.request_repaint();
+        }
+    }
+
     fn drain_worker_events(&mut self, ctx: &egui::Context) {
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
@@ -295,6 +451,18 @@ impl RawPickerApp {
                         .selected_idx
                         .and_then(|i| self.files.get(i))
                         .is_some_and(|p| p == &payload.path);
+
+                    let is_manual = payload.exif.focus_mode == FocusMode::Manual;
+                    let badge = self
+                        .analyzed_badges
+                        .entry(payload.path.clone())
+                        .or_insert(PhotoBadge {
+                            analyzed: false,
+                            af_ln_r: None,
+                            af_clipped_warn: false,
+                            is_manual,
+                        });
+                    badge.is_manual = is_manual;
 
                     let name_prefix = format!("photo_{}", payload.job_id);
                     let display_tex = ctx.load_texture(
@@ -335,6 +503,24 @@ impl RawPickerApp {
                     }
                 }
                 WorkerEvent::AnalysisReady(payload) => {
+                    let is_manual = self
+                        .cache
+                        .iter()
+                        .find(|c| c.path == payload.path)
+                        .is_some_and(|c| c.exif.focus_mode == FocusMode::Manual)
+                        || self
+                            .analyzed_badges
+                            .get(&payload.path)
+                            .is_some_and(|b| b.is_manual);
+                    self.analyzed_badges.insert(
+                        payload.path.clone(),
+                        PhotoBadge {
+                            analyzed: true,
+                            af_ln_r: payload.metrics.af_ln_r,
+                            af_clipped_warn: payload.metrics.af_clipped_warn,
+                            is_manual,
+                        },
+                    );
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         entry.analysis = Some(payload.metrics);
                         entry.analysis_error = None;
@@ -401,10 +587,25 @@ impl RawPickerApp {
             return;
         }
 
-        let (prev, next, toggle_zoom, reset_fit, toggle_heatmap, toggle_af) = ctx.input(|i| {
+        let (
+            toggle_grid,
+            enter,
+            left,
+            right,
+            up,
+            down,
+            toggle_zoom,
+            reset_fit,
+            toggle_heatmap,
+            toggle_af,
+        ) = ctx.input(|i| {
             (
+                i.key_pressed(egui::Key::G),
+                i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D),
+                i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W),
+                i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Z),
                 i.key_pressed(egui::Key::Num0),
                 i.key_pressed(egui::Key::H),
@@ -412,23 +613,51 @@ impl RawPickerApp {
             )
         });
 
-        if prev {
-            self.step_selection(-1);
+        if toggle_grid {
+            self.toggle_view_mode();
+            return;
         }
-        if next {
-            self.step_selection(1);
-        }
-        if toggle_zoom {
-            self.toggle_fit_or_100_af();
-        }
-        if reset_fit {
-            self.viewport = ViewportState::default();
-        }
-        if toggle_heatmap {
-            self.show_heatmap = !self.show_heatmap;
-        }
-        if toggle_af {
-            self.show_af_box = !self.show_af_box;
+
+        match self.view_mode {
+            ViewMode::Grid => {
+                if enter {
+                    self.open_selected_in_single_view();
+                    return;
+                }
+                let cols = self.grid_cols.max(1) as isize;
+                if left {
+                    self.move_grid_selection(-1);
+                }
+                if right {
+                    self.move_grid_selection(1);
+                }
+                if up {
+                    self.move_grid_selection(-cols);
+                }
+                if down {
+                    self.move_grid_selection(cols);
+                }
+            }
+            ViewMode::Single => {
+                if left {
+                    self.step_selection(-1);
+                }
+                if right {
+                    self.step_selection(1);
+                }
+                if toggle_zoom {
+                    self.toggle_fit_or_100_af();
+                }
+                if reset_fit {
+                    self.viewport = ViewportState::default();
+                }
+                if toggle_heatmap {
+                    self.show_heatmap = !self.show_heatmap;
+                }
+                if toggle_af {
+                    self.show_af_box = !self.show_af_box;
+                }
+            }
         }
     }
 
@@ -445,6 +674,7 @@ impl RawPickerApp {
 
 impl eframe::App for RawPickerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_thumb_events(ctx);
         self.drain_worker_events(ctx);
         self.handle_keyboard(ctx);
 
@@ -463,10 +693,18 @@ impl eframe::App for RawPickerApp {
                     .is_some_and(|i| i + 1 < self.files.len());
 
                 if ui.add_enabled(can_prev, egui::Button::new("Prev")).clicked() {
-                    self.step_selection(-1);
+                    if self.view_mode == ViewMode::Grid {
+                        self.move_grid_selection(-1);
+                    } else {
+                        self.step_selection(-1);
+                    }
                 }
                 if ui.add_enabled(can_next, egui::Button::new("Next")).clicked() {
-                    self.step_selection(1);
+                    if self.view_mode == ViewMode::Grid {
+                        self.move_grid_selection(1);
+                    } else {
+                        self.step_selection(1);
+                    }
                 }
 
                 let counter = match self.selected_idx {
@@ -479,7 +717,23 @@ impl eframe::App for RawPickerApp {
 
                 ui.separator();
 
-                let has_photo = self.current_photo().is_some();
+                if ui
+                    .selectable_label(self.view_mode == ViewMode::Grid, "Grid [G]")
+                    .clicked()
+                {
+                    self.toggle_view_mode();
+                }
+
+                if !self.files.is_empty() && self.thumbs_done < self.files.len() {
+                    ui.separator();
+                    ui.spinner();
+                    ui.monospace(format!("Thumbs: {}/{}", self.thumbs_done, self.files.len()));
+                }
+
+                ui.separator();
+
+                let in_single = self.view_mode == ViewMode::Single;
+                let has_photo = in_single && self.current_photo().is_some();
                 if ui
                     .add_enabled(
                         has_photo,
@@ -489,7 +743,8 @@ impl eframe::App for RawPickerApp {
                 {
                     self.viewport = ViewportState::default();
                 }
-                let is_100 = has_photo && !self.viewport.fit_mode && (self.viewport.zoom - 1.0).abs() < 0.01;
+                let is_100 =
+                    has_photo && !self.viewport.fit_mode && (self.viewport.zoom - 1.0).abs() < 0.01;
                 if ui
                     .add_enabled(
                         has_photo,
@@ -503,19 +758,25 @@ impl eframe::App for RawPickerApp {
                 ui.separator();
 
                 if ui
-                    .selectable_label(self.show_af_box, "AF Box [F]")
+                    .add_enabled(
+                        in_single,
+                        egui::Button::new("AF Box [F]").selected(self.show_af_box),
+                    )
                     .clicked()
                 {
                     self.show_af_box = !self.show_af_box;
                 }
                 if ui
-                    .selectable_label(self.show_heatmap, "Heatmap [H]")
+                    .add_enabled(
+                        in_single,
+                        egui::Button::new("Heatmap [H]").selected(self.show_heatmap),
+                    )
                     .clicked()
                 {
                     self.show_heatmap = !self.show_heatmap;
                 }
                 ui.add_enabled(
-                    self.show_heatmap,
+                    in_single && self.show_heatmap,
                     egui::Slider::new(&mut self.heatmap_opacity, 0.05..=1.0)
                         .fixed_decimals(2)
                         .text("Opacity"),
@@ -529,72 +790,176 @@ impl eframe::App for RawPickerApp {
             });
         });
 
-        // Bottom filmstrip
-        egui::TopBottomPanel::bottom("filmstrip")
-            .exact_height(BOTTOM_PANEL_HEIGHT)
-            .show(ctx, |ui| {
-                ui.add_space(4.0);
-                if self.files.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.weak("No NEF files loaded");
+        match self.view_mode {
+            ViewMode::Single => {
+                // Bottom thumbnail filmstrip
+                egui::TopBottomPanel::bottom("filmstrip")
+                    .exact_height(BOTTOM_PANEL_HEIGHT)
+                    .show(ctx, |ui| {
+                        self.render_filmstrip(ui);
                     });
-                    return;
-                }
 
-                let mut next_select: Option<usize> = None;
-                let selected_idx = self.selected_idx;
-                let scroll_to_sel = self.scroll_filmstrip_to_selected;
-                self.scroll_filmstrip_to_selected = false;
-
-                egui::ScrollArea::horizontal()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (idx, path) in self.files.iter().enumerate() {
-                                let label = path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("NEF");
-                                let is_sel = selected_idx == Some(idx);
-                                let btn = egui::Button::new(label)
-                                    .min_size(egui::vec2(0.0, 32.0))
-                                    .selected(is_sel);
-                                let resp = ui.add(btn);
-                                if is_sel && scroll_to_sel {
-                                    resp.scroll_to_me(Some(egui::Align::Center));
-                                }
-                                if resp.clicked() {
-                                    next_select = Some(idx);
-                                }
-                            }
+                // Right inspector panel
+                egui::SidePanel::right("inspector")
+                    .exact_width(SIDE_PANEL_WIDTH)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            self.render_side_panel(ui);
                         });
                     });
 
-                if let Some(idx) = next_select {
-                    self.select_index(idx);
-                }
-            });
-
-        // Right inspector panel
-        egui::SidePanel::right("inspector")
-            .exact_width(SIDE_PANEL_WIDTH)
-            .resizable(false)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.render_side_panel(ui);
-                });
-            });
-
-        // Central image viewport
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(egui::Color32::from_gray(18)))
-            .show(ctx, |ui| {
-                self.render_viewport(ui);
-            });
+                // Central image viewport
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(egui::Color32::from_gray(18)))
+                    .show(ctx, |ui| {
+                        self.render_viewport(ui);
+                    });
+            }
+            ViewMode::Grid => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(egui::Color32::from_gray(18)))
+                    .show(ctx, |ui| {
+                        self.render_grid_view(ui);
+                    });
+            }
+        }
     }
 }
 
 impl RawPickerApp {
+    fn render_filmstrip(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(3.0);
+        if self.files.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.weak("No NEF files loaded");
+            });
+            return;
+        }
+
+        let mut next_select: Option<usize> = None;
+        let selected_idx = self.selected_idx;
+        let scroll_to_sel = self.scroll_filmstrip_to_selected;
+        self.scroll_filmstrip_to_selected = false;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("filmstrip_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (idx, path) in self.files.iter().enumerate() {
+                        let is_sel = selected_idx == Some(idx);
+                        let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
+                        let badge = self.analyzed_badges.get(path);
+                        let resp = draw_filmstrip_card(ui, idx, path, thumb, badge, is_sel);
+                        if is_sel && scroll_to_sel {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if resp.clicked() {
+                            next_select = Some(idx);
+                        }
+                    }
+                });
+            });
+
+        if let Some(idx) = next_select {
+            self.select_index(idx);
+        }
+    }
+
+    fn render_grid_view(&mut self, ui: &mut egui::Ui) {
+        if self.files.is_empty() {
+            let viewport_rect = ui.available_rect_before_wrap();
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((viewport_rect.height() * 0.35).max(20.0));
+                    ui.heading("rawpicker - Nikon Z8 Focus Culling");
+                    ui.add_space(8.0);
+                    ui.weak("Open a folder of .NEF files or pass a path as CLI argument 1.");
+                    ui.add_space(12.0);
+                    if ui.button("Open Folder...").clicked() {
+                        self.open_folder_dialog();
+                    }
+                });
+            });
+            return;
+        }
+
+        let avail_w = ui.available_width().max(1.0);
+        let cols = ((avail_w / GRID_COL_STEP_W).floor() as usize).max(1);
+        self.grid_cols = cols;
+        let num_rows = (self.files.len() + cols - 1) / cols;
+
+        let scroll_to_sel = self.scroll_grid_to_selected;
+        self.scroll_grid_to_selected = false;
+        let selected_idx = self.selected_idx;
+
+        let mut click_select: Option<usize> = None;
+        let mut open_single: Option<usize> = None;
+
+        ui.add_space(6.0);
+        let row_height = GRID_CARD_H;
+        egui::ScrollArea::vertical()
+            .id_salt("grid_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, num_rows, |ui, row_range| {
+                let row_step = row_height + ui.spacing().item_spacing.y;
+                if scroll_to_sel {
+                    if let Some(sel) = selected_idx {
+                        let target_row = sel / cols;
+                        let content_top = ui.cursor().top() - (row_range.start as f32 * row_step);
+                        let target_y = content_top + target_row as f32 * row_step;
+                        let target_rect = egui::Rect::from_min_size(
+                            egui::pos2(ui.cursor().left(), target_y),
+                            egui::vec2(100.0, row_height),
+                        );
+                        ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
+                    }
+                }
+
+                let row_w = ui.available_width();
+                let gap = if cols > 1 {
+                    ((row_w - cols as f32 * GRID_CARD_W - 12.0) / (cols - 1) as f32)
+                        .clamp(6.0, 24.0)
+                } else {
+                    8.0
+                };
+
+                for row in row_range {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for col in 0..cols {
+                            let idx = row * cols + col;
+                            if idx >= self.files.len() {
+                                break;
+                            }
+                            let path = &self.files[idx];
+                            let is_sel = selected_idx == Some(idx);
+                            let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
+                            let badge = self.analyzed_badges.get(path);
+
+                            let resp = draw_grid_card(ui, idx, path, thumb, badge, is_sel);
+                            if resp.clicked() {
+                                click_select = Some(idx);
+                            }
+                            if resp.double_clicked() {
+                                open_single = Some(idx);
+                            }
+                        }
+                    });
+                }
+            });
+
+        if let Some(idx) = open_single {
+            self.selected_idx = Some(idx);
+            self.open_selected_in_single_view();
+        } else if let Some(idx) = click_select {
+            self.selected_idx = Some(idx);
+        }
+    }
+
     fn render_side_panel(&self, ui: &mut egui::Ui) {
         let Some(photo) = self.current_photo() else {
             ui.add_space(16.0);
@@ -1412,6 +1777,362 @@ fn format_exif_line(exif: &NikonExifSummary) -> String {
     }
 }
 
+fn fit_rect_in_box(img_size: egui::Vec2, box_rect: egui::Rect) -> egui::Rect {
+    let iw = img_size.x.max(1.0);
+    let ih = img_size.y.max(1.0);
+    let scale = (box_rect.width() / iw).min(box_rect.height() / ih);
+    let size = egui::vec2(iw * scale, ih * scale);
+    egui::Rect::from_center_size(box_rect.center(), size)
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars <= 3 {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn draw_inline_badge(
+    painter: &egui::Painter,
+    x: f32,
+    y_center: f32,
+    text: &str,
+    bg: egui::Color32,
+    fg: egui::Color32,
+) -> f32 {
+    let font = egui::FontId::proportional(10.0);
+    let galley = painter.layout_no_wrap(text.to_string(), font, fg);
+    let pad_x = 4.0;
+    let pad_y = 1.5;
+    let w = galley.size().x + pad_x * 2.0;
+    let h = galley.size().y + pad_y * 2.0;
+    let rect = egui::Rect::from_min_size(egui::pos2(x, y_center - h * 0.5), egui::vec2(w, h));
+    painter.rect_filled(rect, egui::CornerRadius::same(3), bg);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(3),
+        egui::Stroke::new(0.8, fg.gamma_multiply(0.55)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(egui::pos2(x + pad_x, rect.top() + pad_y), galley, fg);
+    x + w + 4.0
+}
+
+fn draw_filmstrip_card(
+    ui: &mut egui::Ui,
+    idx: usize,
+    path: &Path,
+    thumb: Option<&egui::TextureHandle>,
+    badge: Option<&PhotoBadge>,
+    is_sel: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(FILMSTRIP_CARD_W, FILMSTRIP_CARD_H),
+        egui::Sense::click(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+
+    let painter = ui.painter_at(rect);
+    let bg = if is_sel {
+        egui::Color32::from_rgb(18, 36, 42)
+    } else if resp.hovered() {
+        egui::Color32::from_gray(40)
+    } else {
+        egui::Color32::from_gray(26)
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
+
+    let img_box = egui::Rect::from_min_size(
+        rect.min + egui::vec2(3.0, 2.0),
+        egui::vec2(FILMSTRIP_IMG_W, FILMSTRIP_IMG_H),
+    );
+    painter.rect_filled(img_box, egui::CornerRadius::same(2), egui::Color32::from_gray(14));
+
+    if let Some(tex) = thumb {
+        let fitted = fit_rect_in_box(tex.size_vec2(), img_box);
+        painter.image(
+            tex.id(),
+            fitted,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            img_box.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("#{}", idx + 1),
+            egui::FontId::monospace(11.0),
+            egui::Color32::from_gray(95),
+        );
+    }
+
+    if let Some(b) = badge {
+        if b.is_manual {
+            let mf_rect =
+                egui::Rect::from_min_size(img_box.min + egui::vec2(3.0, 3.0), egui::vec2(22.0, 13.0));
+            painter.rect_filled(
+                mf_rect,
+                egui::CornerRadius::same(3),
+                egui::Color32::from_rgba_unmultiplied(45, 28, 6, 225),
+            );
+            painter.rect_stroke(
+                mf_rect,
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(0.8, egui::Color32::from_rgb(245, 175, 45)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                mf_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "MF",
+                egui::FontId::proportional(9.5),
+                egui::Color32::from_rgb(245, 175, 45),
+            );
+        }
+
+        let mut dot_x = img_box.right() - 7.0;
+        let dot_y = img_box.top() + 7.0;
+        if b.analyzed {
+            painter.circle_filled(
+                egui::pos2(dot_x, dot_y),
+                4.0,
+                egui::Color32::from_rgb(0, 230, 140),
+            );
+            painter.circle_stroke(
+                egui::pos2(dot_x, dot_y),
+                4.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(14)),
+            );
+            dot_x -= 11.0;
+        }
+        if b.af_clipped_warn {
+            painter.circle_filled(
+                egui::pos2(dot_x, dot_y),
+                4.0,
+                egui::Color32::from_rgb(255, 140, 30),
+            );
+            painter.circle_stroke(
+                egui::pos2(dot_x, dot_y),
+                4.0,
+                egui::Stroke::new(1.0, egui::Color32::from_gray(14)),
+            );
+        }
+    }
+
+    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("NEF");
+    let label = truncate_label(filename, 19);
+    let label_color = if is_sel {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_gray(205)
+    };
+    painter.text(
+        egui::pos2(rect.center().x, img_box.bottom() + 7.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.0),
+        label_color,
+    );
+
+    let border = if is_sel {
+        egui::Stroke::new(2.0, CYAN_BORDER)
+    } else if resp.hovered() {
+        egui::Stroke::new(1.0, egui::Color32::from_gray(110))
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_gray(48))
+    };
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(4),
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    resp
+}
+
+fn draw_grid_card(
+    ui: &mut egui::Ui,
+    idx: usize,
+    path: &Path,
+    thumb: Option<&egui::TextureHandle>,
+    badge: Option<&PhotoBadge>,
+    is_sel: bool,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(GRID_CARD_W, GRID_CARD_H), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+
+    let painter = ui.painter_at(rect);
+    let bg = if is_sel {
+        egui::Color32::from_rgb(18, 36, 42)
+    } else if resp.hovered() {
+        egui::Color32::from_gray(38)
+    } else {
+        egui::Color32::from_gray(25)
+    };
+    painter.rect_filled(rect, egui::CornerRadius::same(5), bg);
+
+    let img_box = egui::Rect::from_min_size(
+        rect.min + egui::vec2(5.0, 5.0),
+        egui::vec2(GRID_IMG_W, GRID_IMG_H),
+    );
+    painter.rect_filled(img_box, egui::CornerRadius::same(3), egui::Color32::from_gray(14));
+
+    if let Some(tex) = thumb {
+        let fitted = fit_rect_in_box(tex.size_vec2(), img_box);
+        painter.image(
+            tex.id(),
+            fitted,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            img_box.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("#{}", idx + 1),
+            egui::FontId::monospace(13.0),
+            egui::Color32::from_gray(95),
+        );
+    }
+
+    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("NEF");
+    let label = truncate_label(filename, 26);
+    let label_color = if is_sel {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_gray(215)
+    };
+    painter.text(
+        egui::pos2(rect.left() + 6.0, img_box.bottom() + 10.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        label_color,
+    );
+
+    let badge_y = rect.bottom() - 12.0;
+    let mut x_cursor = rect.left() + 6.0;
+    if let Some(b) = badge {
+        if b.is_manual {
+            x_cursor = draw_inline_badge(
+                &painter,
+                x_cursor,
+                badge_y,
+                "MF",
+                egui::Color32::from_rgb(55, 36, 8),
+                egui::Color32::from_rgb(245, 175, 45),
+            );
+        }
+        if b.analyzed {
+            let lnr_text = match b.af_ln_r {
+                Some(v) => format!("lnR {v:.2}"),
+                None => "Analyzed".to_string(),
+            };
+            x_cursor = draw_inline_badge(
+                &painter,
+                x_cursor,
+                badge_y,
+                &lnr_text,
+                egui::Color32::from_rgb(12, 48, 32),
+                egui::Color32::from_rgb(0, 230, 140),
+            );
+        }
+        if b.af_clipped_warn {
+            let _ = draw_inline_badge(
+                &painter,
+                x_cursor,
+                badge_y,
+                "CLIP",
+                egui::Color32::from_rgb(65, 28, 10),
+                egui::Color32::from_rgb(255, 140, 40),
+            );
+        }
+    }
+
+    painter.text(
+        egui::pos2(rect.right() - 6.0, badge_y),
+        egui::Align2::RIGHT_CENTER,
+        format!("#{}", idx + 1),
+        egui::FontId::monospace(10.5),
+        egui::Color32::from_gray(115),
+    );
+
+    let border = if is_sel {
+        egui::Stroke::new(2.0, CYAN_BORDER)
+    } else if resp.hovered() {
+        egui::Stroke::new(1.0, egui::Color32::from_gray(110))
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_gray(46))
+    };
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(5),
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    resp
+}
+
+fn thumb_worker_loop(
+    req_rx: mpsc::Receiver<ThumbBatchRequest>,
+    evt_tx: mpsc::Sender<ThumbEvent>,
+    thumb_gen: Arc<AtomicU64>,
+    egui_ctx: egui::Context,
+) {
+    while let Ok(mut req) = req_rx.recv() {
+        while let Ok(newer) = req_rx.try_recv() {
+            req = newer;
+        }
+        let batch_gen = req.batch_gen;
+        if thumb_gen.load(Ordering::Relaxed) != batch_gen {
+            continue;
+        }
+
+        req.paths.par_iter().enumerate().for_each(|(index, path)| {
+            if thumb_gen.load(Ordering::Relaxed) != batch_gen {
+                return;
+            }
+            let image = build_thumbnail_color_image(path);
+            if thumb_gen.load(Ordering::Relaxed) != batch_gen {
+                return;
+            }
+            let _ = evt_tx.send(ThumbEvent::Ready {
+                batch_gen,
+                index,
+                image,
+            });
+            egui_ctx.request_repaint();
+        });
+    }
+}
+
+fn build_thumbnail_color_image(path: &Path) -> Option<egui::ColorImage> {
+    let (jpg_bytes, orientation) = nikon_af::extract_thumbnail_jpeg_from_file(path)?;
+    let (mut w, mut h, mut rgb) = decode_jpeg_to_rgb(&jpg_bytes).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    while w > 960 || h > 960 {
+        let (nw, nh, nrgb) = downsample_2x_rgb(&rgb, w, h);
+        w = nw;
+        h = nh;
+        rgb = nrgb;
+    }
+    let (ow, oh, oriented) = orient_rgb_buffer(&rgb, w, h, orientation);
+    let (tw, th, thumb_rgb) = fit_downsample_rgb(&oriented, ow, oh, THUMB_MAX_W, THUMB_MAX_H);
+    Some(egui::ColorImage::from_rgb([tw, th], &thumb_rgb))
+}
+
 fn worker_loop(
     req_rx: mpsc::Receiver<LoadRequest>,
     evt_tx: mpsc::Sender<WorkerEvent>,
@@ -1661,6 +2382,80 @@ fn orient_rgb_buffer(rgb: &[u8], w: usize, h: usize, orientation: u16) -> (usize
     (ow, oh, out)
 }
 
+fn downsample_2x_rgb(rgb: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
+    let ds_w = (w / 2).max(1);
+    let ds_h = (h / 2).max(1);
+    let mut ds = vec![0u8; ds_w * ds_h * 3];
+    for y in 0..ds_h {
+        let y0 = y * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..ds_w {
+            let x0 = x * 2;
+            let x1 = (x0 + 1).min(w - 1);
+            let i00 = (y0 * w + x0) * 3;
+            let i01 = (y0 * w + x1) * 3;
+            let i10 = (y1 * w + x0) * 3;
+            let i11 = (y1 * w + x1) * 3;
+            let dst = (y * ds_w + x) * 3;
+            for c in 0..3 {
+                let sum = u16::from(rgb[i00 + c])
+                    + u16::from(rgb[i01 + c])
+                    + u16::from(rgb[i10 + c])
+                    + u16::from(rgb[i11 + c])
+                    + 2;
+                ds[dst + c] = (sum >> 2) as u8;
+            }
+        }
+    }
+    (ds_w, ds_h, ds)
+}
+
+fn fit_downsample_rgb(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    max_w: usize,
+    max_h: usize,
+) -> (usize, usize, Vec<u8>) {
+    if w <= max_w && h <= max_h {
+        return (w, h, rgb.to_vec());
+    }
+    let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+    let tw = ((w as f32 * scale).round() as usize).clamp(1, max_w);
+    let th = ((h as f32 * scale).round() as usize).clamp(1, max_h);
+    let mut out = vec![0u8; tw * th * 3];
+
+    for dy in 0..th {
+        let sy0 = (dy * h) / th;
+        let sy1 = (((dy + 1) * h + th - 1) / th).max(sy0 + 1).min(h);
+        for dx in 0..tw {
+            let sx0 = (dx * w) / tw;
+            let sx1 = (((dx + 1) * w + tw - 1) / tw).max(sx0 + 1).min(w);
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                let row_off = sy * w;
+                for sx in sx0..sx1 {
+                    let idx = (row_off + sx) * 3;
+                    r_sum += u32::from(rgb[idx]);
+                    g_sum += u32::from(rgb[idx + 1]);
+                    b_sum += u32::from(rgb[idx + 2]);
+                    count += 1;
+                }
+            }
+            let dst = (dy * tw + dx) * 3;
+            let half = count / 2;
+            out[dst] = ((r_sum + half) / count) as u8;
+            out[dst + 1] = ((g_sum + half) / count) as u8;
+            out[dst + 2] = ((b_sum + half) / count) as u8;
+        }
+    }
+
+    (tw, th, out)
+}
+
 fn build_display_color_image(
     rgb_full: &[u8],
     w: usize,
@@ -1669,30 +2464,7 @@ fn build_display_color_image(
 ) -> (egui::ColorImage, usize, usize) {
     let (oriented_w, oriented_h) = oriented_dims(orientation, w, h);
     if w > 4096 || h > 4096 {
-        let ds_w = (w / 2).max(1);
-        let ds_h = (h / 2).max(1);
-        let mut ds = vec![0u8; ds_w * ds_h * 3];
-        for y in 0..ds_h {
-            let y0 = y * 2;
-            let y1 = (y0 + 1).min(h - 1);
-            for x in 0..ds_w {
-                let x0 = x * 2;
-                let x1 = (x0 + 1).min(w - 1);
-                let i00 = (y0 * w + x0) * 3;
-                let i01 = (y0 * w + x1) * 3;
-                let i10 = (y1 * w + x0) * 3;
-                let i11 = (y1 * w + x1) * 3;
-                let dst = (y * ds_w + x) * 3;
-                for c in 0..3 {
-                    let sum = u16::from(rgb_full[i00 + c])
-                        + u16::from(rgb_full[i01 + c])
-                        + u16::from(rgb_full[i10 + c])
-                        + u16::from(rgb_full[i11 + c])
-                        + 2;
-                    ds[dst + c] = (sum >> 2) as u8;
-                }
-            }
-        }
+        let (ds_w, ds_h, ds) = downsample_2x_rgb(rgb_full, w, h);
         let (tex_w, tex_h, oriented) = orient_rgb_buffer(&ds, ds_w, ds_h, orientation);
         (
             egui::ColorImage::from_rgb([tex_w, tex_h], &oriented),
