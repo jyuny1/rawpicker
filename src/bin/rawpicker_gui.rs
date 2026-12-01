@@ -14,9 +14,10 @@ use rawler::rawsource::RawSource;
 use rawler::RawImageData;
 use rayon::prelude::*;
 use zune_jpeg::zune_core::bytestream::ZCursor;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::colorspace::ColorSpace as JpegColorSpace;
 use zune_jpeg::JpegDecoder;
 
+use rawpicker::color::{self, ColorSpace};
 use rawpicker::focus::{
     self, BayerLayout, FocusParams, NoiseFitKind, Order, ReferenceStats, RegionState,
 };
@@ -63,11 +64,17 @@ struct ThumbBatchRequest {
     paths: Vec<PathBuf>,
 }
 
+struct ThumbSource {
+    size: [usize; 2],
+    rgba: Vec<u8>,
+    color_space: ColorSpace,
+}
+
 enum ThumbEvent {
     Ready {
         batch_gen: u64,
         index: usize,
-        image: Option<egui::ColorImage>,
+        source: Option<ThumbSource>,
     },
 }
 
@@ -114,8 +121,10 @@ struct PreviewPayload {
     job_id: u64,
     path: PathBuf,
     exif: NikonExifSummary,
-    display_image: egui::ColorImage,
-    loupe_image: egui::ColorImage,
+    display_rgba: Vec<u8>,
+    display_size: [usize; 2],
+    loupe_rgba: Vec<u8>,
+    loupe_size: [usize; 2],
     loupe_af_rect_norm: Option<egui::Rect>,
     orig_w: usize,
     orig_h: usize,
@@ -148,7 +157,11 @@ enum WorkerEvent {
 struct CachedPhoto {
     path: PathBuf,
     exif: NikonExifSummary,
+    display_src_rgba: Vec<u8>,
+    display_tex_size: [usize; 2],
     display_tex: egui::TextureHandle,
+    loupe_src_rgba: Vec<u8>,
+    loupe_tex_size: [usize; 2],
     loupe_tex: egui::TextureHandle,
     loupe_af_rect_norm: Option<egui::Rect>,
     orig_w: usize,
@@ -193,6 +206,8 @@ struct RawPickerApp {
     evt_rx: mpsc::Receiver<WorkerEvent>,
 
     thumbs: Vec<Option<egui::TextureHandle>>,
+    thumb_sources: Vec<Option<ThumbSource>>,
+    thumb_dirty: Vec<bool>,
     thumbs_done: usize,
     active_thumb_gen: u64,
     thumb_gen: Arc<AtomicU64>,
@@ -204,6 +219,8 @@ struct RawPickerApp {
     loading_analysis: bool,
     status_error: Option<String>,
 
+    display_color_space: ColorSpace,
+    color_tex_seq: u64,
     show_af_box: bool,
     show_heatmap: bool,
     heatmap_opacity: f32,
@@ -250,6 +267,8 @@ impl RawPickerApp {
             req_tx,
             evt_rx,
             thumbs: Vec::new(),
+            thumb_sources: Vec::new(),
+            thumb_dirty: Vec::new(),
             thumbs_done: 0,
             active_thumb_gen: 0,
             thumb_gen,
@@ -259,6 +278,8 @@ impl RawPickerApp {
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
+            display_color_space: ColorSpace::Srgb,
+            color_tex_seq: 0,
             show_af_box: true,
             show_heatmap: false,
             heatmap_opacity: DEFAULT_HEATMAP_OPACITY,
@@ -300,6 +321,8 @@ impl RawPickerApp {
                     .fetch_add(1, Ordering::Relaxed)
                     .saturating_add(1);
                 self.thumbs = vec![None; self.files.len()];
+                self.thumb_sources = (0..self.files.len()).map(|_| None).collect();
+                self.thumb_dirty = vec![false; self.files.len()];
                 self.thumbs_done = 0;
 
                 if self.files.is_empty() {
@@ -441,39 +464,98 @@ impl RawPickerApp {
     }
 
     fn drain_thumb_events(&mut self, ctx: &egui::Context) {
-        const MAX_UPLOADS_PER_FRAME: usize = 32;
-        let mut uploaded = 0usize;
-        while uploaded < MAX_UPLOADS_PER_FRAME {
-            let Ok(evt) = self.thumb_evt_rx.try_recv() else {
-                break;
-            };
+        while let Ok(evt) = self.thumb_evt_rx.try_recv() {
             match evt {
                 ThumbEvent::Ready {
                     batch_gen,
                     index,
-                    image,
+                    source,
                 } => {
                     if batch_gen != self.active_thumb_gen {
                         continue;
                     }
                     self.thumbs_done = (self.thumbs_done + 1).min(self.files.len());
-                    if let Some(img) = image {
-                        if index < self.thumbs.len() {
-                            let tex = ctx.load_texture(
-                                format!("thumb_{batch_gen}_{index}"),
-                                img,
-                                egui::TextureOptions::LINEAR,
-                            );
-                            self.thumbs[index] = Some(tex);
-                            uploaded += 1;
-                        }
+                    if index < self.thumb_sources.len() {
+                        self.thumb_dirty[index] = source.is_some();
+                        self.thumb_sources[index] = source;
                     }
                 }
             }
         }
-        if uploaded >= MAX_UPLOADS_PER_FRAME {
+        self.upload_dirty_thumbs(ctx);
+    }
+
+    fn upload_dirty_thumbs(&mut self, ctx: &egui::Context) {
+        const MAX_UPLOADS_PER_FRAME: usize = 64;
+        let mut uploaded = 0usize;
+        let mut more_dirty = false;
+        let dst = self.display_color_space;
+        let batch_gen = self.active_thumb_gen;
+
+        for index in 0..self.thumb_dirty.len() {
+            if !self.thumb_dirty[index] {
+                continue;
+            }
+            if uploaded >= MAX_UPLOADS_PER_FRAME {
+                more_dirty = true;
+                break;
+            }
+            self.thumb_dirty[index] = false;
+            if let Some(ref src) = self.thumb_sources[index] {
+                let img = build_color_image_from_rgba(src.size, &src.rgba, src.color_space, dst);
+                let seq = self.color_tex_seq;
+                self.color_tex_seq = self.color_tex_seq.saturating_add(1);
+                let tex = ctx.load_texture(
+                    format!("thumb_{batch_gen}_{index}_{seq}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                if index < self.thumbs.len() {
+                    self.thumbs[index] = Some(tex);
+                }
+                uploaded += 1;
+            }
+        }
+
+        if more_dirty {
             ctx.request_repaint();
         }
+    }
+
+    fn on_display_color_space_changed(&mut self, ctx: &egui::Context) {
+        let dst = self.display_color_space;
+        for entry in &mut self.cache {
+            let seq = self.color_tex_seq;
+            self.color_tex_seq = self.color_tex_seq.saturating_add(1);
+            let disp_img = build_color_image_from_rgba(
+                entry.display_tex_size,
+                &entry.display_src_rgba,
+                entry.exif.color_space,
+                dst,
+            );
+            let loupe_img = build_color_image_from_rgba(
+                entry.loupe_tex_size,
+                &entry.loupe_src_rgba,
+                entry.exif.color_space,
+                dst,
+            );
+            entry.display_tex = ctx.load_texture(
+                format!("photo_recolor_{seq}_disp"),
+                disp_img,
+                egui::TextureOptions::LINEAR,
+            );
+            entry.loupe_tex = ctx.load_texture(
+                format!("photo_recolor_{seq}_loupe"),
+                loupe_img,
+                egui::TextureOptions::LINEAR,
+            );
+        }
+        for i in 0..self.thumb_sources.len() {
+            if self.thumb_sources[i].is_some() {
+                self.thumb_dirty[i] = true;
+            }
+        }
+        self.upload_dirty_thumbs(ctx);
     }
 
     fn drain_worker_events(&mut self, ctx: &egui::Context) {
@@ -492,15 +574,30 @@ impl RawPickerApp {
                         });
                     badge.is_manual = is_manual;
 
-                    let name_prefix = format!("photo_{}", payload.job_id);
+                    let seq = self.color_tex_seq;
+                    self.color_tex_seq = self.color_tex_seq.saturating_add(1);
+                    let display_image = build_color_image_from_rgba(
+                        payload.display_size,
+                        &payload.display_rgba,
+                        payload.exif.color_space,
+                        self.display_color_space,
+                    );
+                    let loupe_image = build_color_image_from_rgba(
+                        payload.loupe_size,
+                        &payload.loupe_rgba,
+                        payload.exif.color_space,
+                        self.display_color_space,
+                    );
+
+                    let name_prefix = format!("photo_{}_{seq}", payload.job_id);
                     let display_tex = ctx.load_texture(
                         format!("{name_prefix}_disp"),
-                        payload.display_image,
+                        display_image,
                         egui::TextureOptions::LINEAR,
                     );
                     let loupe_tex = ctx.load_texture(
                         format!("{name_prefix}_loupe"),
-                        payload.loupe_image,
+                        loupe_image,
                         egui::TextureOptions::LINEAR,
                     );
 
@@ -514,7 +611,11 @@ impl RawPickerApp {
                     self.cache.push_front(CachedPhoto {
                         path: payload.path,
                         exif: payload.exif,
+                        display_src_rgba: payload.display_rgba,
+                        display_tex_size: payload.display_size,
                         display_tex,
+                        loupe_src_rgba: payload.loupe_rgba,
+                        loupe_tex_size: payload.loupe_size,
                         loupe_tex,
                         loupe_af_rect_norm: payload.loupe_af_rect_norm,
                         orig_w: payload.orig_w,
@@ -807,6 +908,21 @@ impl eframe::App for RawPickerApp {
                         .text("Opacity"),
                 );
 
+                ui.separator();
+                ui.label("Color:");
+                let prev_cs = self.display_color_space;
+                egui::ComboBox::from_id_salt("display_color_space")
+                    .width(92.0)
+                    .selected_text(self.display_color_space.label())
+                    .show_ui(ui, |ui| {
+                        for cs in [ColorSpace::Srgb, ColorSpace::DisplayP3, ColorSpace::AdobeRgb] {
+                            ui.selectable_value(&mut self.display_color_space, cs, cs.label());
+                        }
+                    });
+                if self.display_color_space != prev_cs {
+                    self.on_display_color_space_changed(ctx);
+                }
+
                 if let Some(ref err) = self.status_error {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
@@ -1012,6 +1128,17 @@ impl RawPickerApp {
             "{} x {} px (orient {})",
             photo.oriented_w, photo.oriented_h, photo.exif.orientation
         ));
+
+        let color_line = if photo.exif.color_space == self.display_color_space {
+            format!("Color: {} (pass-through)", photo.exif.color_space.label())
+        } else {
+            format!(
+                "Color: {} -> {}",
+                photo.exif.color_space.label(),
+                self.display_color_space.label()
+            )
+        };
+        ui.small(color_line);
 
         ui.add_space(4.0);
         ui.label(format_exif_line(&photo.exif));
@@ -2127,22 +2254,22 @@ fn thumb_worker_loop(
             if thumb_gen.load(Ordering::Relaxed) != batch_gen {
                 return;
             }
-            let image = build_thumbnail_color_image(path);
+            let source = build_thumbnail_source(path);
             if thumb_gen.load(Ordering::Relaxed) != batch_gen {
                 return;
             }
             let _ = evt_tx.send(ThumbEvent::Ready {
                 batch_gen,
                 index,
-                image,
+                source,
             });
             egui_ctx.request_repaint();
         });
     }
 }
 
-fn build_thumbnail_color_image(path: &Path) -> Option<egui::ColorImage> {
-    let (jpg_bytes, orientation) = nikon_af::extract_thumbnail_jpeg_from_file(path)?;
+fn build_thumbnail_source(path: &Path) -> Option<ThumbSource> {
+    let (jpg_bytes, orientation, color_space) = nikon_af::extract_thumbnail_jpeg_from_file(path)?;
     let (mut w, mut h, mut rgb) = decode_jpeg_to_rgb(&jpg_bytes).ok()?;
     if w == 0 || h == 0 {
         return None;
@@ -2155,7 +2282,11 @@ fn build_thumbnail_color_image(path: &Path) -> Option<egui::ColorImage> {
     }
     let (ow, oh, oriented) = orient_rgb_buffer(&rgb, w, h, orientation);
     let (tw, th, thumb_rgb) = fit_downsample_rgb(&oriented, ow, oh, THUMB_MAX_W, THUMB_MAX_H);
-    Some(egui::ColorImage::from_rgb([tw, th], &thumb_rgb))
+    Some(ThumbSource {
+        size: [tw, th],
+        rgba: rgb_to_rgba(&thumb_rgb),
+        color_space,
+    })
 }
 
 fn worker_loop(
@@ -2231,18 +2362,20 @@ fn worker_loop(
             }
         };
 
-        let (display_image, oriented_w, oriented_h) =
-            build_display_color_image(&rgb_full, orig_w, orig_h, exif.orientation);
-        let (loupe_image, loupe_af_rect_norm) =
-            build_loupe_color_image(&rgb_full, orig_w, orig_h, &exif);
+        let (display_rgba, display_size, oriented_w, oriented_h) =
+            build_display_rgba(&rgb_full, orig_w, orig_h, exif.orientation);
+        let (loupe_rgba, loupe_size, loupe_af_rect_norm) =
+            build_loupe_rgba(&rgb_full, orig_w, orig_h, &exif);
         let preview_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
 
         let _ = evt_tx.send(WorkerEvent::PreviewReady(Box::new(PreviewPayload {
             job_id: req.job_id,
             path: req.path.clone(),
             exif: exif.clone(),
-            display_image,
-            loupe_image,
+            display_rgba,
+            display_size,
+            loupe_rgba,
+            loupe_size,
             loupe_af_rect_norm,
             orig_w,
             orig_h,
@@ -2298,19 +2431,19 @@ fn decode_jpeg_to_rgb(jpg_bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Strin
     let (w, h) = decoder
         .dimensions()
         .ok_or_else(|| "JPEG decoder did not report dimensions".to_string())?;
-    let cs = decoder.output_colorspace().unwrap_or(ColorSpace::RGB);
+    let cs = decoder.output_colorspace().unwrap_or(JpegColorSpace::RGB);
     let px_count = w
         .checked_mul(h)
         .ok_or_else(|| "JPEG dimensions overflow".to_string())?;
 
     let rgb = match cs {
-        ColorSpace::RGB => {
+        JpegColorSpace::RGB => {
             if pixels.len() < px_count * 3 {
                 return Err("JPEG RGB buffer shorter than expected".to_string());
             }
             pixels
         }
-        ColorSpace::RGBA => {
+        JpegColorSpace::RGBA => {
             if pixels.len() < px_count * 4 {
                 return Err("JPEG RGBA buffer shorter than expected".to_string());
             }
@@ -2322,7 +2455,7 @@ fn decode_jpeg_to_rgb(jpg_bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Strin
             }
             out
         }
-        ColorSpace::Luma => {
+        JpegColorSpace::Luma => {
             if pixels.len() < px_count {
                 return Err("JPEG Luma buffer shorter than expected".to_string());
             }
@@ -2334,7 +2467,7 @@ fn decode_jpeg_to_rgb(jpg_bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Strin
             }
             out
         }
-        ColorSpace::LumaA => {
+        JpegColorSpace::LumaA => {
             if pixels.len() < px_count * 2 {
                 return Err("JPEG LumaA buffer shorter than expected".to_string());
             }
@@ -2481,37 +2614,54 @@ fn fit_downsample_rgb(
     (tw, th, out)
 }
 
-fn build_display_color_image(
+fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
+    for px in rgb.chunks_exact(3) {
+        rgba.push(px[0]);
+        rgba.push(px[1]);
+        rgba.push(px[2]);
+        rgba.push(255);
+    }
+    rgba
+}
+
+fn build_color_image_from_rgba(
+    size: [usize; 2],
+    src_rgba: &[u8],
+    src_cs: ColorSpace,
+    dst_cs: ColorSpace,
+) -> egui::ColorImage {
+    if src_cs == dst_cs {
+        egui::ColorImage::from_rgba_unmultiplied(size, src_rgba)
+    } else {
+        let converted = color::convert_rgba(src_rgba, src_cs, dst_cs);
+        egui::ColorImage::from_rgba_unmultiplied(size, &converted)
+    }
+}
+
+fn build_display_rgba(
     rgb_full: &[u8],
     w: usize,
     h: usize,
     orientation: u16,
-) -> (egui::ColorImage, usize, usize) {
+) -> (Vec<u8>, [usize; 2], usize, usize) {
     let (oriented_w, oriented_h) = oriented_dims(orientation, w, h);
     if w > 4096 || h > 4096 {
         let (ds_w, ds_h, ds) = downsample_2x_rgb(rgb_full, w, h);
         let (tex_w, tex_h, oriented) = orient_rgb_buffer(&ds, ds_w, ds_h, orientation);
-        (
-            egui::ColorImage::from_rgb([tex_w, tex_h], &oriented),
-            oriented_w,
-            oriented_h,
-        )
+        (rgb_to_rgba(&oriented), [tex_w, tex_h], oriented_w, oriented_h)
     } else {
         let (tex_w, tex_h, oriented) = orient_rgb_buffer(rgb_full, w, h, orientation);
-        (
-            egui::ColorImage::from_rgb([tex_w, tex_h], &oriented),
-            oriented_w,
-            oriented_h,
-        )
+        (rgb_to_rgba(&oriented), [tex_w, tex_h], oriented_w, oriented_h)
     }
 }
 
-fn build_loupe_color_image(
+fn build_loupe_rgba(
     rgb_full: &[u8],
     w: usize,
     h: usize,
     exif: &NikonExifSummary,
-) -> (egui::ColorImage, Option<egui::Rect>) {
+) -> (Vec<u8>, [usize; 2], Option<egui::Rect>) {
     let lw = LOUPE_SIZE.min(w).max(1);
     let lh = LOUPE_SIZE.min(h).max(1);
 
@@ -2558,7 +2708,7 @@ fn build_loupe_color_image(
     }
 
     let (olw, olh, oriented_crop) = orient_rgb_buffer(&crop, lw, lh, exif.orientation);
-    let img = egui::ColorImage::from_rgb([olw, olh], &oriented_crop);
+    let rgba = rgb_to_rgba(&oriented_crop);
 
     let loupe_af_norm = af_box_orig.and_then(|ab_rect| {
         let local = egui::Rect::from_min_max(
@@ -2581,7 +2731,7 @@ fn build_loupe_color_image(
         ))
     });
 
-    (img, loupe_af_norm)
+    (rgba, [olw, olh], loupe_af_norm)
 }
 
 fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {

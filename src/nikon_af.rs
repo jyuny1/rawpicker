@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::color::ColorSpace;
+
 const MAX_IFDS: usize = 16;
 const MAX_IFD_ENTRIES: usize = 512;
 const MAX_SUBIFDS: usize = 32;
@@ -23,9 +25,11 @@ const TAG_F_NUMBER: u16 = 0x829D;
 const TAG_ISO: u16 = 0x8827;
 const TAG_FOCAL_LENGTH: u16 = 0x920A;
 const TAG_MAKER_NOTE: u16 = 0x927C;
+const TAG_COLOR_SPACE: u16 = 0xA001;
 const TAG_LENS_MODEL: u16 = 0xA434;
 
 const TAG_MN_FOCUS_MODE: u16 = 0x0007;
+const TAG_MN_COLOR_SPACE: u16 = 0x001E;
 const TAG_MN_AF_INFO_2: u16 = 0x00B7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +127,7 @@ pub struct NikonExifSummary {
     pub iso: Option<u32>,
     pub focal_length_mm: Option<f64>,
     pub lens_model: Option<String>,
+    pub color_space: ColorSpace,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,36 +406,38 @@ fn parse_af_info2_v0400(
     Some((af_area_mode, af_box, focus_result))
 }
 
-fn parse_nikon_makernote(maker_bytes: &[u8], summary: &mut NikonExifSummary) {
+fn parse_nikon_makernote(maker_bytes: &[u8], summary: &mut NikonExifSummary) -> Option<ColorSpace> {
     // Nikon Type-3 MakerNote:
     // 6 bytes "Nikon\0" + 2-byte version + 2-byte zero pad + embedded TIFF header.
     if maker_bytes.len() < 18 {
-        return;
+        return None;
     }
     if maker_bytes.get(0..6) != Some(b"Nikon\0".as_slice()) {
-        return;
+        return None;
     }
     if maker_bytes.get(8..10) != Some([0u8, 0u8].as_slice()) {
-        return;
+        return None;
     }
-    let tiff_slice = match maker_bytes.get(10..) {
-        Some(s) => s,
-        None => return,
-    };
-    let mn_reader = match TiffReader::parse(tiff_slice) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    let (entries, _) = match mn_reader.read_ifd(mn_reader.ifd0_offset) {
-        Ok(res) => res,
-        Err(_) => return,
-    };
+    let tiff_slice = maker_bytes.get(10..)?;
+    let mn_reader = TiffReader::parse(tiff_slice).ok()?;
+    let (entries, _) = mn_reader.read_ifd(mn_reader.ifd0_offset).ok()?;
+
+    let mut mn_color_space = None;
 
     for entry in &entries {
         match entry.tag {
             TAG_MN_FOCUS_MODE => {
                 if let Some(s) = mn_reader.entry_ascii(entry) {
                     summary.focus_mode = parse_focus_mode_str(&s);
+                }
+            }
+            TAG_MN_COLOR_SPACE => {
+                if let Some(val) = mn_reader.entry_u16(entry) {
+                    match val {
+                        2 => mn_color_space = Some(ColorSpace::AdobeRgb),
+                        1 => mn_color_space = Some(ColorSpace::Srgb),
+                        _ => {}
+                    }
                 }
             }
             TAG_MN_AF_INFO_2 => {
@@ -447,6 +454,36 @@ fn parse_nikon_makernote(maker_bytes: &[u8], summary: &mut NikonExifSummary) {
             _ => {}
         }
     }
+
+    mn_color_space
+}
+
+fn parse_nikon_makernote_color_space(maker_bytes: &[u8]) -> Option<ColorSpace> {
+    if maker_bytes.len() < 18 {
+        return None;
+    }
+    if maker_bytes.get(0..6) != Some(b"Nikon\0".as_slice()) {
+        return None;
+    }
+    if maker_bytes.get(8..10) != Some([0u8, 0u8].as_slice()) {
+        return None;
+    }
+    let tiff_slice = maker_bytes.get(10..)?;
+    let mn_reader = TiffReader::parse(tiff_slice).ok()?;
+    let (entries, _) = mn_reader.read_ifd(mn_reader.ifd0_offset).ok()?;
+
+    for entry in &entries {
+        if entry.tag == TAG_MN_COLOR_SPACE {
+            if let Some(val) = mn_reader.entry_u16(entry) {
+                match val {
+                    2 => return Some(ColorSpace::AdobeRgb),
+                    1 => return Some(ColorSpace::Srgb),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parses Nikon NEF TIFF/EXIF/MakerNote metadata without decoding raw sensor data.
@@ -465,6 +502,7 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
         iso: None,
         focal_length_mm: None,
         lens_model: None,
+        color_space: ColorSpace::Srgb,
     };
 
     let mut exif_ifd_offset: Option<u32> = None;
@@ -485,6 +523,9 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
 
     if let Some(exif_off) = exif_ifd_offset {
         let (exif_entries, _) = reader.read_ifd(exif_off)?;
+        let mut mn_color_space: Option<ColorSpace> = None;
+        let mut exif_color_space: Option<ColorSpace> = None;
+
         for entry in &exif_entries {
             match entry.tag {
                 TAG_EXPOSURE_TIME => {
@@ -518,14 +559,25 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                         }
                     }
                 }
+                TAG_COLOR_SPACE => {
+                    if let Some(val) = reader.entry_u16(entry) {
+                        exif_color_space = Some(if val == 2 {
+                            ColorSpace::AdobeRgb
+                        } else {
+                            ColorSpace::Srgb
+                        });
+                    }
+                }
                 TAG_MAKER_NOTE => {
                     if let Some(mn_bytes) = reader.entry_bytes(entry) {
-                        parse_nikon_makernote(mn_bytes, &mut summary);
+                        mn_color_space = parse_nikon_makernote(mn_bytes, &mut summary);
                     }
                 }
                 _ => {}
             }
         }
+
+        summary.color_space = mn_color_space.or(exif_color_space).unwrap_or(ColorSpace::Srgb);
     }
 
     Ok(summary)
@@ -623,9 +675,12 @@ pub fn select_thumbnail_jpeg_candidate(candidates: &[(usize, usize)]) -> Option<
         .max_by_key(|&(_, len)| len)
 }
 
-fn collect_thumbnail_candidates(tiff_bytes: &[u8]) -> Option<(u16, Vec<(usize, usize)>)> {
+fn collect_thumbnail_candidates(
+    tiff_bytes: &[u8],
+) -> Option<(u16, ColorSpace, Vec<(usize, usize)>)> {
     let reader = TiffReader::parse(tiff_bytes).ok()?;
     let mut orientation: u16 = 1;
+    let mut exif_ifd_offset: Option<u32> = None;
     let mut candidates: Vec<(usize, usize)> = Vec::new();
 
     let mut queue: Vec<u32> = Vec::with_capacity(MAX_IFDS);
@@ -655,6 +710,9 @@ fn collect_thumbnail_candidates(tiff_bytes: &[u8]) -> Option<(u16, Vec<(usize, u
                     if let Some(orient) = reader.entry_u16(entry) {
                         orientation = orient;
                     }
+                }
+                TAG_EXIF_IFD if ifd_offset == reader.ifd0_offset => {
+                    exif_ifd_offset = reader.entry_u32(entry);
                 }
                 TAG_JPEG_INTERCHANGE_FORMAT => {
                     jpeg_offset = reader.entry_u32(entry);
@@ -687,15 +745,42 @@ fn collect_thumbnail_candidates(tiff_bytes: &[u8]) -> Option<(u16, Vec<(usize, u
     }
 
     if candidates.is_empty() {
-        None
-    } else {
-        Some((orientation, candidates))
+        return None;
     }
+
+    let mut mn_color_space: Option<ColorSpace> = None;
+    let mut exif_color_space: Option<ColorSpace> = None;
+    if let Some(exif_off) = exif_ifd_offset {
+        if let Ok((exif_entries, _)) = reader.read_ifd(exif_off) {
+            for entry in &exif_entries {
+                match entry.tag {
+                    TAG_COLOR_SPACE => {
+                        if let Some(val) = reader.entry_u16(entry) {
+                            exif_color_space = Some(if val == 2 {
+                                ColorSpace::AdobeRgb
+                            } else {
+                                ColorSpace::Srgb
+                            });
+                        }
+                    }
+                    TAG_MAKER_NOTE => {
+                        if let Some(mn_bytes) = reader.entry_bytes(entry) {
+                            mn_color_space = parse_nikon_makernote_color_space(mn_bytes);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let color_space = mn_color_space.or(exif_color_space).unwrap_or(ColorSpace::Srgb);
+    Some((orientation, color_space, candidates))
 }
 
-/// Extracts a thumbnail JPEG slice and EXIF orientation from an in-memory TIFF/NEF buffer.
-pub fn extract_thumbnail_jpeg_from_bytes(bytes: &[u8]) -> Option<(&[u8], u16)> {
-    let (orientation, candidates) = collect_thumbnail_candidates(bytes)?;
+/// Extracts a thumbnail JPEG slice, EXIF orientation, and ColorSpace from an in-memory TIFF/NEF buffer.
+pub fn extract_thumbnail_jpeg_from_bytes(bytes: &[u8]) -> Option<(&[u8], u16, ColorSpace)> {
+    let (orientation, color_space, candidates) = collect_thumbnail_candidates(bytes)?;
     let valid_candidates: Vec<(usize, usize)> = candidates
         .into_iter()
         .filter(|&(off, len)| {
@@ -714,7 +799,7 @@ pub fn extract_thumbnail_jpeg_from_bytes(bytes: &[u8]) -> Option<(&[u8], u16)> {
     let (off, len) = select_thumbnail_jpeg_candidate(&valid_candidates)?;
     let end = off.checked_add(len)?;
     let slice = bytes.get(off..end)?;
-    Some((slice, orientation))
+    Some((slice, orientation, color_space))
 }
 
 fn read_header_prefix(file: &mut File, max_bytes: usize) -> std::io::Result<Vec<u8>> {
@@ -737,10 +822,10 @@ fn read_header_prefix(file: &mut File, max_bytes: usize) -> std::io::Result<Vec<
 }
 
 /// Fast header-only thumbnail JPEG extractor reading at most 384 KB unless a seek is required.
-pub fn extract_thumbnail_jpeg_from_file(path: &Path) -> Option<(Vec<u8>, u16)> {
+pub fn extract_thumbnail_jpeg_from_file(path: &Path) -> Option<(Vec<u8>, u16, ColorSpace)> {
     let mut file = File::open(path).ok()?;
     let header_buf = read_header_prefix(&mut file, THUMB_HEADER_READ_BYTES).ok()?;
-    let (orientation, candidates) = collect_thumbnail_candidates(&header_buf)?;
+    let (orientation, color_space, candidates) = collect_thumbnail_candidates(&header_buf)?;
     let (offset, length) = select_thumbnail_jpeg_candidate(&candidates)?;
     if length == 0 || length > MAX_THUMB_JPEG_BYTES {
         return None;
@@ -750,7 +835,7 @@ pub fn extract_thumbnail_jpeg_from_file(path: &Path) -> Option<(Vec<u8>, u16)> {
         if end <= header_buf.len() {
             let slice = header_buf.get(offset..end)?;
             if slice.len() >= 2 && slice.get(0..2) == Some([0xFF, 0xD8].as_slice()) {
-                return Some((slice.to_vec(), orientation));
+                return Some((slice.to_vec(), orientation, color_space));
             }
             return None;
         }
@@ -760,7 +845,7 @@ pub fn extract_thumbnail_jpeg_from_file(path: &Path) -> Option<(Vec<u8>, u16)> {
     let mut buf = vec![0u8; length];
     file.read_exact(&mut buf).ok()?;
     if buf.len() >= 2 && buf.get(0..2) == Some([0xFF, 0xD8].as_slice()) {
-        Some((buf, orientation))
+        Some((buf, orientation, color_space))
     } else {
         None
     }
@@ -1215,11 +1300,12 @@ mod tests {
             &full_jpeg,
         );
         // Verify extract_thumbnail_jpeg_from_bytes picks preview_jpeg over full_jpeg.
-        let (thumb, orient) =
+        let (thumb, orient, cs) =
             extract_thumbnail_jpeg_from_bytes(&nef).expect("thumbnail extracted");
         assert_eq!(thumb.len(), 134 * 1024);
         assert_eq!(thumb, preview_jpeg.as_slice());
         assert_eq!(orient, 1);
+        assert_eq!(cs, ColorSpace::Srgb);
 
         // Also test orientation = 6 explicitly
         let mut tiff = Vec::new();
@@ -1296,9 +1382,131 @@ mod tests {
         );
         tiff[ifd0_ptr..ifd0_ptr + 4].copy_from_slice(&u32_bytes(ifd0_off, true));
 
-        let (thumb6, orient6) =
+        let (thumb6, orient6, cs6) =
             extract_thumbnail_jpeg_from_bytes(&tiff).expect("oriented thumbnail extracted");
         assert_eq!(thumb6.len(), 134 * 1024);
         assert_eq!(orient6, 6);
+        assert_eq!(cs6, ColorSpace::Srgb);
+    }
+
+    #[test]
+    fn test_nikon_color_space_parsing() {
+        let build_with_cs = |mn_cs: Option<u16>, exif_cs: Option<u16>| -> Vec<u8> {
+            let mut nef = Vec::new();
+            nef.extend_from_slice(b"II");
+            nef.extend_from_slice(&u16_bytes(0x002A, true));
+            let ifd0_ptr = nef.len();
+            nef.extend_from_slice(&[0u8; 4]);
+
+            let thumb = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+            let thumb_off = nef.len() as u32;
+            nef.extend_from_slice(&thumb);
+
+            let sub_off = build_ifd(
+                &mut nef,
+                &[
+                    RawIfdEntry {
+                        tag: TAG_JPEG_INTERCHANGE_FORMAT,
+                        field_type: 4,
+                        count: 1,
+                        inline_or_data: u32_bytes(thumb_off, true),
+                    },
+                    RawIfdEntry {
+                        tag: TAG_JPEG_INTERCHANGE_FORMAT_LENGTH,
+                        field_type: 4,
+                        count: 1,
+                        inline_or_data: u32_bytes(thumb.len() as u32, true),
+                    },
+                ],
+                0,
+                true,
+                0,
+            );
+
+            let mut exif_entries = Vec::new();
+            if let Some(v) = exif_cs {
+                exif_entries.push(RawIfdEntry {
+                    tag: TAG_COLOR_SPACE,
+                    field_type: 3,
+                    count: 1,
+                    inline_or_data: u16_bytes(v, true),
+                });
+            }
+            if let Some(v) = mn_cs {
+                let mut mn = Vec::new();
+                mn.extend_from_slice(b"Nikon\0");
+                mn.extend_from_slice(&[0x02, 0x10, 0x00, 0x00]);
+                let offset_base = mn.len();
+                mn.extend_from_slice(b"II");
+                mn.extend_from_slice(&u16_bytes(0x002A, true));
+                mn.extend_from_slice(&u32_bytes(8, true));
+                build_ifd(
+                    &mut mn,
+                    &[RawIfdEntry {
+                        tag: TAG_MN_COLOR_SPACE,
+                        field_type: 3,
+                        count: 1,
+                        inline_or_data: u16_bytes(v, true),
+                    }],
+                    0,
+                    true,
+                    offset_base,
+                );
+                exif_entries.push(RawIfdEntry {
+                    tag: TAG_MAKER_NOTE,
+                    field_type: 7,
+                    count: mn.len() as u32,
+                    inline_or_data: mn,
+                });
+            }
+
+            let exif_off = build_ifd(&mut nef, &exif_entries, 0, true, 0);
+            let ifd0_off = build_ifd(
+                &mut nef,
+                &[
+                    RawIfdEntry {
+                        tag: TAG_SUB_IFDS,
+                        field_type: 4,
+                        count: 1,
+                        inline_or_data: u32_bytes(sub_off, true),
+                    },
+                    RawIfdEntry {
+                        tag: TAG_EXIF_IFD,
+                        field_type: 4,
+                        count: 1,
+                        inline_or_data: u32_bytes(exif_off, true),
+                    },
+                ],
+                0,
+                true,
+                0,
+            );
+            nef[ifd0_ptr..ifd0_ptr + 4].copy_from_slice(&u32_bytes(ifd0_off, true));
+            nef
+        };
+
+        // MakerNote tag 0x001E = 2 -> AdobeRGB (even if ExifIFD 0xA001 = 0xFFFF Uncalibrated)
+        let nef_adobe = build_with_cs(Some(2), Some(0xFFFF));
+        let meta_adobe = parse_nikon_metadata(&nef_adobe).expect("adobe metadata");
+        assert_eq!(meta_adobe.color_space, ColorSpace::AdobeRgb);
+        let (_, _, thumb_cs_adobe) =
+            extract_thumbnail_jpeg_from_bytes(&nef_adobe).expect("adobe thumb");
+        assert_eq!(thumb_cs_adobe, ColorSpace::AdobeRgb);
+
+        // MakerNote tag 0x001E = 1 -> sRGB
+        let nef_srgb = build_with_cs(Some(1), Some(2));
+        let meta_srgb = parse_nikon_metadata(&nef_srgb).expect("srgb metadata");
+        assert_eq!(meta_srgb.color_space, ColorSpace::Srgb);
+        let (_, _, thumb_cs_srgb) =
+            extract_thumbnail_jpeg_from_bytes(&nef_srgb).expect("srgb thumb");
+        assert_eq!(thumb_cs_srgb, ColorSpace::Srgb);
+
+        // Fallback to ExifIFD 0xA001 = 2 -> AdobeRGB when MakerNote 0x001E absent
+        let nef_fallback = build_with_cs(None, Some(2));
+        let meta_fallback = parse_nikon_metadata(&nef_fallback).expect("fallback metadata");
+        assert_eq!(meta_fallback.color_space, ColorSpace::AdobeRgb);
+        let (_, _, thumb_cs_fallback) =
+            extract_thumbnail_jpeg_from_bytes(&nef_fallback).expect("fallback thumb");
+        assert_eq!(thumb_cs_fallback, ColorSpace::AdobeRgb);
     }
 }
