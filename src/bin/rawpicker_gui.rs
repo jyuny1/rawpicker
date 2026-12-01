@@ -21,6 +21,7 @@ use rawpicker::color::{self, ColorSpace};
 use rawpicker::focus::{
     self, BayerLayout, FocusParams, NoiseFitKind, Order, ReferenceStats, RegionState,
 };
+use rawpicker::focus_gpu::FocusGpuEngine;
 use rawpicker::nikon_af::{self, AfAreaMode, FocusMode, FocusResult, NikonExifSummary};
 
 const LRU_CAPACITY: usize = 6;
@@ -111,6 +112,10 @@ struct AnalysisMetrics {
     noise_model_suspect: bool,
     af_overlap: bool,
     analysis_ms: f64,
+    pub used_gpu: bool,
+    pub gpu_adapter: Option<String>,
+    pub gpu_compute_ms: Option<f64>,
+    pub gpu_upload_ms: Option<f64>,
     crop_rect: (usize, usize, usize, usize),
     cells: Vec<HeatmapCell>,
     heatmap_p50: Option<f64>,
@@ -1477,7 +1482,38 @@ fn render_metrics_grid(ui: &mut egui::Ui, m: &AnalysisMetrics, preview_ms: f64) 
             ui.end_row();
 
             ui.weak("Timings");
-            ui.monospace(format!("{:.0} / {:.0} ms", preview_ms, m.analysis_ms));
+            ui.vertical(|ui| {
+                ui.monospace(format!("{:.0} / {:.0} ms", preview_ms, m.analysis_ms));
+                ui.horizontal_wrapped(|ui| {
+                    if m.used_gpu {
+                        let tooltip = match (&m.gpu_adapter, m.gpu_upload_ms, m.gpu_compute_ms) {
+                            (Some(adapter), Some(up), Some(comp)) => {
+                                format!("{adapter}\nupload {up:.1} ms | compute {comp:.1} ms")
+                            }
+                            (Some(adapter), _, _) => adapter.clone(),
+                            (None, _, _) => "GPU compute active".to_string(),
+                        };
+                        draw_pill_tooltip(
+                            ui,
+                            "GPU",
+                            egui::Color32::from_rgb(12, 48, 32),
+                            egui::Color32::from_rgb(0, 230, 140),
+                            Some(&tooltip),
+                        );
+                        if let Some(comp_ms) = m.gpu_compute_ms {
+                            ui.monospace(format!("compute {comp_ms:.1} ms"));
+                        }
+                    } else {
+                        draw_pill_tooltip(
+                            ui,
+                            "CPU fallback",
+                            egui::Color32::from_rgb(48, 42, 14),
+                            egui::Color32::from_rgb(255, 220, 60),
+                            Some("GPU engine unavailable or failed; using CPU path"),
+                        );
+                    }
+                });
+            });
             ui.end_row();
         });
 
@@ -1505,14 +1541,28 @@ fn render_metrics_grid(ui: &mut egui::Ui, m: &AnalysisMetrics, preview_ms: f64) 
 }
 
 fn draw_pill(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
-    egui::Frame::new()
+    draw_pill_tooltip(ui, text, bg, fg, None);
+}
+
+fn draw_pill_tooltip(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: egui::Color32,
+    fg: egui::Color32,
+    tooltip: Option<&str>,
+) {
+    let resp = egui::Frame::new()
         .fill(bg)
         .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.6)))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.colored_label(fg, text);
-        });
+        })
+        .response;
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
+    }
 }
 
 fn draw_text_pill(
@@ -2302,6 +2352,7 @@ fn worker_loop(
     focus_params.z_low = 505.19;
 
     let ref_stats_res = focus::compute_reference_stats(&focus_params);
+    let mut gpu_engine = FocusGpuEngine::new().ok();
 
     while let Ok(mut req) = req_rx.recv() {
         while let Ok(newer) = req_rx.try_recv() {
@@ -2403,7 +2454,7 @@ fn worker_loop(
             }
         };
 
-        match run_stage2_analysis(&bytes, &exif, ref_stats, &focus_params) {
+        match run_stage2_analysis(&bytes, &exif, ref_stats, &focus_params, gpu_engine.as_mut()) {
             Ok(metrics) => {
                 let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(AnalysisPayload {
                     job_id: req.job_id,
@@ -2782,6 +2833,7 @@ fn run_stage2_analysis(
     exif: &NikonExifSummary,
     ref_stats: &ReferenceStats,
     params: &FocusParams,
+    gpu_engine: Option<&mut FocusGpuEngine>,
 ) -> Result<AnalysisMetrics, String> {
     let t0 = Instant::now();
     let rawfile = RawSource::new_from_slice(bytes);
@@ -2846,18 +2898,58 @@ fn run_stage2_analysis(
         })
     };
 
-    let an = focus::analyze_image(
-        data,
-        raw.width,
-        raw.height,
-        layout,
-        black,
-        white,
-        crop_area,
-        focus_af_box,
-        ref_stats,
-        params,
-    )?;
+    let mut used_gpu = false;
+    let mut gpu_adapter: Option<String> = None;
+    let mut gpu_compute_ms: Option<f64> = None;
+    let mut gpu_upload_ms: Option<f64> = None;
+
+    let an = if let Some(engine) = gpu_engine {
+        match engine.analyze_image_u16(
+            data,
+            raw.width,
+            raw.height,
+            layout,
+            black,
+            white,
+            crop_area,
+            focus_af_box,
+            ref_stats,
+            params,
+        ) {
+            Ok((analysis, timing)) => {
+                used_gpu = true;
+                gpu_adapter = Some(engine.adapter_info());
+                gpu_compute_ms = Some(timing.compute_ms);
+                gpu_upload_ms = Some(timing.upload_ms);
+                analysis
+            }
+            Err(_) => focus::analyze_image(
+                data,
+                raw.width,
+                raw.height,
+                layout,
+                black,
+                white,
+                crop_area,
+                focus_af_box,
+                ref_stats,
+                params,
+            )?,
+        }
+    } else {
+        focus::analyze_image(
+            data,
+            raw.width,
+            raw.height,
+            layout,
+            black,
+            white,
+            crop_area,
+            focus_af_box,
+            ref_stats,
+            params,
+        )?
+    };
 
     let oi = Order::G.idx();
     let af = &an.af[oi];
@@ -2906,6 +2998,10 @@ fn run_stage2_analysis(
         noise_model_suspect: an.gate.noise_model_suspect,
         af_overlap: fr.af_overlap,
         analysis_ms,
+        used_gpu,
+        gpu_adapter,
+        gpu_compute_ms,
+        gpu_upload_ms,
         crop_rect,
         cells,
         heatmap_p50,
