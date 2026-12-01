@@ -30,6 +30,7 @@ const TAG_LENS_MODEL: u16 = 0xA434;
 
 const TAG_MN_FOCUS_MODE: u16 = 0x0007;
 const TAG_MN_COLOR_SPACE: u16 = 0x001E;
+const TAG_MN_PICTURE_CONTROL_DATA: u16 = 0x0023;
 const TAG_MN_AF_INFO_2: u16 = 0x00B7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +129,8 @@ pub struct NikonExifSummary {
     pub focal_length_mm: Option<f64>,
     pub lens_model: Option<String>,
     pub color_space: ColorSpace,
+    pub picture_control_name: Option<String>,
+    pub picture_control_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +409,19 @@ fn parse_af_info2_v0400(
     Some((af_area_mode, af_box, focus_result))
 }
 
+fn parse_picture_control_field(slice: &[u8]) -> Option<String> {
+    let before_nul = match slice.iter().position(|&b| b == 0) {
+        Some(idx) => slice.get(0..idx)?,
+        None => slice,
+    };
+    let trimmed = String::from_utf8_lossy(before_nul).trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 fn parse_nikon_makernote(maker_bytes: &[u8], summary: &mut NikonExifSummary) -> Option<ColorSpace> {
     // Nikon Type-3 MakerNote:
     // 6 bytes "Nikon\0" + 2-byte version + 2-byte zero pad + embedded TIFF header.
@@ -437,6 +453,18 @@ fn parse_nikon_makernote(maker_bytes: &[u8], summary: &mut NikonExifSummary) -> 
                         2 => mn_color_space = Some(ColorSpace::AdobeRgb),
                         1 => mn_color_space = Some(ColorSpace::Srgb),
                         _ => {}
+                    }
+                }
+            }
+            TAG_MN_PICTURE_CONTROL_DATA => {
+                if let Some(pc_bytes) = mn_reader.entry_bytes(entry) {
+                    if pc_bytes.len() >= 0x30 {
+                        if let Some(name_slice) = pc_bytes.get(0x08..0x1C) {
+                            summary.picture_control_name = parse_picture_control_field(name_slice);
+                        }
+                        if let Some(base_slice) = pc_bytes.get(0x1C..0x30) {
+                            summary.picture_control_base = parse_picture_control_field(base_slice);
+                        }
                     }
                 }
             }
@@ -503,6 +531,8 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
         focal_length_mm: None,
         lens_model: None,
         color_space: ColorSpace::Srgb,
+        picture_control_name: None,
+        picture_control_base: None,
     };
 
     let mut exif_ifd_offset: Option<u32> = None;
@@ -1508,5 +1538,108 @@ mod tests {
         let (_, _, thumb_cs_fallback) =
             extract_thumbnail_jpeg_from_bytes(&nef_fallback).expect("fallback thumb");
         assert_eq!(thumb_cs_fallback, ColorSpace::AdobeRgb);
+    }
+
+    #[test]
+    fn test_picture_control_data_parsing() {
+        let mut pc_data = vec![0u8; 0x30];
+        pc_data[0..4].copy_from_slice(b"0300");
+        pc_data[0x08..0x08 + 3].copy_from_slice(b"LJY");
+        pc_data[0x1C..0x1C + 10].copy_from_slice(b"STANDARD  ");
+
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"Nikon\0");
+        mn.extend_from_slice(&[0x02, 0x10, 0x00, 0x00]);
+        let offset_base = mn.len();
+        mn.extend_from_slice(b"II");
+        mn.extend_from_slice(&u16_bytes(0x002A, true));
+        mn.extend_from_slice(&u32_bytes(8, true));
+        build_ifd(
+            &mut mn,
+            &[RawIfdEntry {
+                tag: TAG_MN_PICTURE_CONTROL_DATA,
+                field_type: 7,
+                count: pc_data.len() as u32,
+                inline_or_data: pc_data,
+            }],
+            0,
+            true,
+            offset_base,
+        );
+
+        let mut nef = Vec::new();
+        nef.extend_from_slice(b"II");
+        nef.extend_from_slice(&u16_bytes(0x002A, true));
+        let ifd0_ptr = nef.len();
+        nef.extend_from_slice(&[0u8; 4]);
+        let exif_off = build_ifd(
+            &mut nef,
+            &[RawIfdEntry {
+                tag: TAG_MAKER_NOTE,
+                field_type: 7,
+                count: mn.len() as u32,
+                inline_or_data: mn,
+            }],
+            0,
+            true,
+            0,
+        );
+        let ifd0_off = build_ifd(
+            &mut nef,
+            &[RawIfdEntry {
+                tag: TAG_EXIF_IFD,
+                field_type: 4,
+                count: 1,
+                inline_or_data: u32_bytes(exif_off, true),
+            }],
+            0,
+            true,
+            0,
+        );
+        nef[ifd0_ptr..ifd0_ptr + 4].copy_from_slice(&u32_bytes(ifd0_off, true));
+
+        let meta = parse_nikon_metadata(&nef).expect("valid NEF with PictureControlData");
+        assert_eq!(meta.picture_control_name.as_deref(), Some("LJY"));
+        assert_eq!(meta.picture_control_base.as_deref(), Some("STANDARD"));
+
+        // Too-short PictureControlData (< 0x30) should leave both fields as None
+        let short_pc = vec![0u8; 0x20];
+        let mut mn_short = Vec::new();
+        mn_short.extend_from_slice(b"Nikon\0");
+        mn_short.extend_from_slice(&[0x02, 0x10, 0x00, 0x00]);
+        let short_base = mn_short.len();
+        mn_short.extend_from_slice(b"II");
+        mn_short.extend_from_slice(&u16_bytes(0x002A, true));
+        mn_short.extend_from_slice(&u32_bytes(8, true));
+        build_ifd(
+            &mut mn_short,
+            &[RawIfdEntry {
+                tag: TAG_MN_PICTURE_CONTROL_DATA,
+                field_type: 7,
+                count: short_pc.len() as u32,
+                inline_or_data: short_pc,
+            }],
+            0,
+            true,
+            short_base,
+        );
+        let mut summary = NikonExifSummary {
+            focus_mode: FocusMode::Unknown(String::new()),
+            af_area_mode: None,
+            af_box: None,
+            focus_result: FocusResult::Unknown(0xFF),
+            orientation: 1,
+            f_number: None,
+            exposure_time: None,
+            iso: None,
+            focal_length_mm: None,
+            lens_model: None,
+            color_space: ColorSpace::Srgb,
+            picture_control_name: None,
+            picture_control_base: None,
+        };
+        parse_nikon_makernote(&mn_short, &mut summary);
+        assert_eq!(summary.picture_control_name, None);
+        assert_eq!(summary.picture_control_base, None);
     }
 }

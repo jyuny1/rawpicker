@@ -2,6 +2,7 @@
 //! pipeline and synthetic validation harness.
 
 pub mod color;
+pub mod dcp;
 pub mod focus;
 pub mod focus_gpu;
 pub mod focus_synth;
