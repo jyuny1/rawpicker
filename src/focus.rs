@@ -1,0 +1,2783 @@
+//! Single-photo focus measurement (`focus_map` v1) CPU reference pipeline.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use rayon::prelude::*;
+
+use crate::sharpness::{BayerSample, CellRect};
+use crate::synth::Pcg32;
+
+/// Rayleigh 25th-percentile divisor: sqrt(-2 * ln(1 - 0.25)) = 0.7585276138...
+pub const RAYLEIGH_P25_DIVISOR: f64 = 0.758_527_613_847_755;
+
+/// Derivative order used for multi-band energy computation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// Second-derivative bands: quincunx diagonal Laplacian (B0) and LoG (B1, B2).
+    L,
+    /// First-derivative bands: diagonal gradient (B0) and Gaussian gradient (B1, B2).
+    G,
+}
+
+impl Order {
+    pub const ALL: [Order; 2] = [Order::L, Order::G];
+
+    #[inline]
+    pub fn idx(self) -> usize {
+        match self {
+            Order::L => 0,
+            Order::G => 1,
+        }
+    }
+
+    #[inline]
+    pub fn other(self) -> Self {
+        match self {
+            Order::L => Order::G,
+            Order::G => Order::L,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Order::L => "L",
+            Order::G => "G",
+        }
+    }
+}
+
+/// Positions `(dx, dy)` in `{0, 1} x {0, 1}` of the 2x2 Bayer cell channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BayerLayout {
+    pub r: (usize, usize),
+    pub g1: (usize, usize),
+    pub g2: (usize, usize),
+    pub b: (usize, usize),
+}
+
+impl BayerLayout {
+    /// Standard RGGB layout: R=(0,0), G1=(1,0), G2=(0,1), B=(1,1).
+    pub const fn rggb() -> Self {
+        Self {
+            r: (0, 0),
+            g1: (1, 0),
+            g2: (0, 1),
+            b: (1, 1),
+        }
+    }
+
+    /// Validate that positions are distinct inside 2x2 and G1/G2 lie on a diagonal.
+    pub fn validate(&self) -> Result<(), String> {
+        let positions = [self.r, self.g1, self.g2, self.b];
+        for (i, &(dx, dy)) in positions.iter().enumerate() {
+            if dx >= 2 || dy >= 2 {
+                return Err(format!(
+                    "Invalid Bayer offset ({dx}, {dy}): expected coordinates in 0..2"
+                ));
+            }
+            for (j, &(ox, oy)) in positions.iter().enumerate() {
+                if i != j && dx == ox && dy == oy {
+                    return Err(format!("Duplicate Bayer offset ({dx}, {dy}) in layout"));
+                }
+            }
+        }
+        if self.g1.0 == self.g2.0 || self.g1.1 == self.g2.1 {
+            return Err(format!(
+                "Non-diagonal green positions {:?} and {:?}: expected Bayer diagonal greens",
+                self.g1, self.g2
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Tunable parameters for `focus_map` v1.
+#[derive(Debug, Clone, Copy)]
+pub struct FocusParams {
+    /// Noise tile side length in 2x2 Bayer cells (64 => 128x128 sensor px).
+    pub tile_cells: usize,
+    /// Analysis cell side length in half-res pixels (32 => 64x64 sensor px).
+    pub cell_size_half_res: usize,
+    /// Pre-noise-fit clip margin in DN below white level.
+    pub pre_fit_clip_margin: f64,
+    /// Post-noise-fit clip margin multiplier (margin = sigma_mult * sqrt(a*(white-black)+b)).
+    pub clip_margin_sigma: f64,
+    /// Gaussian smoothing sigma (half-res px) for Band 1.
+    pub b1_sigma: f64,
+    /// Gaussian smoothing sigma (half-res px) for Band 2 (largest band).
+    pub b2_sigma: f64,
+    /// Clip dilation radius on half-res grid (ceil(3 * b2_sigma) = 6).
+    pub r_max: usize,
+    /// Gaussian smoothing sigma (half-res px) for gate coarse gradient E_c.
+    pub gate_sigma: f64,
+    /// Edge-gate threshold multiplier k: E_c > k * s_analytic.
+    pub gate_k: f64,
+    /// Minimum number of 8-connected clumps touching a cell to be textured.
+    pub gate_n_min: u32,
+    /// Dilation radius (half-res px) around edge pixels forming region R.
+    pub gate_dilate_r: usize,
+    /// Force G1/G2 equalization regardless of |eps| / SE(eps).
+    pub force_equalize: bool,
+    /// Default derivative order reported in main columns.
+    pub default_order: Order,
+    /// Number of Monte Carlo noise images for c_k and n_k calibration.
+    pub mc_images: usize,
+    /// Half-res side length of Monte Carlo noise images (512 => 512x512).
+    pub mc_size: usize,
+    /// Significance threshold for z-scores (z >= 3.0).
+    pub z_thresh: f64,
+    /// Minimum valid cells required to select frame band pair k_f.
+    pub frame_min_valid_cells: usize,
+    /// Whether per-image steps may use internal rayon parallelism.
+    pub parallel_inner: bool,
+}
+
+impl Default for FocusParams {
+    fn default() -> Self {
+        let b2_sigma = 2.0;
+        Self {
+            tile_cells: 64,
+            cell_size_half_res: 32,
+            pre_fit_clip_margin: 64.0,
+            clip_margin_sigma: 3.0,
+            b1_sigma: 1.0,
+            b2_sigma,
+            r_max: (3.0 * b2_sigma).ceil() as usize,
+            gate_sigma: 2.0,
+            gate_k: 5.5,
+            gate_n_min: 2,
+            gate_dilate_r: 3,
+            force_equalize: false,
+            default_order: Order::L,
+            mc_images: 20,
+            mc_size: 512,
+            z_thresh: 3.0,
+            frame_min_valid_cells: 20,
+            parallel_inner: true,
+        }
+    }
+}
+
+/// Startup Monte Carlo calibration constants (n_k, c_k, s_analytic).
+#[derive(Debug, Clone, Copy)]
+pub struct ReferenceStats {
+    /// Numeric noise gains n_k[order][band] for unit-variance white noise.
+    pub n_k: [[f64; 3]; 2],
+    /// Analytic noise gains from squared discrete kernel weights.
+    pub n_k_analytic: [[f64; 3]; 2],
+    /// Cell-sum correlation factors c_k[order][band] from MC noise images.
+    pub c_k: [[f64; 3]; 2],
+    /// Gate noise scale s_analytic = p25(E_c) / 0.7585 on unit-variance white noise.
+    pub s_analytic: f64,
+}
+
+/// AF box in AF-image coordinates: center `(cx, cy)` and size `(w, h)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AfBox {
+    pub cx: f64,
+    pub cy: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Noise model fit strategy used for an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoiseFitKind {
+    Flat,
+    Envelope,
+}
+
+impl NoiseFitKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            NoiseFitKind::Flat => "flat",
+            NoiseFitKind::Envelope => "envelope",
+        }
+    }
+}
+
+/// Fitted linear shot+read noise model `v = a * mu + b` in DN units.
+#[derive(Debug, Clone, Copy)]
+pub struct NoiseFitResult {
+    pub kind: NoiseFitKind,
+    pub a: f64,
+    pub b: f64,
+    pub se_a: f64,
+    pub se_b: f64,
+    pub n_tiles: usize,
+    pub n_bins: usize,
+}
+
+/// G1/G2 gain mismatch estimation and equalization status.
+#[derive(Debug, Clone, Copy)]
+pub struct MismatchResult {
+    pub eps: f64,
+    pub se_eps: f64,
+    pub equalized: bool,
+}
+
+/// Gate noise-model verification diagnostics.
+#[derive(Debug, Clone, Copy)]
+pub struct GateResult {
+    pub s_emp: Option<f64>,
+    pub s_analytic: f64,
+    pub s_ratio: Option<f64>,
+    pub noise_model_suspect: bool,
+}
+
+/// Band energy / signal statistics inside a cell or region.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BandCellStats {
+    pub s_e: f64,
+    pub p: f64,
+    pub var_sum: f64,
+    pub se: f64,
+    pub z: f64,
+}
+
+/// Detection state for a band pair `(k, k+1)` in a cell or region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionState {
+    NoTexture,
+    NotDetected,
+    Detected,
+}
+
+impl RegionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            RegionState::NoTexture => "no texture",
+            RegionState::NotDetected => "not detected",
+            RegionState::Detected => "value",
+        }
+    }
+}
+
+/// Ratio statistics for pair `(k, k+1)`.
+#[derive(Debug, Clone, Copy)]
+pub struct RatioStats {
+    pub valid: bool,
+    pub detected: bool,
+    pub ln_r: Option<f64>,
+    pub se: Option<f64>,
+}
+
+impl Default for RatioStats {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            detected: false,
+            ln_r: None,
+            se: None,
+        }
+    }
+}
+
+/// Per-cell (32x32 half-res px = 64x64 sensor px) summary.
+#[derive(Debug, Clone)]
+pub struct CellData {
+    pub cx: usize,
+    pub cy: usize,
+    /// Top-left sensor x coordinate.
+    pub x0: usize,
+    /// Top-left sensor y coordinate.
+    pub y0: usize,
+    /// Half-res width of this cell (<= 32).
+    pub w_hr: usize,
+    /// Half-res height of this cell (<= 32).
+    pub h_hr: usize,
+    pub textured: bool,
+    pub clumps: u32,
+    pub clip_px: usize,
+    pub n_r: usize,
+    pub s_g: f64,
+    pub bands: [[BandCellStats; 3]; 2],
+    pub ratios: [[RatioStats; 2]; 2],
+}
+
+/// Per-region aggregated focus metrics (Step 9).
+#[derive(Debug, Clone, Copy)]
+pub struct RegionSummary {
+    pub pair: Option<usize>,
+    pub state: RegionState,
+    pub ln_r: Option<f64>,
+    pub se: Option<f64>,
+    pub z_k: Option<f64>,
+    pub z_k1: Option<f64>,
+    pub textured_cells: usize,
+    pub clipped_frac: f64,
+    pub n_r: usize,
+    pub s_g: f64,
+}
+
+/// AF region summary (Step 10) for one derivative order.
+#[derive(Debug, Clone, Copy)]
+pub struct AfSummary {
+    pub aggregate: RegionSummary,
+    pub p75_ln_r: Option<f64>,
+    pub p75_state: RegionState,
+    pub detected_frac: f64,
+    pub n_valid_cells: usize,
+    pub af_cell_rect: Option<CellRect>,
+}
+
+/// Frame map summary (Step 11) for one derivative order.
+#[derive(Debug, Clone)]
+pub struct FrameMapSummary {
+    pub frame_pair: Option<usize>,
+    pub peak_ln_r: Option<f64>,
+    pub se_peak: Option<f64>,
+    pub in_focus_cells: usize,
+    /// Bounding box `(x0, y0, w, h)` in sensor px.
+    pub in_focus_bbox: Option<(usize, usize, usize, usize)>,
+    /// Centroid `(cx, cy)` in sensor px.
+    pub in_focus_centroid: Option<(f64, f64)>,
+    pub af_overlap: bool,
+    pub cell_in_focus: Vec<bool>,
+    pub cell_frame_ln_r: Vec<Option<f64>>,
+    pub cell_frame_se: Vec<Option<f64>>,
+    pub cell_frame_state: Vec<RegionState>,
+}
+
+/// Complete single-photo analysis output.
+#[derive(Debug, Clone)]
+pub struct FocusAnalysis {
+    pub width: usize,
+    pub height: usize,
+    pub half_w: usize,
+    pub half_h: usize,
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub noise_fit: NoiseFitResult,
+    pub mismatch: MismatchResult,
+    pub gate: GateResult,
+    pub cells: Vec<CellData>,
+    pub af: [AfSummary; 2],
+    pub frame: [FrameMapSummary; 2],
+}
+
+/// Multi-file comparison entry for one file (Step 12).
+#[derive(Debug, Clone, Copy)]
+pub struct FileComparisonEntry {
+    pub af_ln_r: Option<f64>,
+    pub af_se: Option<f64>,
+    pub af_p75_ln_r: Option<f64>,
+    pub state: RegionState,
+    pub rank: Option<usize>,
+    pub tie_group: Option<usize>,
+}
+
+/// Multi-file comparison result across all valid files (Step 12).
+#[derive(Debug, Clone)]
+pub struct MultiFileComparison {
+    pub common_pair: Option<usize>,
+    pub entries: Vec<Option<FileComparisonEntry>>,
+}
+
+/// Intermediate per-pixel gate & clip buffers for fast `(k, n_min)` threshold sweeps (T2).
+#[derive(Debug, Clone)]
+pub struct GateSweepData {
+    pub half_w: usize,
+    pub half_h: usize,
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub e_c: Vec<f64>,
+    pub dilated_clip: Vec<bool>,
+    pub s_analytic: f64,
+}
+
+#[inline]
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Normalized 1D Gaussian kernel of radius `ceil(3 * sigma)`.
+pub fn gaussian_kernel_f64(sigma: f64) -> (Vec<f64>, usize) {
+    let radius = (3.0 * sigma).ceil().max(1.0) as usize;
+    let len = 2 * radius + 1;
+    let mut k = vec![0.0_f64; len];
+    // g[d] = exp(-d^2 / (2 * sigma^2)), normalized to unit sum.
+    let inv_2s2 = 0.5 / (sigma * sigma);
+    let mut sum = 0.0_f64;
+    for (i, slot) in k.iter_mut().enumerate() {
+        let d = i as f64 - radius as f64;
+        let v = (-d * d * inv_2s2).exp();
+        *slot = v;
+        sum += v;
+    }
+    let inv_sum = 1.0 / sum;
+    for v in &mut k {
+        *v *= inv_sum;
+    }
+    (k, radius)
+}
+
+/// Separable 1D kernels `(g, g_dd, radius)` for LoG `G_xx + G_yy`.
+pub fn log_kernels_f64(sigma: f64) -> (Vec<f64>, Vec<f64>, usize) {
+    let (g, radius) = gaussian_kernel_f64(sigma);
+    let s2 = sigma * sigma;
+    let s4 = s2 * s2;
+    let mut g_dd = vec![0.0_f64; g.len()];
+    let mut sum = 0.0_f64;
+    for (i, &gi) in g.iter().enumerate() {
+        let d = i as f64 - radius as f64;
+        // g_dd[d] = ((d^2 - sigma^2) / sigma^4) * g[d], zero-meaned for flat-field exactness.
+        let val = ((d * d - s2) / s4) * gi;
+        g_dd[i] = val;
+        sum += val;
+    }
+    let mean = sum / g_dd.len() as f64;
+    for v in &mut g_dd {
+        *v -= mean;
+    }
+    (g, g_dd, radius)
+}
+
+/// Separable 1D kernels `(g, g_d, radius)` for Gaussian first derivative `dG/dx`.
+pub fn grad_kernels_f64(sigma: f64) -> (Vec<f64>, Vec<f64>, usize) {
+    let (g, radius) = gaussian_kernel_f64(sigma);
+    let s2 = sigma * sigma;
+    let mut g_d = vec![0.0_f64; g.len()];
+    let mut sum = 0.0_f64;
+    for (i, &gi) in g.iter().enumerate() {
+        let d = i as f64 - radius as f64;
+        // g_d[d] = (-d / sigma^2) * g[d], zero-meaned for flat-field exactness.
+        let val = (-d / s2) * gi;
+        g_d[i] = val;
+        sum += val;
+    }
+    let mean = sum / g_d.len() as f64;
+    for v in &mut g_d {
+        *v -= mean;
+    }
+    (g, g_d, radius)
+}
+
+/// Analytic noise gain (sum of squared 2D kernel weights) for each linear band kernel.
+pub fn analytic_noise_gains(b1_sigma: f64, b2_sigma: f64) -> [[f64; 3]; 2] {
+    // Order L, B0: (4g - (tl+tr+bl+br))/4 -> 1^2 + 4*(1/4)^2 = 1.25.
+    let n_l0 = 1.25_f64;
+    // Order G, B0: 0.5 * ((g(x+1,y+1)-g)^2 + (g(x+1,y-1)-g)^2) -> 0.5*(2 + 2) = 2.0.
+    let n_g0 = 2.0_f64;
+
+    let log_gain = |sigma: f64| -> f64 {
+        let (g, g_dd, _) = log_kernels_f64(sigma);
+        let len = g.len();
+        let mut sum_sq = 0.0_f64;
+        for dy in 0..len {
+            for dx in 0..len {
+                let w = g_dd[dx] * g[dy] + g[dx] * g_dd[dy];
+                sum_sq += w * w;
+            }
+        }
+        sum_sq
+    };
+
+    let grad_gain = |sigma: f64| -> f64 {
+        let (g, g_d, _) = grad_kernels_f64(sigma);
+        let sum_g2: f64 = g.iter().map(|v| v * v).sum();
+        let sum_gd2: f64 = g_d.iter().map(|v| v * v).sum();
+        // E[gx^2 + gy^2] = 2 * sum(g_d^2) * sum(g^2).
+        2.0 * sum_gd2 * sum_g2
+    };
+
+    [
+        [n_l0, log_gain(b1_sigma), log_gain(b2_sigma)],
+        [n_g0, grad_gain(b1_sigma), grad_gain(b2_sigma)],
+    ]
+}
+
+fn convolve_x(src: &[f64], w: usize, h: usize, kernel: &[f64], radius: usize, parallel: bool) -> Vec<f64> {
+    let mut dst = vec![0.0_f64; w * h];
+    let r = radius as isize;
+    let max_x = (w - 1) as isize;
+
+    let row_fn = |(y, out_row): (usize, &mut [f64])| {
+        let in_row = &src[y * w..(y + 1) * w];
+        for (x, out) in out_row.iter_mut().enumerate() {
+            let xi = x as isize;
+            let mut acc = 0.0_f64;
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let sx = (xi + ki as isize - r).clamp(0, max_x) as usize;
+                acc += kv * in_row[sx];
+            }
+            *out = acc;
+        }
+    };
+
+    if parallel {
+        dst.par_chunks_exact_mut(w).enumerate().for_each(row_fn);
+    } else {
+        dst.chunks_exact_mut(w).enumerate().for_each(row_fn);
+    }
+    dst
+}
+
+fn convolve_y(src: &[f64], w: usize, h: usize, kernel: &[f64], radius: usize, parallel: bool) -> Vec<f64> {
+    let mut dst = vec![0.0_f64; w * h];
+    let r = radius as isize;
+    let max_y = (h - 1) as isize;
+
+    let row_fn = |(y, out_row): (usize, &mut [f64])| {
+        let yi = y as isize;
+        for (ki, &kv) in kernel.iter().enumerate() {
+            let sy = (yi + ki as isize - r).clamp(0, max_y) as usize;
+            let in_row = &src[sy * w..(sy + 1) * w];
+            for x in 0..w {
+                out_row[x] += kv * in_row[x];
+            }
+        }
+    };
+
+    if parallel {
+        dst.par_chunks_exact_mut(w).enumerate().for_each(row_fn);
+    } else {
+        dst.chunks_exact_mut(w).enumerate().for_each(row_fn);
+    }
+    dst
+}
+
+/// Square Chebyshev dilation of `mask` by `radius` on a `w x h` grid (separable O(w*h)).
+pub fn dilate_mask(mask: &[bool], w: usize, h: usize, radius: usize) -> Vec<bool> {
+    if radius == 0 || w == 0 || h == 0 {
+        return mask.to_vec();
+    }
+    let mut horiz = vec![false; w * h];
+    for y in 0..h {
+        let row = &mask[y * w..(y + 1) * w];
+        let out = &mut horiz[y * w..(y + 1) * w];
+        let mut count = 0usize;
+        let init_end = radius.min(w - 1);
+        for &v in &row[..=init_end] {
+            if v {
+                count += 1;
+            }
+        }
+        for x in 0..w {
+            out[x] = count > 0;
+            let add_x = x + radius + 1;
+            if add_x < w && row[add_x] {
+                count += 1;
+            }
+            if x >= radius && row[x - radius] {
+                count -= 1;
+            }
+        }
+    }
+
+    let mut out = vec![false; w * h];
+    for x in 0..w {
+        let mut count = 0usize;
+        let init_end = radius.min(h - 1);
+        for y in 0..=init_end {
+            if horiz[y * w + x] {
+                count += 1;
+            }
+        }
+        for y in 0..h {
+            out[y * w + x] = count > 0;
+            let add_y = y + radius + 1;
+            if add_y < h && horiz[add_y * w + x] {
+                count += 1;
+            }
+            if y >= radius && horiz[(y - radius) * w + x] {
+                count -= 1;
+            }
+        }
+    }
+    out
+}
+
+/// Compute `E_c = |grad(G_{sigma2} * H)|` on a half-res plane.
+fn compute_coarse_gradient_mag(src: &[f64], w: usize, h: usize, sigma2: f64, parallel: bool) -> Vec<f64> {
+    let (k, r) = gaussian_kernel_f64(sigma2);
+    let tmp = convolve_x(src, w, h, &k, r, parallel);
+    let smooth = convolve_y(&tmp, w, h, &k, r, parallel);
+
+    let mut ec = vec![0.0_f64; w * h];
+    let row_fn = |(y, ec_row): (usize, &mut [f64])| {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let row_m = &smooth[ym * w..(ym + 1) * w];
+        let row_c = &smooth[y * w..(y + 1) * w];
+        let row_p = &smooth[yp * w..(yp + 1) * w];
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            // Central differences with clamp-to-edge borders.
+            let gx = 0.5 * (row_c[xp] - row_c[xm]);
+            let gy = 0.5 * (row_p[x] - row_m[x]);
+            ec_row[x] = (gx * gx + gy * gy).sqrt();
+        }
+    };
+
+    if parallel {
+        ec.par_chunks_exact_mut(w).enumerate().for_each(row_fn);
+    } else {
+        ec.chunks_exact_mut(w).enumerate().for_each(row_fn);
+    }
+    ec
+}
+
+/// LoG squared energy `(L_xx + L_yy)^2` on half-res `h_lin`.
+fn compute_log_energy(src: &[f64], w: usize, h: usize, sigma: f64, parallel: bool) -> Vec<f64> {
+    let (g, g_dd, r) = log_kernels_f64(sigma);
+    let tx = convolve_x(src, w, h, &g_dd, r, parallel);
+    let lxx = convolve_y(&tx, w, h, &g, r, parallel);
+    let ty = convolve_x(src, w, h, &g, r, parallel);
+    let lyy = convolve_y(&ty, w, h, &g_dd, r, parallel);
+
+    let mut out = vec![0.0_f64; w * h];
+    if parallel {
+        out.par_iter_mut()
+            .zip(lxx.par_iter().zip(lyy.par_iter()))
+            .for_each(|(o, (&xx, &yy))| {
+                let s = xx + yy;
+                *o = s * s;
+            });
+    } else {
+        for ((o, &xx), &yy) in out.iter_mut().zip(lxx.iter()).zip(lyy.iter()) {
+            let s = xx + yy;
+            *o = s * s;
+        }
+    }
+    out
+}
+
+/// Gaussian-derivative gradient energy `gx^2 + gy^2` on half-res `h_lin`.
+fn compute_grad_energy(src: &[f64], w: usize, h: usize, sigma: f64, parallel: bool) -> Vec<f64> {
+    let (g, g_d, r) = grad_kernels_f64(sigma);
+    let tx = convolve_x(src, w, h, &g_d, r, parallel);
+    let gx = convolve_y(&tx, w, h, &g, r, parallel);
+    let ty = convolve_x(src, w, h, &g, r, parallel);
+    let gy = convolve_y(&ty, w, h, &g_d, r, parallel);
+
+    let mut out = vec![0.0_f64; w * h];
+    if parallel {
+        out.par_iter_mut()
+            .zip(gx.par_iter().zip(gy.par_iter()))
+            .for_each(|(o, (&x, &y))| {
+                *o = x * x + y * y;
+            });
+    } else {
+        for ((o, &x), &y) in out.iter_mut().zip(gx.iter()).zip(gy.iter()) {
+            *o = x * x + y * y;
+        }
+    }
+    out
+}
+
+#[inline]
+fn reflect_idx(i: isize, len: usize) -> usize {
+    if i < 0 {
+        1.min(len - 1)
+    } else if i >= len as isize {
+        len.saturating_sub(2)
+    } else {
+        i as usize
+    }
+}
+
+/// Band 0 energy at half-res pixels for `(Order::L, Order::G)` directly from raw Bayer data.
+fn compute_b0_energies<T: BayerSample>(
+    data: &[T],
+    width: usize,
+    height: usize,
+    layout: BayerLayout,
+    black_g1: f64,
+    black_g2: f64,
+    g2_scale: f64,
+    parallel: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let (g1x, g1y) = layout.g1;
+    let (g2x, g2y) = layout.g2;
+
+    // Access black-subtracted, equalized green sample at `(sx, sy)` (or nearest reflected parity).
+    let green_at = |sx: isize, sy: isize| -> f64 {
+        let ux = reflect_idx(sx, width);
+        let uy = reflect_idx(sy, height);
+        let raw = data[uy * width + ux].to_f32() as f64;
+        if (ux & 1) == g1x && (uy & 1) == g1y {
+            raw - black_g1
+        } else {
+            (raw - black_g2) * g2_scale
+        }
+    };
+
+    let site_energies = |sx: usize, sy: usize| -> (f64, f64) {
+        let ix = sx as isize;
+        let iy = sy as isize;
+        let gc = green_at(ix, iy);
+        let tl = green_at(ix - 1, iy - 1);
+        let tr = green_at(ix + 1, iy - 1);
+        let bl = green_at(ix - 1, iy + 1);
+        let br = green_at(ix + 1, iy + 1);
+        // Order L B0: ((4g - (tl+tr+bl+br))/4)^2
+        let lap = (4.0 * gc - (tl + tr + bl + br)) * 0.25;
+        let e_l = lap * lap;
+        // Order G B0: 0.5 * ((g(x+1,y+1) - g)^2 + (g(x+1,y-1) - g)^2)
+        let d1 = br - gc;
+        let d2 = tr - gc;
+        let e_g = 0.5 * (d1 * d1 + d2 * d2);
+        (e_l, e_g)
+    };
+
+    let mut e_b0_l = vec![0.0_f64; half_w * half_h];
+    let mut e_b0_g = vec![0.0_f64; half_w * half_h];
+
+    let row_fn = |(hy, (row_l, row_g)): (usize, (&mut [f64], &mut [f64]))| {
+        let by = hy * 2;
+        for hx in 0..half_w {
+            let bx = hx * 2;
+            let (l1, g1) = site_energies(bx + g1x, by + g1y);
+            let (l2, g2) = site_energies(bx + g2x, by + g2y);
+            // Half-res pixel energy = mean over its two green sites.
+            row_l[hx] = 0.5 * (l1 + l2);
+            row_g[hx] = 0.5 * (g1 + g2);
+        }
+    };
+
+    if parallel {
+        e_b0_l
+            .par_chunks_exact_mut(half_w)
+            .zip(e_b0_g.par_chunks_exact_mut(half_w))
+            .enumerate()
+            .for_each(row_fn);
+    } else {
+        e_b0_l
+            .chunks_exact_mut(half_w)
+            .zip(e_b0_g.chunks_exact_mut(half_w))
+            .enumerate()
+            .for_each(row_fn);
+    }
+
+    (e_b0_l, e_b0_g)
+}
+
+/// Compute startup Monte Carlo constants (`n_k`, `c_k`, `s_analytic`) on >= 20 noise images of 512^2.
+pub fn compute_reference_stats(params: &FocusParams) -> Result<ReferenceStats, String> {
+    if params.mc_images < 20 {
+        return Err(format!(
+            "mc_images ({}) must be >= 20 per spec",
+            params.mc_images
+        ));
+    }
+    if params.mc_size < 128 || params.mc_size % params.cell_size_half_res != 0 {
+        return Err(format!(
+            "mc_size ({}) must be >= 128 and divisible by cell_size_half_res ({})",
+            params.mc_size, params.cell_size_half_res
+        ));
+    }
+
+    let half_w = params.mc_size;
+    let half_h = params.mc_size;
+    let full_w = half_w * 2;
+    let full_h = half_h * 2;
+    let cell_sz = params.cell_size_half_res;
+    let grid_w = half_w / cell_sz;
+    let grid_h = half_h / cell_sz;
+    let cell_px = (cell_sz * cell_sz) as f64;
+    let border_hr = params.r_max.max(4);
+    let layout = BayerLayout::rggb();
+
+    // Parallelize across MC images.
+    struct ImageAccum {
+        n_sum: [[f64; 3]; 2],
+        n_cnt: usize,
+        cell_sums: [[Vec<f64>; 3]; 2],
+        ec_samples: Vec<f64>,
+    }
+
+    let per_img: Vec<ImageAccum> = (0..params.mc_images)
+        .into_par_iter()
+        .map(|img_idx| {
+            let mut rng = Pcg32::new(0xF0C5_0001_u64.wrapping_add((img_idx as u64) * 0x9E37_79B9));
+            // Unit-variance N(0, 1) green samples on full-res grid for B0.
+            let mut full_noise = vec![0.0_f32; full_w * full_h];
+            for v in &mut full_noise {
+                *v = rng.next_normal() as f32;
+            }
+            let (b0_l, b0_g) = compute_b0_energies(&full_noise, full_w, full_h, layout, 0.0, 0.0, 1.0, false);
+
+            // Independent unit-variance N(0, 1) half-res plane for B1, B2, and s_analytic.
+            let mut half_noise = vec![0.0_f64; half_w * half_h];
+            for v in &mut half_noise {
+                *v = rng.next_normal();
+            }
+
+            let b1_l = compute_log_energy(&half_noise, half_w, half_h, params.b1_sigma, false);
+            let b2_l = compute_log_energy(&half_noise, half_w, half_h, params.b2_sigma, false);
+            let b1_g = compute_grad_energy(&half_noise, half_w, half_h, params.b1_sigma, false);
+            let b2_g = compute_grad_energy(&half_noise, half_w, half_h, params.b2_sigma, false);
+
+            let mut ec_samples = Vec::new();
+            if img_idx < 6 {
+                let ec = compute_coarse_gradient_mag(&half_noise, half_w, half_h, params.gate_sigma, false);
+                for y in border_hr..(half_h - border_hr) {
+                    for x in border_hr..(half_w - border_hr) {
+                        ec_samples.push(ec[y * half_w + x]);
+                    }
+                }
+            }
+
+            let planes: [[&[f64]; 3]; 2] = [
+                [&b0_l, &b1_l, &b2_l],
+                [&b0_g, &b1_g, &b2_g],
+            ];
+
+            let mut n_sum = [[0.0_f64; 3]; 2];
+            let mut n_cnt = 0usize;
+            for y in border_hr..(half_h - border_hr) {
+                for x in border_hr..(half_w - border_hr) {
+                    let idx = y * half_w + x;
+                    for o in 0..2 {
+                        for k in 0..3 {
+                            n_sum[o][k] += planes[o][k][idx];
+                        }
+                    }
+                    n_cnt += 1;
+                }
+            }
+
+            let mut cell_sums: [[Vec<f64>; 3]; 2] = Default::default();
+            // Skip outer 1-cell border so clamp-to-edge does not bias cell variance.
+            for cy in 1..(grid_h - 1) {
+                for cx in 1..(grid_w - 1) {
+                    let y0 = cy * cell_sz;
+                    let x0 = cx * cell_sz;
+                    for o in 0..2 {
+                        for k in 0..3 {
+                            let mut s = 0.0_f64;
+                            let p = planes[o][k];
+                            for dy in 0..cell_sz {
+                                let row = &p[(y0 + dy) * half_w + x0..(y0 + dy) * half_w + x0 + cell_sz];
+                                for &v in row {
+                                    s += v;
+                                }
+                            }
+                            cell_sums[o][k].push(s);
+                        }
+                    }
+                }
+            }
+
+            ImageAccum {
+                n_sum,
+                n_cnt,
+                cell_sums,
+                ec_samples,
+            }
+        })
+        .collect();
+
+    let mut total_sum = [[0.0_f64; 3]; 2];
+    let mut total_cnt = 0usize;
+    let mut all_cell_sums: [[Vec<f64>; 3]; 2] = Default::default();
+    let mut all_ec = Vec::new();
+
+    for acc in per_img {
+        total_cnt += acc.n_cnt;
+        for o in 0..2 {
+            for k in 0..3 {
+                total_sum[o][k] += acc.n_sum[o][k];
+                all_cell_sums[o][k].extend(acc.cell_sums[o][k]);
+            }
+        }
+        all_ec.extend(acc.ec_samples);
+    }
+
+    if total_cnt == 0 || all_ec.is_empty() {
+        return Err("Failed to accumulate reference MC samples".to_string());
+    }
+
+    let mut n_k = [[0.0_f64; 3]; 2];
+    let mut c_k = [[0.0_f64; 3]; 2];
+
+    for o in 0..2 {
+        for k in 0..3 {
+            let nk = total_sum[o][k] / total_cnt as f64;
+            n_k[o][k] = nk;
+
+            let sums = &all_cell_sums[o][k];
+            let m = sums.len();
+            if m < 2 {
+                return Err("Insufficient interior cells for c_k MC estimate".to_string());
+            }
+            let mean = sums.iter().sum::<f64>() / m as f64;
+            let var_emp = sums.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / (m - 1) as f64;
+            // Independent-pixel formula on unit-variance input: sum_p 2 * (n_k * 1)^2 = cell_px * 2 * n_k^2.
+            let var_indep = cell_px * 2.0 * nk * nk;
+            c_k[o][k] = var_emp / var_indep;
+        }
+    }
+
+    all_ec.sort_unstable_by(f64::total_cmp);
+    let s_analytic = quantile_sorted(&all_ec, 0.25) / RAYLEIGH_P25_DIVISOR;
+
+    Ok(ReferenceStats {
+        n_k,
+        n_k_analytic: analytic_noise_gains(params.b1_sigma, params.b2_sigma),
+        c_k,
+        s_analytic,
+    })
+}
+
+/// Brightness bin index: `floor(log2(max(mu, 1.0)))`.
+#[inline]
+fn brightness_bin(mu: f64) -> i32 {
+    mu.max(1.0).log2().floor() as i32
+}
+
+struct TileStat {
+    mu: f64,
+    v: f64,
+    mean_d: f64,
+    is_flat: bool,
+    bin: i32,
+    hx0: usize,
+    hy0: usize,
+    hx1: usize,
+    hy1: usize,
+}
+
+/// Huber IRLS WLS fit of `y = slope * x + intercept` with weights `1 / v_pred^2`.
+fn fit_wls_huber(points: &[(f64, f64)], default_s2: f64) -> Result<(f64, f64, f64, f64), String> {
+    let n = points.len();
+    if n < 2 {
+        return Err("noise model failed".to_string());
+    }
+
+    // Initial OLS fit.
+    let n_f = n as f64;
+    let mx = points.iter().map(|&(x, _)| x).sum::<f64>() / n_f;
+    let my = points.iter().map(|&(_, y)| y).sum::<f64>() / n_f;
+    let mut sxx = 0.0_f64;
+    let mut sxy = 0.0_f64;
+    for &(x, y) in points {
+        let dx = x - mx;
+        sxx += dx * dx;
+        sxy += dx * (y - my);
+    }
+    if sxx <= 1e-12 {
+        return Err("noise model failed".to_string());
+    }
+    let mut a = sxy / sxx;
+    let mut b = my - a * mx;
+
+    let mut weights = vec![1.0_f64; n];
+    let mut resids = vec![0.0_f64; n];
+    let mut abs_resids = vec![0.0_f64; n];
+
+    // 3 IRLS iterations with base weight 1 / v_pred^2 and Huber loss (k = 1.345).
+    for _ in 0..3 {
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let v_pred = (a * x + b).max(1e-6);
+            resids[i] = (y - v_pred) / v_pred;
+            abs_resids[i] = resids[i].abs();
+        }
+        let scale = if n >= 4 {
+            abs_resids.sort_unstable_by(f64::total_cmp);
+            (1.4826 * quantile_sorted(&abs_resids, 0.5)).max(1e-6)
+        } else {
+            1.0
+        };
+
+        let mut sw = 0.0_f64;
+        let mut swx = 0.0_f64;
+        let mut swy = 0.0_f64;
+        let mut swxx = 0.0_f64;
+        let mut swxy = 0.0_f64;
+
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let v_pred = (a * x + b).max(1e-6);
+            let w_base = 1.0 / (v_pred * v_pred);
+            let w_huber = if n >= 4 {
+                let u = (resids[i] / scale).abs();
+                if u <= 1.345 {
+                    1.0
+                } else {
+                    1.345 / u
+                }
+            } else {
+                1.0
+            };
+            let w = w_base * w_huber;
+            weights[i] = w;
+            sw += w;
+            swx += w * x;
+            swy += w * y;
+            swxx += w * x * x;
+            swxy += w * x * y;
+        }
+
+        let det = sw * swxx - swx * swx;
+        if !det.is_finite() || det.abs() <= 1e-18 {
+            return Err("noise model failed".to_string());
+        }
+        a = (sw * swxy - swx * swy) / det;
+        b = (swxx * swy - swx * swxy) / det;
+    }
+
+    if !a.is_finite() || !b.is_finite() || a <= 0.0 {
+        return Err("noise model failed".to_string());
+    }
+
+    // Final covariance: Cov = s^2 * (X^T W X)^{-1}.
+    let mut sw = 0.0_f64;
+    let mut swx = 0.0_f64;
+    let mut swxx = 0.0_f64;
+    let mut rss_w = 0.0_f64;
+    for (i, &(x, y)) in points.iter().enumerate() {
+        let w = weights[i];
+        let r = y - (a * x + b);
+        sw += w;
+        swx += w * x;
+        swxx += w * x * x;
+        rss_w += w * r * r;
+    }
+    let det = sw * swxx - swx * swx;
+    if !det.is_finite() || det <= 1e-18 {
+        return Err("noise model failed".to_string());
+    }
+    let s2 = if n > 2 {
+        rss_w / (n - 2) as f64
+    } else {
+        default_s2
+    };
+    let se_a = (s2 * sw / det).max(0.0).sqrt();
+    let se_b = (s2 * swxx / det).max(0.0).sqrt();
+
+    Ok((a, b, se_a, se_b))
+}
+
+/// WLS slope of `mean_d = eps * mu + c0` with weights `1 / v_pred`.
+fn fit_mismatch_wls(tiles: &[&TileStat], a: f64, b: f64) -> Result<MismatchResult, String> {
+    let n = tiles.len();
+    if n < 2 {
+        return Ok(MismatchResult {
+            eps: 0.0,
+            se_eps: 0.0,
+            equalized: false,
+        });
+    }
+
+    let mut sw = 0.0_f64;
+    let mut swx = 0.0_f64;
+    let mut swy = 0.0_f64;
+    let mut swxx = 0.0_f64;
+    let mut swxy = 0.0_f64;
+
+    for t in tiles {
+        let v_pred = (a * t.mu + b).max(1e-6);
+        // Var(mean(d)) = 2 * v_pred / N => weight proportional to 1 / v_pred.
+        let w = 1.0 / v_pred;
+        sw += w;
+        swx += w * t.mu;
+        swy += w * t.mean_d;
+        swxx += w * t.mu * t.mu;
+        swxy += w * t.mu * t.mean_d;
+    }
+
+    let det = sw * swxx - swx * swx;
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return Ok(MismatchResult {
+            eps: 0.0,
+            se_eps: 0.0,
+            equalized: false,
+        });
+    }
+    let eps = (sw * swxy - swx * swy) / det;
+    let c0 = (swxx * swy - swx * swxy) / det;
+
+    let mut rss_w = 0.0_f64;
+    for t in tiles {
+        let v_pred = (a * t.mu + b).max(1e-6);
+        let w = 1.0 / v_pred;
+        let r = t.mean_d - (eps * t.mu + c0);
+        rss_w += w * r * r;
+    }
+    let s2 = if n > 2 {
+        rss_w / (n - 2) as f64
+    } else {
+        2.0 / 4096.0
+    };
+    let se_eps = (s2 * sw / det).max(0.0).sqrt();
+
+    Ok(MismatchResult {
+        eps,
+        se_eps,
+        equalized: false,
+    })
+}
+
+/// Step 2 + Step 3 + Step 4: Clip check, noise fit (`v = a*mu + b`), and G1/G2 mismatch fit.
+fn fit_noise_and_mismatch<T: BayerSample>(
+    data: &[T],
+    width: usize,
+    height: usize,
+    layout: BayerLayout,
+    black_bayer: [f64; 4],
+    white_bayer: [f64; 4],
+    params: &FocusParams,
+) -> Result<(NoiseFitResult, MismatchResult, Vec<TileStat>), String> {
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let tile_cells = params.tile_cells;
+    let tiles_x = half_w / tile_cells;
+    let tiles_y = half_h / tile_cells;
+    if tiles_x == 0 || tiles_y == 0 {
+        return Err("noise model failed".to_string());
+    }
+
+    let (g1x, g1y) = layout.g1;
+    let (g2x, g2y) = layout.g2;
+    let black_g1 = black_bayer[g1y * 2 + g1x];
+    let black_g2 = black_bayer[g2y * 2 + g2x];
+    let pre_thresh = [
+        white_bayer[0] - params.pre_fit_clip_margin,
+        white_bayer[1] - params.pre_fit_clip_margin,
+        white_bayer[2] - params.pre_fit_clip_margin,
+        white_bayer[3] - params.pre_fit_clip_margin,
+    ];
+    let n_cells = tile_cells * tile_cells;
+
+    let compute_tile = |tile_idx: usize| -> Option<TileStat> {
+        let tx = tile_idx % tiles_x;
+        let ty = tile_idx / tiles_x;
+        let hx0 = tx * tile_cells;
+        let hy0 = ty * tile_cells;
+        let hx1 = hx0 + tile_cells;
+        let hy1 = hy0 + tile_cells;
+
+        let mut d_vals = Vec::with_capacity(n_cells);
+        let mut h_vals = Vec::with_capacity(n_cells);
+        let mut sum_mu = 0.0_f64;
+
+        for hy in hy0..hy1 {
+            let y0 = hy * 2;
+            let row0 = &data[y0 * width..(y0 + 1) * width];
+            let row1 = &data[(y0 + 1) * width..(y0 + 2) * width];
+            for hx in hx0..hx1 {
+                let x0 = hx * 2;
+                let s00 = row0[x0].to_f32() as f64;
+                let s01 = row0[x0 + 1].to_f32() as f64;
+                let s10 = row1[x0].to_f32() as f64;
+                let s11 = row1[x0 + 1].to_f32() as f64;
+                if s00 >= pre_thresh[0]
+                    || s01 >= pre_thresh[1]
+                    || s10 >= pre_thresh[2]
+                    || s11 >= pre_thresh[3]
+                {
+                    return None;
+                }
+
+                let rows = [row0, row1];
+                let g1 = rows[g1y][x0 + g1x].to_f32() as f64 - black_g1;
+                let g2 = rows[g2y][x0 + g2x].to_f32() as f64 - black_g2;
+                let d = g1 - g2;
+                let h = 0.5 * (g1 + g2);
+                d_vals.push(d);
+                h_vals.push(h);
+                sum_mu += h;
+            }
+        }
+
+        let mu = sum_mu / n_cells as f64;
+        let mut var_h = 0.0_f64;
+        for &h in &h_vals {
+            let dh = h - mu;
+            var_h += dh * dh;
+        }
+        let std_h = (var_h / (n_cells - 1) as f64).sqrt();
+
+        // Iterative 4-sigma clipping on d (3 iterations).
+        let mut active = vec![true; n_cells];
+        for _ in 0..3 {
+            let mut cnt = 0usize;
+            let mut sum = 0.0_f64;
+            for (i, &is_act) in active.iter().enumerate() {
+                if is_act {
+                    sum += d_vals[i];
+                    cnt += 1;
+                }
+            }
+            if cnt < 16 {
+                return None;
+            }
+            let mean = sum / cnt as f64;
+            let mut ss = 0.0_f64;
+            for (i, &is_act) in active.iter().enumerate() {
+                if is_act {
+                    let dd = d_vals[i] - mean;
+                    ss += dd * dd;
+                }
+            }
+            let thresh = 4.0 * (ss / (cnt - 1) as f64).sqrt();
+            if !thresh.is_finite() || thresh <= 0.0 {
+                return None;
+            }
+            for (i, is_act) in active.iter_mut().enumerate() {
+                if *is_act && (d_vals[i] - mean).abs() > thresh {
+                    *is_act = false;
+                }
+            }
+        }
+
+        let mut cnt = 0usize;
+        let mut sum_d = 0.0_f64;
+        for (i, &is_act) in active.iter().enumerate() {
+            if is_act {
+                sum_d += d_vals[i];
+                cnt += 1;
+            }
+        }
+        if cnt < 16 {
+            return None;
+        }
+        let mean_d_clipped = sum_d / cnt as f64;
+        let mut ss_d = 0.0_f64;
+        for (i, &is_act) in active.iter().enumerate() {
+            if is_act {
+                let dd = d_vals[i] - mean_d_clipped;
+                ss_d += dd * dd;
+            }
+        }
+        // v = 0.5 * Var(d) because Var(G1 - G2) = 2 * Var(G).
+        let v = 0.5 * (ss_d / (cnt - 1) as f64);
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+
+        let mean_d_all = d_vals.iter().sum::<f64>() / n_cells as f64;
+
+        // Lag-1 autocorrelation of d along x.
+        let mut num = 0.0_f64;
+        let mut den_x = 0.0_f64;
+        let mut den_y = 0.0_f64;
+        for row in 0..tile_cells {
+            let base = row * tile_cells;
+            for col in 0..(tile_cells - 1) {
+                let a_val = d_vals[base + col] - mean_d_all;
+                let b_val = d_vals[base + col + 1] - mean_d_all;
+                num += a_val * b_val;
+                den_x += a_val * a_val;
+                den_y += b_val * b_val;
+            }
+        }
+        let r1 = if den_x > 0.0 && den_y > 0.0 {
+            num / (den_x * den_y).sqrt()
+        } else {
+            1.0
+        };
+
+        // Flat tile iff std((G1+G2)/2) < 1.15 * sqrt(v/2) AND |lag-1 autocorr| < 0.05.
+        let is_flat = std_h < 1.15 * (v * 0.5).sqrt() && r1.abs() < 0.05;
+
+        Some(TileStat {
+            mu,
+            v,
+            mean_d: mean_d_all,
+            is_flat,
+            bin: brightness_bin(mu),
+            hx0,
+            hy0,
+            hx1,
+            hy1,
+        })
+    };
+
+    let unclipped_tiles: Vec<TileStat> = if params.parallel_inner {
+        (0..(tiles_x * tiles_y))
+            .into_par_iter()
+            .filter_map(compute_tile)
+            .collect()
+    } else {
+        (0..(tiles_x * tiles_y)).filter_map(compute_tile).collect()
+    };
+
+    let flat_tiles: Vec<&TileStat> = unclipped_tiles.iter().filter(|t| t.is_flat).collect();
+    let flat_bins: BTreeSet<i32> = flat_tiles.iter().map(|t| t.bin).collect();
+
+    let default_s2 = 2.0 / (n_cells - 1) as f64;
+    if flat_tiles.len() >= 8 && flat_bins.len() >= 2 {
+        let pts: Vec<(f64, f64)> = flat_tiles.iter().map(|t| (t.mu, t.v)).collect();
+        let (a, b, se_a, se_b) = fit_wls_huber(&pts, default_s2)?;
+        let mut mismatch = fit_mismatch_wls(&flat_tiles, a, b)?;
+        mismatch.equalized = mismatch.eps.abs() > 3.0 * mismatch.se_eps || params.force_equalize;
+        let fit = NoiseFitResult {
+            kind: NoiseFitKind::Flat,
+            a,
+            b,
+            se_a,
+            se_b,
+            n_tiles: flat_tiles.len(),
+            n_bins: flat_bins.len(),
+        };
+        return Ok((fit, mismatch, unclipped_tiles));
+    }
+
+    // Fallback "envelope": bin all unclipped tiles by log2(mu); in bins with >= 10 tiles, take 10th percentile of v.
+    let mut bins: BTreeMap<i32, Vec<&TileStat>> = BTreeMap::new();
+    for t in &unclipped_tiles {
+        bins.entry(t.bin).or_default().push(t);
+    }
+
+    let mut env_pts = Vec::new();
+    let mut env_tiles = Vec::new();
+    for (_bin, mut group) in bins {
+        if group.len() < 10 {
+            continue;
+        }
+        group.sort_unstable_by(|x, y| x.v.total_cmp(&y.v));
+        let vs: Vec<f64> = group.iter().map(|t| t.v).collect();
+        let v_p10 = quantile_sorted(&vs, 0.10);
+        // Representative mu from the lowest-20% variance tiles in the bin.
+        let low_k = ((group.len() as f64) * 0.20).ceil().max(2.0) as usize;
+        let low_k = low_k.min(group.len());
+        let mu_rep = group[..low_k].iter().map(|t| t.mu).sum::<f64>() / low_k as f64;
+        env_pts.push((mu_rep, v_p10));
+        env_tiles.extend_from_slice(&group[..low_k]);
+    }
+
+    if env_pts.len() < 2 {
+        return Err("noise model failed".to_string());
+    }
+
+    let (a, b, se_a, se_b) = fit_wls_huber(&env_pts, default_s2)?;
+    let mut mismatch = fit_mismatch_wls(&env_tiles, a, b)?;
+    mismatch.equalized = mismatch.eps.abs() > 3.0 * mismatch.se_eps || params.force_equalize;
+    let fit = NoiseFitResult {
+        kind: NoiseFitKind::Envelope,
+        a,
+        b,
+        se_a,
+        se_b,
+        n_tiles: env_pts.len(),
+        n_bins: env_pts.len(),
+    };
+    Ok((fit, mismatch, unclipped_tiles))
+}
+
+/// Count 8-connected edge clumps touching each cell (`32x32` half-res) and return textured flags.
+pub fn count_clumps_per_cell(
+    e_c: &[f64],
+    dilated_clip: &[bool],
+    half_w: usize,
+    half_h: usize,
+    cell_size: usize,
+    thresh: f64,
+) -> (Vec<bool>, Vec<u32>) {
+    let n_px = half_w * half_h;
+    let mut edge = vec![false; n_px];
+    for i in 0..n_px {
+        if !dilated_clip[i] && e_c[i] > thresh {
+            edge[i] = true;
+        }
+    }
+
+    let grid_w = half_w.div_ceil(cell_size);
+    let grid_h = half_h.div_ceil(cell_size);
+    let n_cells = grid_w * grid_h;
+    let mut clumps_per_cell = vec![0u32; n_cells];
+    let mut cell_last_clump = vec![0u32; n_cells];
+    let mut visited = vec![false; n_px];
+    let mut queue = VecDeque::new();
+    let mut clump_id = 0u32;
+
+    for sy in 0..half_h {
+        for sx in 0..half_w {
+            let start = sy * half_w + sx;
+            if !edge[start] || visited[start] {
+                continue;
+            }
+            clump_id += 1;
+            visited[start] = true;
+            queue.push_back((sx, sy));
+
+            while let Some((x, y)) = queue.pop_front() {
+                let c_idx = (y / cell_size) * grid_w + (x / cell_size);
+                if cell_last_clump[c_idx] != clump_id {
+                    cell_last_clump[c_idx] = clump_id;
+                    clumps_per_cell[c_idx] += 1;
+                }
+
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(half_h - 1);
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(half_w - 1);
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        let n_idx = ny * half_w + nx;
+                        if edge[n_idx] && !visited[n_idx] {
+                            visited[n_idx] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (edge, clumps_per_cell)
+}
+
+/// Run Steps 1-5 up to `E_c` and `dilated_clip` for fast T2 `(k, n_min)` threshold sweeping.
+pub fn compute_gate_sweep_data<T: BayerSample>(
+    data: &[T],
+    width: usize,
+    height: usize,
+    layout: BayerLayout,
+    black_bayer: [f64; 4],
+    white_bayer: [f64; 4],
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+) -> Result<GateSweepData, String> {
+    layout.validate()?;
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let (noise_fit, mismatch, _) =
+        fit_noise_and_mismatch(data, width, height, layout, black_bayer, white_bayer, params)?;
+
+    let (g1x, g1y) = layout.g1;
+    let (g2x, g2y) = layout.g2;
+    let black_g1 = black_bayer[g1y * 2 + g1x];
+    let black_g2 = black_bayer[g2y * 2 + g2x];
+    let g2_scale = if mismatch.equalized {
+        1.0 + mismatch.eps
+    } else {
+        1.0
+    };
+
+    let post_thresh = [
+        white_bayer[0]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[0] - black_bayer[0]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+        white_bayer[1]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[1] - black_bayer[1]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+        white_bayer[2]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[2] - black_bayer[2]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+        white_bayer[3]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[3] - black_bayer[3]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+    ];
+
+    let mut raw_clip = vec![false; half_w * half_h];
+    let mut anscombe_h = vec![0.0_f64; half_w * half_h];
+    let a_half = noise_fit.a.max(1e-6) * 0.5;
+    let b_half = noise_fit.b * 0.5;
+
+    for hy in 0..half_h {
+        let y0 = hy * 2;
+        let row0 = &data[y0 * width..(y0 + 1) * width];
+        let row1 = &data[(y0 + 1) * width..(y0 + 2) * width];
+        let rows = [row0, row1];
+        for hx in 0..half_w {
+            let x0 = hx * 2;
+            let idx = hy * half_w + hx;
+            let s00 = row0[x0].to_f32() as f64;
+            let s01 = row0[x0 + 1].to_f32() as f64;
+            let s10 = row1[x0].to_f32() as f64;
+            let s11 = row1[x0 + 1].to_f32() as f64;
+            raw_clip[idx] = s00 >= post_thresh[0]
+                || s01 >= post_thresh[1]
+                || s10 >= post_thresh[2]
+                || s11 >= post_thresh[3];
+
+            let g1 = rows[g1y][x0 + g1x].to_f32() as f64 - black_g1;
+            let g2 = (rows[g2y][x0 + g2x].to_f32() as f64 - black_g2) * g2_scale;
+            let h_lin = 0.5 * (g1 + g2);
+            // Generalized Anscombe transform on H_lin with a' = a/2, b' = b/2.
+            anscombe_h[idx] = (2.0 / a_half)
+                * (a_half * h_lin + 0.375 * a_half * a_half + b_half)
+                    .max(0.0)
+                    .sqrt();
+        }
+    }
+
+    let dilated_clip = dilate_mask(&raw_clip, half_w, half_h, params.r_max);
+    let e_c = compute_coarse_gradient_mag(
+        &anscombe_h,
+        half_w,
+        half_h,
+        params.gate_sigma,
+        params.parallel_inner,
+    );
+
+    Ok(GateSweepData {
+        half_w,
+        half_h,
+        grid_w: half_w.div_ceil(params.cell_size_half_res),
+        grid_h: half_h.div_ceil(params.cell_size_half_res),
+        e_c,
+        dilated_clip,
+        s_analytic: ref_stats.s_analytic,
+    })
+}
+
+/// Aggregate region statistics (Step 9) over any rectangular set of cells.
+pub fn region_stats(analysis: &FocusAnalysis, rect: CellRect, order: Order) -> RegionSummary {
+    let o = order.idx();
+    let x1 = rect.x.saturating_add(rect.w).min(analysis.grid_w);
+    let y1 = rect.y.saturating_add(rect.h).min(analysis.grid_h);
+
+    let mut var_sum = [0.0_f64; 3];
+    let mut p_sum = [0.0_f64; 3];
+    let mut s_g = 0.0_f64;
+    let mut n_r = 0usize;
+    let mut textured_cells = 0usize;
+    let mut clip_px = 0usize;
+    let mut total_px = 0usize;
+
+    for cy in rect.y.min(analysis.grid_h)..y1 {
+        for cx in rect.x.min(analysis.grid_w)..x1 {
+            let cell = &analysis.cells[cy * analysis.grid_w + cx];
+            total_px += cell.w_hr * cell.h_hr;
+            clip_px += cell.clip_px;
+            if cell.textured {
+                textured_cells += 1;
+            }
+            n_r += cell.n_r;
+            s_g += cell.s_g;
+            for k in 0..3 {
+                p_sum[k] += cell.bands[o][k].p;
+                var_sum[k] += cell.bands[o][k].var_sum;
+            }
+        }
+    }
+
+    let clipped_frac = if total_px > 0 {
+        clip_px as f64 / total_px as f64
+    } else {
+        0.0
+    };
+
+    // Recompute SE_k and z_k from summed cell P_k and var_sum_k (Step 9).
+    let mut p = [0.0_f64; 3];
+    let mut se = [0.0_f64; 3];
+    let mut z = [0.0_f64; 3];
+    for k in 0..3 {
+        p[k] = p_sum[k];
+        se[k] = var_sum[k].sqrt();
+        z[k] = if se[k] > 0.0 { p[k] / se[k] } else { 0.0 };
+    }
+
+    // Finest pair k in {0, 1} that is valid (z_{k+1} >= 3.0).
+    let selected_pair = if z[1] >= 3.0 {
+        Some(0)
+    } else if z[2] >= 3.0 {
+        Some(1)
+    } else {
+        None
+    };
+
+    match selected_pair {
+        None => RegionSummary {
+            pair: None,
+            state: RegionState::NoTexture,
+            ln_r: None,
+            se: None,
+            z_k: None,
+            z_k1: None,
+            textured_cells,
+            clipped_frac,
+            n_r,
+            s_g,
+        },
+        Some(k) => {
+            if z[k] >= 3.0 && p[k] > 0.0 && p[k + 1] > 0.0 {
+                let ln_r = (p[k] / p[k + 1]).ln();
+                let rel_k = se[k] / p[k];
+                let rel_k1 = se[k + 1] / p[k + 1];
+                let se_ln_r = (rel_k * rel_k + rel_k1 * rel_k1).sqrt();
+                RegionSummary {
+                    pair: Some(k),
+                    state: RegionState::Detected,
+                    ln_r: Some(ln_r),
+                    se: Some(se_ln_r),
+                    z_k: Some(z[k]),
+                    z_k1: Some(z[k + 1]),
+                    textured_cells,
+                    clipped_frac,
+                    n_r,
+                    s_g,
+                }
+            } else {
+                RegionSummary {
+                    pair: Some(k),
+                    state: RegionState::NotDetected,
+                    ln_r: None,
+                    se: None,
+                    z_k: Some(z[k]),
+                    z_k1: Some(z[k + 1]),
+                    textured_cells,
+                    clipped_frac,
+                    n_r,
+                    s_g,
+                }
+            }
+        }
+    }
+}
+
+/// Compute AF cell rect (overlapping cells + 1-cell margin) and sensor rect `(x0, y0, x1, y1)`.
+fn compute_af_rects(
+    af_box: Option<AfBox>,
+    crop_area: Option<(usize, usize, usize, usize)>,
+    width: usize,
+    height: usize,
+    grid_w: usize,
+    grid_h: usize,
+    cell_sensor_px: usize,
+) -> (Option<(f64, f64, f64, f64)>, Option<CellRect>) {
+    let Some(ab) = af_box else {
+        return (None, None);
+    };
+    if !ab.cx.is_finite()
+        || !ab.cy.is_finite()
+        || !ab.w.is_finite()
+        || !ab.h.is_finite()
+        || ab.w <= 0.0
+        || ab.h <= 0.0
+    {
+        return (None, None);
+    }
+
+    let (crop_x, crop_y) = crop_area.map(|(x, y, _, _)| (x as f64, y as f64)).unwrap_or((0.0, 0.0));
+    let x0 = (ab.cx - 0.5 * ab.w + crop_x).clamp(0.0, width as f64);
+    let y0 = (ab.cy - 0.5 * ab.h + crop_y).clamp(0.0, height as f64);
+    let x1 = (ab.cx + 0.5 * ab.w + crop_x).clamp(0.0, width as f64);
+    let y1 = (ab.cy + 0.5 * ab.h + crop_y).clamp(0.0, height as f64);
+    if x1 <= x0 || y1 <= y0 {
+        return (None, None);
+    }
+
+    let cx0 = (x0.floor() as usize / cell_sensor_px).min(grid_w.saturating_sub(1));
+    let cy0 = (y0.floor() as usize / cell_sensor_px).min(grid_h.saturating_sub(1));
+    let cx1 = (((x1.ceil() as usize).saturating_sub(1)) / cell_sensor_px).min(grid_w.saturating_sub(1));
+    let cy1 = (((y1.ceil() as usize).saturating_sub(1)) / cell_sensor_px).min(grid_h.saturating_sub(1));
+
+    let overlap = CellRect::new(cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
+    let with_margin = overlap.expand(1, grid_w, grid_h);
+    (Some((x0, y0, x1, y1)), Some(with_margin))
+}
+
+/// Step 10: AF aggregate + AF p75 over cells overlapping AF box (+1-cell margin).
+fn compute_af_summary(
+    cells: &[CellData],
+    grid_w: usize,
+    grid_h: usize,
+    noise_a: f64,
+    noise_b: f64,
+    n_k: &[[f64; 3]; 2],
+    af_cell_rect: Option<CellRect>,
+    order: Order,
+) -> AfSummary {
+    let Some(rect) = af_cell_rect else {
+        return AfSummary {
+            aggregate: RegionSummary {
+                pair: None,
+                state: RegionState::NoTexture,
+                ln_r: None,
+                se: None,
+                z_k: None,
+                z_k1: None,
+                textured_cells: 0,
+                clipped_frac: 0.0,
+                n_r: 0,
+                s_g: 0.0,
+            },
+            p75_ln_r: None,
+            p75_state: RegionState::NoTexture,
+            detected_frac: 0.0,
+            n_valid_cells: 0,
+            af_cell_rect: None,
+        };
+    };
+
+    let o = order.idx();
+    let x1 = rect.x.saturating_add(rect.w).min(grid_w);
+    let y1 = rect.y.saturating_add(rect.h).min(grid_h);
+
+    let mut s_g = 0.0_f64;
+    let mut n_r = 0usize;
+    let mut textured_cells = 0usize;
+    let mut clip_px = 0usize;
+    let mut total_px = 0usize;
+    let mut s_e = [0.0_f64; 3];
+    let mut var_sum = [0.0_f64; 3];
+
+    for cy in rect.y.min(grid_h)..y1 {
+        for cx in rect.x.min(grid_w)..x1 {
+            let c = &cells[cy * grid_w + cx];
+            total_px += c.w_hr * c.h_hr;
+            clip_px += c.clip_px;
+            if c.textured {
+                textured_cells += 1;
+            }
+            n_r += c.n_r;
+            s_g += c.s_g;
+            for k in 0..3 {
+                s_e[k] += c.bands[o][k].s_e;
+                var_sum[k] += c.bands[o][k].var_sum;
+            }
+        }
+    }
+
+    let clipped_frac = if total_px > 0 {
+        clip_px as f64 / total_px as f64
+    } else {
+        0.0
+    };
+
+    let mut p = [0.0_f64; 3];
+    let mut se = [0.0_f64; 3];
+    let mut z = [0.0_f64; 3];
+    for k in 0..3 {
+        let scale = if k == 0 { 1.0 } else { 0.5 };
+        let noise_exp = n_k[o][k] * scale * (noise_a * s_g + noise_b * n_r as f64);
+        p[k] = s_e[k] - noise_exp;
+        se[k] = var_sum[k].sqrt();
+        z[k] = if se[k] > 0.0 { p[k] / se[k] } else { 0.0 };
+    }
+
+    let selected_pair = if z[1] >= 3.0 {
+        Some(0)
+    } else if z[2] >= 3.0 {
+        Some(1)
+    } else {
+        None
+    };
+
+    let aggregate = match selected_pair {
+        None => RegionSummary {
+            pair: None,
+            state: RegionState::NoTexture,
+            ln_r: None,
+            se: None,
+            z_k: None,
+            z_k1: None,
+            textured_cells,
+            clipped_frac,
+            n_r,
+            s_g,
+        },
+        Some(k) => {
+            if z[k] >= 3.0 && p[k] > 0.0 && p[k + 1] > 0.0 {
+                let ln_r = (p[k] / p[k + 1]).ln();
+                let rk = se[k] / p[k];
+                let rk1 = se[k + 1] / p[k + 1];
+                RegionSummary {
+                    pair: Some(k),
+                    state: RegionState::Detected,
+                    ln_r: Some(ln_r),
+                    se: Some((rk * rk + rk1 * rk1).sqrt()),
+                    z_k: Some(z[k]),
+                    z_k1: Some(z[k + 1]),
+                    textured_cells,
+                    clipped_frac,
+                    n_r,
+                    s_g,
+                }
+            } else {
+                RegionSummary {
+                    pair: Some(k),
+                    state: RegionState::NotDetected,
+                    ln_r: None,
+                    se: None,
+                    z_k: Some(z[k]),
+                    z_k1: Some(z[k + 1]),
+                    textured_cells,
+                    clipped_frac,
+                    n_r,
+                    s_g,
+                }
+            }
+        }
+    };
+
+    // AF statistic 2 (p75): per-cell lnR on the AF pair k, over AF cells with z_{k+1} >= 3.
+    let Some(k) = aggregate.pair else {
+        return AfSummary {
+            aggregate,
+            p75_ln_r: None,
+            p75_state: RegionState::NoTexture,
+            detected_frac: 0.0,
+            n_valid_cells: 0,
+            af_cell_rect: Some(rect),
+        };
+    };
+
+    let mut n_not_detected = 0usize;
+    let mut detected_vals = Vec::new();
+    for cy in rect.y.min(grid_h)..y1 {
+        for cx in rect.x.min(grid_w)..x1 {
+            let r = &cells[cy * grid_w + cx].ratios[o][k];
+            if r.valid {
+                if let Some(ln_r) = r.ln_r {
+                    detected_vals.push(ln_r);
+                } else {
+                    n_not_detected += 1;
+                }
+            }
+        }
+    }
+
+    let n_valid = n_not_detected + detected_vals.len();
+    if n_valid == 0 {
+        return AfSummary {
+            aggregate,
+            p75_ln_r: None,
+            p75_state: RegionState::NoTexture,
+            detected_frac: 0.0,
+            n_valid_cells: 0,
+            af_cell_rect: Some(rect),
+        };
+    }
+
+    detected_vals.sort_unstable_by(f64::total_cmp);
+    let detected_frac = detected_vals.len() as f64 / n_valid as f64;
+    let idx = 0.75 * (n_valid - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+
+    let (p75_ln_r, p75_state) = if lo < n_not_detected {
+        (None, RegionState::NotDetected)
+    } else {
+        let frac = idx - lo as f64;
+        let v_lo = detected_vals[lo - n_not_detected];
+        let v_hi = detected_vals[hi - n_not_detected];
+        (Some(v_lo * (1.0 - frac) + v_hi * frac), RegionState::Detected)
+    };
+
+    AfSummary {
+        aggregate,
+        p75_ln_r,
+        p75_state,
+        detected_frac,
+        n_valid_cells: n_valid,
+        af_cell_rect: Some(rect),
+    }
+}
+
+/// Step 11: Frame map and in-focus area for one derivative order.
+fn compute_frame_map(
+    cells: &[CellData],
+    width: usize,
+    height: usize,
+    af_sensor_rect: Option<(f64, f64, f64, f64)>,
+    params: &FocusParams,
+    order: Order,
+) -> FrameMapSummary {
+    let o = order.idx();
+    let n_cells = cells.len();
+
+    let valid_count = |k: usize| -> usize {
+        cells.iter().filter(|c| c.ratios[o][k].valid).count()
+    };
+
+    let frame_pair = if valid_count(0) >= params.frame_min_valid_cells {
+        Some(0)
+    } else if valid_count(1) >= params.frame_min_valid_cells {
+        Some(1)
+    } else {
+        None
+    };
+
+    let mut cell_in_focus = vec![false; n_cells];
+    let mut cell_frame_ln_r = vec![None; n_cells];
+    let mut cell_frame_se = vec![None; n_cells];
+    let mut cell_frame_state = vec![RegionState::NoTexture; n_cells];
+
+    let Some(kf) = frame_pair else {
+        return FrameMapSummary {
+            frame_pair: None,
+            peak_ln_r: None,
+            se_peak: None,
+            in_focus_cells: 0,
+            in_focus_bbox: None,
+            in_focus_centroid: None,
+            af_overlap: false,
+            cell_in_focus,
+            cell_frame_ln_r,
+            cell_frame_se,
+            cell_frame_state,
+        };
+    };
+
+    let mut val_items: Vec<(usize, f64, f64)> = Vec::new();
+    for (idx, c) in cells.iter().enumerate() {
+        let r = &c.ratios[o][kf];
+        if !r.valid {
+            cell_frame_state[idx] = RegionState::NoTexture;
+        } else if let (Some(ln_r), Some(se)) = (r.ln_r, r.se) {
+            cell_frame_state[idx] = RegionState::Detected;
+            cell_frame_ln_r[idx] = Some(ln_r);
+            cell_frame_se[idx] = Some(se);
+            val_items.push((idx, ln_r, se));
+        } else {
+            cell_frame_state[idx] = RegionState::NotDetected;
+        }
+    }
+
+    if val_items.is_empty() {
+        return FrameMapSummary {
+            frame_pair: Some(kf),
+            peak_ln_r: None,
+            se_peak: None,
+            in_focus_cells: 0,
+            in_focus_bbox: None,
+            in_focus_centroid: None,
+            af_overlap: false,
+            cell_in_focus,
+            cell_frame_ln_r,
+            cell_frame_se,
+            cell_frame_state,
+        };
+    }
+
+    let mut ln_r_sorted: Vec<f64> = val_items.iter().map(|&(_, v, _)| v).collect();
+    ln_r_sorted.sort_unstable_by(f64::total_cmp);
+    let peak_ln_r = quantile_sorted(&ln_r_sorted, 0.95);
+    let p90_thresh = quantile_sorted(&ln_r_sorted, 0.90);
+
+    let mut se_above_p90: Vec<f64> = val_items
+        .iter()
+        .filter(|&&(_, v, _)| v >= p90_thresh)
+        .map(|&(_, _, se)| se)
+        .collect();
+    se_above_p90.sort_unstable_by(f64::total_cmp);
+    let se_peak = quantile_sorted(&se_above_p90, 0.50);
+
+    let mut in_focus_count = 0usize;
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut sum_cx = 0.0_f64;
+    let mut sum_cy = 0.0_f64;
+    let mut af_overlap = false;
+
+    for &(idx, ln_r, se_cell) in &val_items {
+        // In-focus cell: lnR >= Peak - 2 * sqrt(SE_cell^2 + SE_peak^2).
+        let margin = 2.0 * (se_cell * se_cell + se_peak * se_peak).sqrt();
+        if ln_r >= peak_ln_r - margin {
+            cell_in_focus[idx] = true;
+            in_focus_count += 1;
+
+            let c = &cells[idx];
+            let x0 = c.x0;
+            let y0 = c.y0;
+            let x1 = (x0 + c.w_hr * 2).min(width);
+            let y1 = (y0 + c.h_hr * 2).min(height);
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            sum_cx += 0.5 * (x0 + x1) as f64;
+            sum_cy += 0.5 * (y0 + y1) as f64;
+
+            if let Some((ax0, ay0, ax1, ay1)) = af_sensor_rect {
+                if (x0 as f64) < ax1 && (x1 as f64) > ax0 && (y0 as f64) < ay1 && (y1 as f64) > ay0 {
+                    af_overlap = true;
+                }
+            }
+        }
+    }
+
+    let in_focus_bbox = if in_focus_count > 0 {
+        Some((min_x, min_y, max_x - min_x, max_y - min_y))
+    } else {
+        None
+    };
+    let in_focus_centroid = if in_focus_count > 0 {
+        Some((sum_cx / in_focus_count as f64, sum_cy / in_focus_count as f64))
+    } else {
+        None
+    };
+
+    FrameMapSummary {
+        frame_pair: Some(kf),
+        peak_ln_r: Some(peak_ln_r),
+        se_peak: Some(se_peak),
+        in_focus_cells: in_focus_count,
+        in_focus_bbox,
+        in_focus_centroid,
+        af_overlap,
+        cell_in_focus,
+        cell_frame_ln_r,
+        cell_frame_se,
+        cell_frame_state,
+    }
+}
+
+/// Run the full `focus_map` v1 pipeline on a single Bayer RAW image.
+pub fn analyze_image<T: BayerSample>(
+    data: &[T],
+    width: usize,
+    height: usize,
+    layout: BayerLayout,
+    black_bayer: [f64; 4],
+    white_bayer: [f64; 4],
+    crop_area: Option<(usize, usize, usize, usize)>,
+    af_box: Option<AfBox>,
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+) -> Result<FocusAnalysis, String> {
+    layout.validate()?;
+    if width < 128 || height < 128 {
+        return Err(format!(
+            "Image dimensions {width}x{height} too small (minimum 128x128)"
+        ));
+    }
+    let required = width
+        .checked_mul(height)
+        .ok_or_else(|| "Image dimensions overflow buffer size".to_string())?;
+    if data.len() < required {
+        return Err(format!(
+            "Bayer buffer too small: len {} < {} ({width}x{height})",
+            data.len(),
+            required
+        ));
+    }
+
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let cell_sz = params.cell_size_half_res;
+    let grid_w = half_w.div_ceil(cell_sz);
+    let grid_h = half_h.div_ceil(cell_sz);
+
+    // Steps 2 (pre-fit), 3 (noise fit), 4 (G1/G2 gain mismatch).
+    let (noise_fit, mismatch, unclipped_tiles) =
+        fit_noise_and_mismatch(data, width, height, layout, black_bayer, white_bayer, params)?;
+
+    let (g1x, g1y) = layout.g1;
+    let (g2x, g2y) = layout.g2;
+    let black_g1 = black_bayer[g1y * 2 + g1x];
+    let black_g2 = black_bayer[g2y * 2 + g2x];
+    let g2_scale = if mismatch.equalized {
+        1.0 + mismatch.eps
+    } else {
+        1.0
+    };
+
+    // Post-fit clip thresholds: white - 3 * sqrt(a * (white - black) + b).
+    let post_thresh = [
+        white_bayer[0]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[0] - black_bayer[0]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+        white_bayer[1]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[1] - black_bayer[1]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+        white_bayer[2]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[2] - black_bayer[2]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+        white_bayer[3]
+            - params.clip_margin_sigma
+                * (noise_fit.a * (white_bayer[3] - black_bayer[3]).max(0.0) + noise_fit.b.max(0.0))
+                    .sqrt(),
+    ];
+
+    let n_hr = half_w * half_h;
+    let mut raw_clip = vec![false; n_hr];
+    let mut h_lin = vec![0.0_f64; n_hr];
+    let mut anscombe_h = vec![0.0_f64; n_hr];
+    let a_half = noise_fit.a.max(1e-6) * 0.5;
+    let b_half = noise_fit.b * 0.5;
+
+    for hy in 0..half_h {
+        let y0 = hy * 2;
+        let row0 = &data[y0 * width..(y0 + 1) * width];
+        let row1 = &data[(y0 + 1) * width..(y0 + 2) * width];
+        let rows = [row0, row1];
+        for hx in 0..half_w {
+            let x0 = hx * 2;
+            let idx = hy * half_w + hx;
+            let s00 = row0[x0].to_f32() as f64;
+            let s01 = row0[x0 + 1].to_f32() as f64;
+            let s10 = row1[x0].to_f32() as f64;
+            let s11 = row1[x0 + 1].to_f32() as f64;
+            raw_clip[idx] = s00 >= post_thresh[0]
+                || s01 >= post_thresh[1]
+                || s10 >= post_thresh[2]
+                || s11 >= post_thresh[3];
+
+            let g1 = rows[g1y][x0 + g1x].to_f32() as f64 - black_g1;
+            let g2 = (rows[g2y][x0 + g2x].to_f32() as f64 - black_g2) * g2_scale;
+            let hl = 0.5 * (g1 + g2);
+            h_lin[idx] = hl;
+            // H = (2/a') * sqrt(max(a'*x + 3a'^2/8 + b', 0))
+            anscombe_h[idx] = (2.0 / a_half)
+                * (a_half * hl + 0.375 * a_half * a_half + b_half)
+                    .max(0.0)
+                    .sqrt();
+        }
+    }
+
+    let dilated_clip = dilate_mask(&raw_clip, half_w, half_h, params.r_max);
+
+    // Step 5: Gate (texture detector).
+    let e_c = compute_coarse_gradient_mag(
+        &anscombe_h,
+        half_w,
+        half_h,
+        params.gate_sigma,
+        params.parallel_inner,
+    );
+    drop(anscombe_h);
+
+    let mut flat_ec = Vec::new();
+    for t in &unclipped_tiles {
+        if !t.is_flat {
+            continue;
+        }
+        let y_start = t.hy0.max(params.r_max);
+        let y_end = t.hy1.min(half_h.saturating_sub(params.r_max));
+        let x_start = t.hx0.max(params.r_max);
+        let x_end = t.hx1.min(half_w.saturating_sub(params.r_max));
+        for hy in y_start..y_end {
+            for hx in x_start..x_end {
+                let idx = hy * half_w + hx;
+                if !dilated_clip[idx] {
+                    flat_ec.push(e_c[idx]);
+                }
+            }
+        }
+    }
+
+    let (s_emp, s_ratio, noise_model_suspect) = if flat_ec.is_empty() {
+        (None, None, true)
+    } else {
+        flat_ec.sort_unstable_by(f64::total_cmp);
+        let se = quantile_sorted(&flat_ec, 0.25) / RAYLEIGH_P25_DIVISOR;
+        let sr = se / ref_stats.s_analytic;
+        let suspect = !(0.9..=1.1).contains(&sr);
+        (Some(se), Some(sr), suspect)
+    };
+
+    let gate = GateResult {
+        s_emp,
+        s_analytic: ref_stats.s_analytic,
+        s_ratio,
+        noise_model_suspect,
+    };
+
+    let edge_thresh = params.gate_k * ref_stats.s_analytic;
+    let (edge_mask, clumps_per_cell) =
+        count_clumps_per_cell(&e_c, &dilated_clip, half_w, half_h, cell_sz, edge_thresh);
+    drop(e_c);
+
+    let dilated_edge = dilate_mask(&edge_mask, half_w, half_h, params.gate_dilate_r);
+    drop(edge_mask);
+    let mut region_r = vec![false; n_hr];
+    for i in 0..n_hr {
+        region_r[i] = dilated_edge[i] && !dilated_clip[i];
+    }
+    drop(dilated_edge);
+
+    // Step 6: Bands (linear equalized data).
+    let (b0_l, b0_g) = compute_b0_energies(
+        data,
+        width,
+        height,
+        layout,
+        black_g1,
+        black_g2,
+        g2_scale,
+        params.parallel_inner,
+    );
+    let b1_l = compute_log_energy(&h_lin, half_w, half_h, params.b1_sigma, params.parallel_inner);
+    let b2_l = compute_log_energy(&h_lin, half_w, half_h, params.b2_sigma, params.parallel_inner);
+    let b1_g = compute_grad_energy(&h_lin, half_w, half_h, params.b1_sigma, params.parallel_inner);
+    let b2_g = compute_grad_energy(&h_lin, half_w, half_h, params.b2_sigma, params.parallel_inner);
+
+    // Step 7 & 8: Per-cell sums and band-pair ratios.
+    let n_k = &ref_stats.n_k;
+    let c_k = &ref_stats.c_k;
+    let a = noise_fit.a;
+    let b = noise_fit.b;
+
+    let build_cell = |cell_idx: usize| -> CellData {
+        let cx = cell_idx % grid_w;
+        let cy = cell_idx / grid_w;
+        let hx0 = cx * cell_sz;
+        let hy0 = cy * cell_sz;
+        let hx1 = (hx0 + cell_sz).min(half_w);
+        let hy1 = (hy0 + cell_sz).min(half_h);
+        let w_hr = hx1 - hx0;
+        let h_hr = hy1 - hy0;
+
+        let clumps = clumps_per_cell[cell_idx];
+        let textured = clumps >= params.gate_n_min;
+        let mut clip_px = 0usize;
+        let mut n_r = 0usize;
+        let mut s_g = 0.0_f64;
+
+        let mut s_e = [[0.0_f64; 3]; 2];
+        let mut raw_var_sum = [[0.0_f64; 3]; 2];
+
+        for hy in hy0..hy1 {
+            let row_off = hy * half_w;
+            for hx in hx0..hx1 {
+                let p = row_off + hx;
+                if dilated_clip[p] {
+                    clip_px += 1;
+                    continue;
+                }
+                if !region_r[p] {
+                    continue;
+                }
+                n_r += 1;
+                let g_p = h_lin[p];
+                s_g += g_p;
+
+                // Local green variance v0_p = max(a*g_p + b, 1e-6); halved for B1/B2 on H_lin.
+                let v0_p = (a * g_p + b).max(1e-6);
+                let v12_p = 0.5 * v0_p;
+
+                let e_vals = [
+                    [b0_l[p], b1_l[p], b2_l[p]],
+                    [b0_g[p], b1_g[p], b2_g[p]],
+                ];
+
+                for o in 0..2 {
+                    for k in 0..3 {
+                        let e_p = e_vals[o][k];
+                        let nk = n_k[o][k];
+                        let vp = if k == 0 { v0_p } else { v12_p };
+                        let nv = nk * vp;
+                        s_e[o][k] += e_p;
+                        // Independent-pixel variance term: 2*(n_k*v_p)^2 + 4*max(e_p - n_k*v_p, 0)*n_k*v_p.
+                        raw_var_sum[o][k] += 2.0 * nv * nv + 4.0 * (e_p - nv).max(0.0) * nv;
+                    }
+                }
+            }
+        }
+
+        let mut bands = [[BandCellStats::default(); 3]; 2];
+        let mut ratios = [[RatioStats::default(); 2]; 2];
+
+        for o in 0..2 {
+            for k in 0..3 {
+                let scale = if k == 0 { 1.0 } else { 0.5 };
+                let noise_exp = n_k[o][k] * scale * (a * s_g + b * n_r as f64);
+                let p_k = s_e[o][k] - noise_exp;
+                let vsum = c_k[o][k] * raw_var_sum[o][k];
+                let se_k = vsum.sqrt();
+                let z_k = if se_k > 0.0 { p_k / se_k } else { 0.0 };
+                bands[o][k] = BandCellStats {
+                    s_e: s_e[o][k],
+                    p: p_k,
+                    var_sum: vsum,
+                    se: se_k,
+                    z: z_k,
+                };
+            }
+
+            for k in 0..2 {
+                let valid = bands[o][k + 1].z >= params.z_thresh;
+                let detected = valid && bands[o][k].z >= params.z_thresh;
+                let (ln_r, se) = if detected && bands[o][k].p > 0.0 && bands[o][k + 1].p > 0.0 {
+                    let lr = (bands[o][k].p / bands[o][k + 1].p).ln();
+                    let rk = bands[o][k].se / bands[o][k].p;
+                    let rk1 = bands[o][k + 1].se / bands[o][k + 1].p;
+                    (Some(lr), Some((rk * rk + rk1 * rk1).sqrt()))
+                } else {
+                    (None, None)
+                };
+                ratios[o][k] = RatioStats {
+                    valid,
+                    detected,
+                    ln_r,
+                    se,
+                };
+            }
+        }
+
+        CellData {
+            cx,
+            cy,
+            x0: hx0 * 2,
+            y0: hy0 * 2,
+            w_hr,
+            h_hr,
+            textured,
+            clumps,
+            clip_px,
+            n_r,
+            s_g,
+            bands,
+            ratios,
+        }
+    };
+
+    let n_cells = grid_w * grid_h;
+    let cells: Vec<CellData> = if params.parallel_inner {
+        (0..n_cells).into_par_iter().map(build_cell).collect()
+    } else {
+        (0..n_cells).map(build_cell).collect()
+    };
+
+    let (af_sensor_rect, af_cell_rect) = compute_af_rects(
+        af_box,
+        crop_area,
+        width,
+        height,
+        grid_w,
+        grid_h,
+        cell_sz * 2,
+    );
+
+    let af_l = compute_af_summary(&cells, grid_w, grid_h, a, b, n_k, af_cell_rect, Order::L);
+    let af_g = compute_af_summary(&cells, grid_w, grid_h, a, b, n_k, af_cell_rect, Order::G);
+
+    let frame_l = compute_frame_map(&cells, width, height, af_sensor_rect, params, Order::L);
+    let frame_g = compute_frame_map(&cells, width, height, af_sensor_rect, params, Order::G);
+
+    Ok(FocusAnalysis {
+        width,
+        height,
+        half_w,
+        half_h,
+        grid_w,
+        grid_h,
+        noise_fit,
+        mismatch,
+        gate,
+        cells,
+        af: [af_l, af_g],
+        frame: [frame_l, frame_g],
+    })
+}
+
+/// Assign tie-group IDs (`1, 2, ...` in descending rank order) to `(lnR, SE)` items.
+///
+/// Two items differ iff `|lnR_i - lnR_j| >= 3 * sqrt(SE_i^2 + SE_j^2)`.
+/// Items linked by ties form connected components numbered by their highest rank.
+pub fn assign_tie_groups(items: &[(f64, f64)]) -> Vec<usize> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| items[j].0.total_cmp(&items[i].0));
+
+    let mut group_id = vec![0usize; n];
+    let mut current_group = 0usize;
+    let mut queue = VecDeque::new();
+
+    for &start in &order {
+        if group_id[start] != 0 {
+            continue;
+        }
+        current_group += 1;
+        group_id[start] = current_group;
+        queue.push_back(start);
+
+        while let Some(u) = queue.pop_front() {
+            let (lu, su) = items[u];
+            for &v in &order {
+                if group_id[v] != 0 {
+                    continue;
+                }
+                let (lv, sv) = items[v];
+                let thresh = 3.0 * (su * su + sv * sv).sqrt();
+                if (lu - lv).abs() < thresh {
+                    group_id[v] = current_group;
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    group_id
+}
+
+/// Step 12: Multi-file comparison on common pair `k_c` for one derivative order.
+pub fn compare_files(analyses: &[Option<&FocusAnalysis>], order: Order) -> MultiFileComparison {
+    let o = order.idx();
+    let valid_analyses: Vec<(usize, &FocusAnalysis)> = analyses
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.map(|an| (i, an)))
+        .collect();
+
+    if valid_analyses.is_empty() {
+        return MultiFileComparison {
+            common_pair: None,
+            entries: vec![None; analyses.len()],
+        };
+    }
+
+    let is_common = |k: usize| -> bool {
+        valid_analyses.iter().all(|&(_, an)| {
+            let Some(rect) = an.af[o].af_cell_rect else {
+                return false;
+            };
+            let x1 = rect.x.saturating_add(rect.w).min(an.grid_w);
+            let y1 = rect.y.saturating_add(rect.h).min(an.grid_h);
+            let mut p1 = 0.0_f64;
+            let mut var1 = 0.0_f64;
+            for cy in rect.y.min(an.grid_h)..y1 {
+                for cx in rect.x.min(an.grid_w)..x1 {
+                    let c = &an.cells[cy * an.grid_w + cx];
+                    p1 += c.bands[o][k + 1].p;
+                    var1 += c.bands[o][k + 1].var_sum;
+                }
+            }
+            let se1 = var1.sqrt();
+            se1 > 0.0 && (p1 / se1) >= 3.0
+        })
+    };
+
+    let common_pair = if is_common(0) {
+        Some(0)
+    } else if is_common(1) {
+        Some(1)
+    } else {
+        None
+    };
+
+    let Some(kc) = common_pair else {
+        return MultiFileComparison {
+            common_pair: None,
+            entries: vec![None; analyses.len()],
+        };
+    };
+
+    let mut entries: Vec<Option<FileComparisonEntry>> = vec![None; analyses.len()];
+    let mut detected_list: Vec<(usize, f64, f64)> = Vec::new();
+    let mut not_detected_indices: Vec<usize> = Vec::new();
+
+    for &(file_idx, an) in &valid_analyses {
+        let Some(rect) = an.af[o].af_cell_rect else {
+            continue;
+        };
+        let x1 = rect.x.saturating_add(rect.w).min(an.grid_w);
+        let y1 = rect.y.saturating_add(rect.h).min(an.grid_h);
+
+        let mut p0 = 0.0_f64;
+        let mut p1 = 0.0_f64;
+        let mut var0 = 0.0_f64;
+        let mut var1 = 0.0_f64;
+
+        let mut n_nd = 0usize;
+        let mut det_vals = Vec::new();
+
+        for cy in rect.y.min(an.grid_h)..y1 {
+            for cx in rect.x.min(an.grid_w)..x1 {
+                let c = &an.cells[cy * an.grid_w + cx];
+                p0 += c.bands[o][kc].p;
+                p1 += c.bands[o][kc + 1].p;
+                var0 += c.bands[o][kc].var_sum;
+                var1 += c.bands[o][kc + 1].var_sum;
+
+                let r = &c.ratios[o][kc];
+                if r.valid {
+                    if let Some(lr) = r.ln_r {
+                        det_vals.push(lr);
+                    } else {
+                        n_nd += 1;
+                    }
+                }
+            }
+        }
+
+        let se0 = var0.sqrt();
+        let se1 = var1.sqrt();
+        let z0 = if se0 > 0.0 { p0 / se0 } else { 0.0 };
+
+        let af_p75 = if n_nd + det_vals.len() == 0 {
+            None
+        } else {
+            det_vals.sort_unstable_by(f64::total_cmp);
+            let n_val = n_nd + det_vals.len();
+            let idx = 0.75 * (n_val - 1) as f64;
+            let lo = idx.floor() as usize;
+            let hi = idx.ceil() as usize;
+            if lo < n_nd {
+                None
+            } else {
+                let frac = idx - lo as f64;
+                Some(det_vals[lo - n_nd] * (1.0 - frac) + det_vals[hi - n_nd] * frac)
+            }
+        };
+
+        if z0 >= 3.0 && p0 > 0.0 && p1 > 0.0 {
+            let ln_r = (p0 / p1).ln();
+            let rk0 = se0 / p0;
+            let rk1 = se1 / p1;
+            let se_ln_r = (rk0 * rk0 + rk1 * rk1).sqrt();
+            detected_list.push((file_idx, ln_r, se_ln_r));
+            entries[file_idx] = Some(FileComparisonEntry {
+                af_ln_r: Some(ln_r),
+                af_se: Some(se_ln_r),
+                af_p75_ln_r: af_p75,
+                state: RegionState::Detected,
+                rank: None,
+                tie_group: None,
+            });
+        } else {
+            not_detected_indices.push(file_idx);
+            entries[file_idx] = Some(FileComparisonEntry {
+                af_ln_r: None,
+                af_se: None,
+                af_p75_ln_r: af_p75,
+                state: RegionState::NotDetected,
+                rank: None,
+                tie_group: None,
+            });
+        }
+    }
+
+    // Rank detected files descending by AF aggregate lnR.
+    detected_list.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let tie_items: Vec<(f64, f64)> = detected_list.iter().map(|&(_, l, s)| (l, s)).collect();
+    let tie_groups = assign_tie_groups(&tie_items);
+    let max_group = tie_groups.iter().copied().max().unwrap_or(0);
+
+    for (rank_idx, &(file_idx, _, _)) in detected_list.iter().enumerate() {
+        if let Some(ref mut e) = entries[file_idx] {
+            e.rank = Some(rank_idx + 1);
+            e.tie_group = Some(tie_groups[rank_idx]);
+        }
+    }
+
+    let base_rank = detected_list.len() + 1;
+    for file_idx in not_detected_indices {
+        if let Some(ref mut e) = entries[file_idx] {
+            e.rank = Some(base_rank);
+            e.tie_group = Some(max_group + 1);
+        }
+    }
+
+    MultiFileComparison {
+        common_pair: Some(kc),
+        entries,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::{
+        add_sensor_noise, blur_separable, generate_multilevel_flat, Iso, BLACK_LEVEL, HEIGHT,
+        MAX_DN, WIDTH,
+    };
+
+    #[test]
+    fn noise_gains_match_analytic_within_one_percent() {
+        let params = FocusParams::default();
+        let ref_stats = compute_reference_stats(&params).expect("ref stats");
+        for o in 0..2 {
+            for k in 0..3 {
+                let num = ref_stats.n_k[o][k];
+                let ana = ref_stats.n_k_analytic[o][k];
+                let rel_err = (num - ana).abs() / ana;
+                assert!(
+                    rel_err < 0.01,
+                    "Order {} B{}: numeric n_k={num:.6} vs analytic={ana:.6} (rel_err={rel_err:.4})",
+                    if o == 0 { "L" } else { "G" },
+                    k
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wls_noise_fit_recovers_a_and_b_for_both_isos() {
+        let params = FocusParams::default();
+        let layout = BayerLayout::rggb();
+        let black = [BLACK_LEVEL as f64; 4];
+        let white = [MAX_DN as f64; 4];
+
+        for (iso, seed) in [(Iso::Iso64, 11u64), (Iso::Iso500, 29u64)] {
+            let img = generate_multilevel_flat(iso, seed);
+            let (fit, _, _) =
+                fit_noise_and_mismatch(&img, WIDTH, HEIGHT, layout, black, white, &params)
+                    .expect("noise fit");
+            let a_true = iso.a() as f64;
+            let b_true = iso.b() as f64;
+            assert_eq!(fit.kind, NoiseFitKind::Flat);
+            assert!(
+                (fit.a - a_true).abs() / a_true < 0.05,
+                "{:?}: fitted a={:.4} vs true={a_true:.4}",
+                iso,
+                fit.a
+            );
+            assert!(
+                (fit.b - b_true).abs() <= 1.96 * fit.se_b,
+                "{:?}: b_true={b_true:.3} outside 95% CI [{:.3}, {:.3}] (b={:.3}, se_b={:.3})",
+                iso,
+                fit.b - 1.96 * fit.se_b,
+                fit.b + 1.96 * fit.se_b,
+                fit.b,
+                fit.se_b
+            );
+        }
+    }
+
+    #[test]
+    fn clip_mask_removes_dilated_neighborhood_from_sums() {
+        let params = FocusParams::default();
+        let ref_stats = compute_reference_stats(&params).expect("ref stats");
+        let layout = BayerLayout::rggb();
+        let black = [BLACK_LEVEL as f64; 4];
+        let white = [MAX_DN as f64; 4];
+
+        // Multi-level flat left 256 px, slanted-like step on right with one clipped Bayer cell.
+        let mut rad = vec![0.0_f32; WIDTH * HEIGHT];
+        for y in 0..HEIGHT {
+            let band = (y / 256).min(3);
+            let cal = crate::synth::CALIB_LEVELS[band];
+            for x in 0..256 {
+                rad[y * WIDTH + x] = cal;
+            }
+            for x in 672..WIDTH {
+                rad[y * WIDTH + x] = 4800.0;
+            }
+        }
+        let mut img = add_sensor_noise(&rad, Iso::Iso64, 7);
+        // Place one clipped sample in cell (cx=10, cy=8) => sensor (672, 544) (inside edge!).
+        let clip_x = 672usize;
+        let clip_y = 544usize;
+        img[clip_y * WIDTH + clip_x] = MAX_DN as u16;
+
+        let analysis = analyze_image(
+            &img,
+            WIDTH,
+            HEIGHT,
+            layout,
+            black,
+            white,
+            None,
+            None,
+            &ref_stats,
+            &params,
+        )
+        .expect("analysis");
+
+        // Cell (cx=10, cy=8) starts at sensor (640, 512), half-res (320, 256).
+        // Clipped pixel at half-res (336, 272) dilated by r_max=6 covers 13x13 = 169 px inside this cell!
+        let cell = &analysis.cells[8 * analysis.grid_w + 10];
+        assert_eq!(cell.clip_px, 169);
+        assert!(cell.n_r <= 32 * 32 - 169);
+    }
+
+    #[test]
+    fn ratio_monotonicity_on_noiseless_edge_both_orders() {
+        let mut params = FocusParams::default();
+        params.parallel_inner = false;
+        let ref_stats = compute_reference_stats(&params).expect("ref stats");
+        let layout = BayerLayout::rggb();
+        let black = [BLACK_LEVEL as f64; 4];
+        let white = [MAX_DN as f64; 4];
+
+        let blurs = [0.6_f32, 0.9, 1.2, 1.6, 2.0];
+        let mut l_vals = Vec::new();
+        let mut g_vals = Vec::new();
+
+        for &sigma in &blurs {
+            // Slanted 5-deg edge on right half + tiny deterministic noise on calibration bands so noise fit works.
+            let mut rad = vec![0.0_f32; WIDTH * HEIGHT];
+            let angle = 5.0_f64.to_radians();
+            let cos_a = angle.cos();
+            let sin_a = angle.sin();
+            for y in 0..HEIGHT {
+                for x in 320..WIDTH {
+                    let d = (x as f64 - 672.0) * cos_a + (y as f64 - 512.0) * sin_a;
+                    if d >= 0.0 {
+                        rad[y * WIDTH + x] = 4800.0;
+                    }
+                }
+            }
+            let mut blurred = blur_separable(&rad, WIDTH, HEIGHT, sigma);
+            // Put calibration bands in x < 256 with known ISO64 noise, keep right side noiseless.
+            let cal_img = generate_multilevel_flat(Iso::Iso64, 42);
+            let mut img = vec![0u16; WIDTH * HEIGHT];
+            for y in 0..HEIGHT {
+                for x in 0..256 {
+                    img[y * WIDTH + x] = cal_img[y * WIDTH + x];
+                }
+                for x in 256..WIDTH {
+                    blurred[y * WIDTH + x] = blurred[y * WIDTH + x].max(0.0);
+                    img[y * WIDTH + x] = (blurred[y * WIDTH + x] + BLACK_LEVEL).round() as u16;
+                }
+            }
+
+            let an = analyze_image(
+                &img,
+                WIDTH,
+                HEIGHT,
+                layout,
+                black,
+                white,
+                None,
+                None,
+                &ref_stats,
+                &params,
+            )
+            .expect("analysis");
+
+            let rect = CellRect::new(6, 1, 9, 14);
+            let rl = region_stats(&an, rect, Order::L);
+            let rg = region_stats(&an, rect, Order::G);
+            l_vals.push(rl.ln_r.expect("L detected"));
+            g_vals.push(rg.ln_r.expect("G detected"));
+        }
+
+        for w in l_vals.windows(2) {
+            assert!(w[1] < w[0], "Order L not monotonic: {:?}", l_vals);
+        }
+        for w in g_vals.windows(2) {
+            assert!(w[1] < w[0], "Order G not monotonic: {:?}", g_vals);
+        }
+    }
+
+    #[test]
+    fn tie_groups_link_connected_components_in_rank_order() {
+        // Items:
+        // 0: (5.00, 0.10) -> rank 1
+        // 1: (4.70, 0.10) -> |5.00 - 4.70| = 0.30 < 3*sqrt(0.02)=0.424 -> tied with 0 (group 1)
+        // 2: (4.35, 0.10) -> |4.70 - 4.35| = 0.35 < 0.424 -> chained tie with 1 (group 1)
+        // 3: (3.00, 0.05) -> far below -> group 2
+        // 4: (2.90, 0.05) -> |3.00 - 2.90| = 0.10 < 3*sqrt(0.005)=0.212 -> tied with 3 (group 2)
+        // 5: (1.00, 0.05) -> group 3
+        let items = vec![
+            (3.00, 0.05),
+            (5.00, 0.10),
+            (1.00, 0.05),
+            (4.35, 0.10),
+            (2.90, 0.05),
+            (4.70, 0.10),
+        ];
+        let groups = assign_tie_groups(&items);
+        assert_eq!(groups[1], 1);
+        assert_eq!(groups[5], 1);
+        assert_eq!(groups[3], 1);
+        assert_eq!(groups[0], 2);
+        assert_eq!(groups[4], 2);
+        assert_eq!(groups[2], 3);
+    }
+}

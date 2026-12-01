@@ -166,7 +166,7 @@ impl Pcg32 {
     }
 }
 
-fn gaussian_kernel(sigma: f32) -> (Vec<f32>, usize) {
+pub fn gaussian_kernel(sigma: f32) -> (Vec<f32>, usize) {
     let radius = (3.0 * sigma).ceil().max(1.0) as usize;
     let len = 2 * radius + 1;
     let mut k = vec![0.0_f32; len];
@@ -185,7 +185,7 @@ fn gaussian_kernel(sigma: f32) -> (Vec<f32>, usize) {
     (k, radius)
 }
 
-fn blur_separable(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+pub fn blur_separable(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     if sigma <= 0.0 {
         return src.to_vec();
     }
@@ -228,7 +228,7 @@ fn blur_separable(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 }
 
 /// Convert a continuous radiance plane (DN above black) into a noisy RGGB `u16` Bayer mosaic.
-fn add_sensor_noise(radiance: &[f32], iso: Iso, seed: u64) -> Vec<u16> {
+pub fn add_sensor_noise(radiance: &[f32], iso: Iso, seed: u64) -> Vec<u16> {
     let gain = iso.gain();
     let sigma_r = iso.sigma_r();
     let mut rng = Pcg32::new(seed);
