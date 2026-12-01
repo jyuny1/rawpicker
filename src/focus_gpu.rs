@@ -65,9 +65,23 @@ struct GpuDevelopParams {
     m0: [f32; 4],
     m1: [f32; 4],
     m2: [f32; 4],
+
+    use_dcp: u32,
+    look_h_divs: u32,
+    look_s_divs: u32,
+    look_v_divs: u32,
+
+    look_encoding: u32,
+    has_tone_curve: u32,
+    _pad_dcp0: u32,
+    _pad_dcp1: u32,
+
+    p0: [f32; 4],
+    p1: [f32; 4],
+    p2: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuDevelopParams>() == 144);
+const _: () = assert!(size_of::<GpuDevelopParams>() == 224);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FocusGpuTiming {
@@ -297,6 +311,11 @@ pub struct FocusGpuEngine {
     params_buf: wgpu::Buffer,
     dev_params_buf: wgpu::Buffer,
     kernels_buf: wgpu::Buffer,
+    buf_look_table: wgpu::Buffer,
+    look_table_cap_floats: usize,
+    buf_tone_curve: wgpu::Buffer,
+    tone_curve_is_identity: bool,
+    dcp_profile: Option<crate::dcp::DcpProfile>,
 
     bgl_preprocess: wgpu::BindGroupLayout,
     bgl_dilate_clip: wgpu::BindGroupLayout,
@@ -556,7 +575,13 @@ impl FocusGpuEngine {
             &shader,
             "develop_raw",
             "cs_develop_raw",
-            &[bgl_entry(0, ty_u), bgl_entry(1, ty_ro), bgl_entry(2, ty_rw)],
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(1, ty_ro),
+                bgl_entry(2, ty_rw),
+                bgl_entry(3, ty_ro),
+                bgl_entry(4, ty_ro),
+            ],
         );
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -580,6 +605,28 @@ impl FocusGpuEngine {
             mapped_at_creation: false,
         });
 
+        let look_table_cap_floats = 4usize;
+        let buf_look_table = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dcp_look_table_storage"),
+            size: (look_table_cap_floats * size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_look = [0.0f32; 4];
+        queue.write_buffer(&buf_look_table, 0, bytemuck::cast_slice(&dummy_look));
+
+        const TONE_CURVE_LEN: usize = 1024;
+        let buf_tone_curve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dcp_tone_curve_storage"),
+            size: (TONE_CURVE_LEN * size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let identity_tc: Vec<f32> = (0..TONE_CURVE_LEN)
+            .map(|i| i as f32 / (TONE_CURVE_LEN - 1) as f32)
+            .collect();
+        queue.write_buffer(&buf_tone_curve, 0, bytemuck::cast_slice(&identity_tc));
+
         Ok(Self {
             device,
             queue,
@@ -591,6 +638,11 @@ impl FocusGpuEngine {
             params_buf,
             dev_params_buf,
             kernels_buf,
+            buf_look_table,
+            look_table_cap_floats,
+            buf_tone_curve,
+            tone_curve_is_identity: true,
+            dcp_profile: None,
             bgl_preprocess,
             bgl_dilate_clip,
             bgl_gate_conv_x,
@@ -990,6 +1042,14 @@ impl FocusGpuEngine {
                     binding: 2,
                     resource: buf_dev_rgba.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.buf_look_table.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.buf_tone_curve.as_entire_binding(),
+                },
             ],
         });
 
@@ -1365,11 +1425,108 @@ impl FocusGpuEngine {
         Ok(())
     }
 
+    pub fn set_dcp_profile(&mut self, profile: Option<crate::dcp::DcpProfile>) {
+        if self.dcp_profile == profile {
+            return;
+        }
+
+        const TONE_CURVE_LEN: usize = 1024;
+        if let Some(ref p) = profile {
+            let needed_floats = p.look_table_data.len();
+            if needed_floats > 0 {
+                let needed_bytes = (needed_floats * size_of::<f32>()) as u64;
+                let fits_limits = needed_bytes <= self.max_buffer_size
+                    && needed_bytes <= self.max_storage_buffer_binding_size;
+                if fits_limits {
+                    if needed_floats > self.look_table_cap_floats {
+                        let new_cap = needed_floats.next_power_of_two().max(4);
+                        let new_bytes = (new_cap * size_of::<f32>()) as u64;
+                        let cap_bytes = if new_bytes <= self.max_buffer_size
+                            && new_bytes <= self.max_storage_buffer_binding_size
+                        {
+                            new_cap
+                        } else {
+                            needed_floats
+                        };
+                        self.buf_look_table = self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("dcp_look_table_storage"),
+                            size: (cap_bytes * size_of::<f32>()) as u64,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        self.look_table_cap_floats = cap_bytes;
+
+                        if let Some(ref mut scratch) = self.scratch {
+                            scratch.bg_develop_raw =
+                                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("bg_develop_raw"),
+                                    layout: &self.bgl_develop_raw,
+                                    entries: &[
+                                        wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: self.dev_params_buf.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 1,
+                                            resource: scratch.raw_buf.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 2,
+                                            resource: scratch.buf_dev_rgba.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 3,
+                                            resource: self.buf_look_table.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 4,
+                                            resource: self.buf_tone_curve.as_entire_binding(),
+                                        },
+                                    ],
+                                });
+                        }
+                    }
+                    self.queue.write_buffer(
+                        &self.buf_look_table,
+                        0,
+                        bytemuck::cast_slice(&p.look_table_data),
+                    );
+                }
+            }
+
+            if p.has_tone_curve && p.tone_curve_lut.len() == TONE_CURVE_LEN {
+                self.queue.write_buffer(
+                    &self.buf_tone_curve,
+                    0,
+                    bytemuck::cast_slice(&p.tone_curve_lut),
+                );
+                self.tone_curve_is_identity = false;
+            } else if !self.tone_curve_is_identity {
+                let identity_tc: Vec<f32> = (0..TONE_CURVE_LEN)
+                    .map(|i| i as f32 / (TONE_CURVE_LEN - 1) as f32)
+                    .collect();
+                self.queue
+                    .write_buffer(&self.buf_tone_curve, 0, bytemuck::cast_slice(&identity_tc));
+                self.tone_curve_is_identity = true;
+            }
+        } else if !self.tone_curve_is_identity {
+            let identity_tc: Vec<f32> = (0..TONE_CURVE_LEN)
+                .map(|i| i as f32 / (TONE_CURVE_LEN - 1) as f32)
+                .collect();
+            self.queue
+                .write_buffer(&self.buf_tone_curve, 0, bytemuck::cast_slice(&identity_tc));
+            self.tone_curve_is_identity = true;
+        }
+
+        self.dcp_profile = profile;
+    }
+
     pub fn develop_resident_raw(
         &mut self,
         exposure_ev: f32,
         dst_color_space: ColorSpace,
         show_clip: bool,
+        use_dcp: bool,
     ) -> Result<RawDevelopOutput, String> {
         let t0 = Instant::now();
         let last = self
@@ -1455,19 +1612,96 @@ impl FocusGpuEngine {
             16383.0
         };
 
-        let ev = if exposure_ev.is_finite() {
-            exposure_ev.clamp(-10.0, 10.0)
+        let base_ev = if exposure_ev.is_finite() {
+            exposure_ev
         } else {
             0.0
         };
-        let exposure_scale = 2.0f32.powf(ev);
 
         let oetf_mode = match dst_color_space {
             ColorSpace::AdobeRgb => 1u32,
             ColorSpace::Srgb | ColorSpace::DisplayP3 => 0u32,
         };
 
-        let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, dst_color_space);
+        let dcp_opt = if use_dcp {
+            self.dcp_profile.as_ref()
+        } else {
+            None
+        };
+
+        let (
+            exposure_scale,
+            m0,
+            m1,
+            m2,
+            use_dcp_u32,
+            look_h_divs,
+            look_s_divs,
+            look_v_divs,
+            look_encoding,
+            has_tone_curve,
+            p0,
+            p1,
+            p2,
+        ) = if let Some(dcp) = dcp_opt {
+            let resolved = dcp.compute_dcp_matrices(dev_params.wb_coeffs, dst_color_space);
+            let offset_ev = if dcp.baseline_exposure_offset.is_finite() {
+                dcp.baseline_exposure_offset
+            } else {
+                0.0
+            };
+            let ev = (base_ev + offset_ev).clamp(-10.0, 10.0);
+            let exp_scale = 2.0f32.powf(ev);
+
+            let has_look = !dcp.look_table_data.is_empty()
+                && dcp.look_table_dims[0] > 0
+                && dcp.look_table_dims[1] > 0
+                && dcp.look_table_dims[2] > 0
+                && dcp.look_table_data.len() <= self.look_table_cap_floats;
+            let [lh, ls, lv] = if has_look {
+                dcp.look_table_dims
+            } else {
+                [0, 0, 0]
+            };
+            let has_tc = u32::from(dcp.has_tone_curve && dcp.tone_curve_lut.len() == 1024);
+            let cm = resolved.cam_to_prophoto;
+            let pm = resolved.prophoto_to_dst;
+            (
+                exp_scale,
+                [cm[0][0], cm[0][1], cm[0][2], 0.0],
+                [cm[1][0], cm[1][1], cm[1][2], 0.0],
+                [cm[2][0], cm[2][1], cm[2][2], 0.0],
+                1u32,
+                lh,
+                ls,
+                lv,
+                dcp.look_table_encoding,
+                has_tc,
+                [pm[0][0], pm[0][1], pm[0][2], 0.0],
+                [pm[1][0], pm[1][1], pm[1][2], 0.0],
+                [pm[2][0], pm[2][1], pm[2][2], 0.0],
+            )
+        } else {
+            let ev = base_ev.clamp(-10.0, 10.0);
+            let exp_scale = 2.0f32.powf(ev);
+            let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, dst_color_space);
+            (
+                exp_scale,
+                [mat[0][0], mat[0][1], mat[0][2], 0.0],
+                [mat[1][0], mat[1][1], mat[1][2], 0.0],
+                [mat[2][0], mat[2][1], mat[2][2], 0.0],
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            )
+        };
+
         let encode_pos = |p: (usize, usize)| -> u32 { (p.0 as u32) | ((p.1 as u32) << 1) };
 
         let gpu_dev_params = GpuDevelopParams {
@@ -1495,9 +1729,20 @@ impl FocusGpuEngine {
             wb_g,
             wb_b,
             clip_thresh,
-            m0: [mat[0][0], mat[0][1], mat[0][2], 0.0],
-            m1: [mat[1][0], mat[1][1], mat[1][2], 0.0],
-            m2: [mat[2][0], mat[2][1], mat[2][2], 0.0],
+            m0,
+            m1,
+            m2,
+            use_dcp: use_dcp_u32,
+            look_h_divs,
+            look_s_divs,
+            look_v_divs,
+            look_encoding,
+            has_tone_curve,
+            _pad_dcp0: 0,
+            _pad_dcp1: 0,
+            p0,
+            p1,
+            p2,
         };
 
         self.queue

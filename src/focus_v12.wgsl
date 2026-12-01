@@ -607,12 +607,28 @@ struct DevelopParams {
 
     m0: vec4<f32>,
     m1: vec4<f32>,
-    m2: vec4<f32>
+    m2: vec4<f32>,
+
+    use_dcp: u32,
+    look_h_divs: u32,
+    look_s_divs: u32,
+    look_v_divs: u32,
+
+    look_encoding: u32,
+    has_tone_curve: u32,
+    _pad_dcp0: u32,
+    _pad_dcp1: u32,
+
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>
 };
 
 @group(0) @binding(0) var<uniform> dev_params: DevelopParams;
 @group(0) @binding(1) var<storage, read> dev_raw_packed: array<u32>;
 @group(0) @binding(2) var<storage, read_write> dev_rgba: array<u32>;
+@group(0) @binding(3) var<storage, read> look_table: array<f32>;
+@group(0) @binding(4) var<storage, read> tone_curve: array<f32>;
 
 fn read_dev_raw(x: u32, y: u32) -> u32 {
     let idx = y * dev_params.width + x;
@@ -630,6 +646,125 @@ fn oetf_encode(x: f32, mode: u32) -> f32 {
         return 12.92 * c;
     }
     return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_oetf_scalar(x: f32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return 12.92 * c;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_eotf_scalar(x: f32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn rgb_to_hsv(rgb: vec3<f32>) -> vec3<f32> {
+    let r = rgb.x;
+    let g = rgb.y;
+    let b = rgb.z;
+    let cmax = max(r, max(g, b));
+    let cmin = min(r, min(g, b));
+    let delta = cmax - cmin;
+    var h: f32 = 0.0;
+    if (delta > 1e-7) {
+        if (cmax == r) {
+            h = (g - b) / delta;
+            if (h < 0.0) {
+                h = h + 6.0;
+            }
+        } else if (cmax == g) {
+            h = 2.0 + (b - r) / delta;
+        } else {
+            h = 4.0 + (r - g) / delta;
+        }
+        h = h - 6.0 * floor(h / 6.0);
+    }
+    let s = select(0.0, delta / cmax, cmax > 1e-7);
+    return vec3<f32>(h, s, cmax);
+}
+
+fn hsv_to_rgb(hsv: vec3<f32>) -> vec3<f32> {
+    let h = hsv.x;
+    let s = hsv.y;
+    let v = hsv.z;
+    if (s <= 0.0) {
+        return vec3<f32>(v, v, v);
+    }
+    let hf = floor(h);
+    let sector = u32(clamp(hf, 0.0, 5.0));
+    let f = h - hf;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    if (sector == 0u) {
+        return vec3<f32>(v, t, p);
+    }
+    if (sector == 1u) {
+        return vec3<f32>(q, v, p);
+    }
+    if (sector == 2u) {
+        return vec3<f32>(p, v, t);
+    }
+    if (sector == 3u) {
+        return vec3<f32>(p, q, v);
+    }
+    if (sector == 4u) {
+        return vec3<f32>(t, p, v);
+    }
+    return vec3<f32>(v, p, q);
+}
+
+fn sample_look(v_i: u32, h_i: u32, s_i: u32) -> vec3<f32> {
+    let base = ((v_i * dev_params.look_h_divs + h_i) * dev_params.look_s_divs + s_i) * 3u;
+    return vec3<f32>(look_table[base], look_table[base + 1u], look_table[base + 2u]);
+}
+
+fn sample_tc(x: f32) -> f32 {
+    let xc = clamp(x, 0.0, 1.0);
+    let fidx = xc * 1023.0;
+    let i0 = min(u32(floor(fidx)), 1023u);
+    let i1 = min(i0 + 1u, 1023u);
+    let frac = fidx - floor(fidx);
+    return mix(tone_curve[i0], tone_curve[i1], frac);
+}
+
+fn apply_tone_curve_hue_preserving(rgb_in: vec3<f32>) -> vec3<f32> {
+    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let r = rgb.x;
+    let g = rgb.y;
+    let b = rgb.z;
+
+    let c_min = min(r, min(g, b));
+    let c_max = max(r, max(g, b));
+    let c_mid = r + g + b - c_min - c_max;
+
+    let new_min = sample_tc(c_min);
+    let new_max = sample_tc(c_max);
+    let new_mid = new_min + (new_max - new_min) * ((c_mid - c_min) / max(c_max - c_min, 1e-6));
+
+    if (r >= g) {
+        if (g >= b) {
+            return vec3<f32>(new_max, new_mid, new_min);
+        } else if (r >= b) {
+            return vec3<f32>(new_max, new_min, new_mid);
+        } else {
+            return vec3<f32>(new_mid, new_min, new_max);
+        }
+    } else {
+        if (r >= b) {
+            return vec3<f32>(new_mid, new_max, new_min);
+        } else if (g >= b) {
+            return vec3<f32>(new_min, new_max, new_mid);
+        } else {
+            return vec3<f32>(new_min, new_mid, new_max);
+        }
+    }
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -662,9 +797,105 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b_cam = max(b_raw - dev_params.black_b, 0.0) * dev_params.inv_range_b * dev_params.wb_b * dev_params.exposure_scale;
     let cam_rgb = vec3<f32>(r_cam, g_cam, b_cam);
 
-    let r_lin = clamp(dot(dev_params.m0.xyz, cam_rgb), 0.0, 1.0);
-    let g_lin = clamp(dot(dev_params.m1.xyz, cam_rgb), 0.0, 1.0);
-    let b_lin = clamp(dot(dev_params.m2.xyz, cam_rgb), 0.0, 1.0);
+    var r_lin: f32;
+    var g_lin: f32;
+    var b_lin: f32;
+
+    if (dev_params.use_dcp == 0u) {
+        r_lin = clamp(dot(dev_params.m0.xyz, cam_rgb), 0.0, 1.0);
+        g_lin = clamp(dot(dev_params.m1.xyz, cam_rgb), 0.0, 1.0);
+        b_lin = clamp(dot(dev_params.m2.xyz, cam_rgb), 0.0, 1.0);
+    } else {
+        var prophoto = vec3<f32>(
+            dot(dev_params.m0.xyz, cam_rgb),
+            dot(dev_params.m1.xyz, cam_rgb),
+            dot(dev_params.m2.xyz, cam_rgb)
+        );
+
+        if (dev_params.look_h_divs > 0u && dev_params.look_s_divs > 0u && dev_params.look_v_divs > 0u) {
+            var rgb = clamp(prophoto, vec3<f32>(0.0), vec3<f32>(1.0));
+            if (dev_params.look_encoding == 1u) {
+                rgb = vec3<f32>(
+                    srgb_oetf_scalar(rgb.x),
+                    srgb_oetf_scalar(rgb.y),
+                    srgb_oetf_scalar(rgb.z)
+                );
+            }
+
+            let hsv = rgb_to_hsv(rgb);
+            let h = hsv.x;
+            let s = hsv.y;
+            let v = hsv.z;
+
+            let h_coord = (h / 6.0) * f32(dev_params.look_h_divs);
+            let h_fl = floor(h_coord);
+            let h0_i = u32(h_fl) % dev_params.look_h_divs;
+            let h1_i = (h0_i + 1u) % dev_params.look_h_divs;
+            let fh = h_coord - h_fl;
+
+            var s0_i: u32 = 0u;
+            var s1_i: u32 = 0u;
+            var fs: f32 = 0.0;
+            if (dev_params.look_s_divs > 1u) {
+                let s_coord = clamp(s, 0.0, 1.0) * f32(dev_params.look_s_divs - 1u);
+                let s_fl = floor(s_coord);
+                s0_i = min(u32(s_fl), dev_params.look_s_divs - 1u);
+                s1_i = min(s0_i + 1u, dev_params.look_s_divs - 1u);
+                fs = s_coord - s_fl;
+            }
+
+            var v0_i: u32 = 0u;
+            var v1_i: u32 = 0u;
+            var fv: f32 = 0.0;
+            if (dev_params.look_v_divs > 1u) {
+                let v_coord = clamp(v, 0.0, 1.0) * f32(dev_params.look_v_divs - 1u);
+                let v_fl = floor(v_coord);
+                v0_i = min(u32(v_fl), dev_params.look_v_divs - 1u);
+                v1_i = min(v0_i + 1u, dev_params.look_v_divs - 1u);
+                fv = v_coord - v_fl;
+            }
+
+            let c000 = sample_look(v0_i, h0_i, s0_i);
+            let c001 = sample_look(v0_i, h0_i, s1_i);
+            let c010 = sample_look(v0_i, h1_i, s0_i);
+            let c011 = sample_look(v0_i, h1_i, s1_i);
+            let c100 = sample_look(v1_i, h0_i, s0_i);
+            let c101 = sample_look(v1_i, h0_i, s1_i);
+            let c110 = sample_look(v1_i, h1_i, s0_i);
+            let c111 = sample_look(v1_i, h1_i, s1_i);
+
+            let c00 = mix(c000, c001, fs);
+            let c01 = mix(c010, c011, fs);
+            let c10 = mix(c100, c101, fs);
+            let c11 = mix(c110, c111, fs);
+            let c0 = mix(c00, c01, fh);
+            let c1 = mix(c10, c11, fh);
+            let delta_hsv = mix(c0, c1, fv);
+
+            var h_out = h + delta_hsv.x / 60.0;
+            h_out = h_out - 6.0 * floor(h_out / 6.0);
+            let s_out = clamp(s * delta_hsv.y, 0.0, 1.0);
+            let v_out = clamp(v * delta_hsv.z, 0.0, 1.0);
+
+            var rgb_out = hsv_to_rgb(vec3<f32>(h_out, s_out, v_out));
+            if (dev_params.look_encoding == 1u) {
+                rgb_out = vec3<f32>(
+                    srgb_eotf_scalar(rgb_out.x),
+                    srgb_eotf_scalar(rgb_out.y),
+                    srgb_eotf_scalar(rgb_out.z)
+                );
+            }
+            prophoto = rgb_out;
+        }
+
+        if (dev_params.has_tone_curve != 0u) {
+            prophoto = apply_tone_curve_hue_preserving(prophoto);
+        }
+
+        r_lin = clamp(dot(dev_params.p0.xyz, prophoto), 0.0, 1.0);
+        g_lin = clamp(dot(dev_params.p1.xyz, prophoto), 0.0, 1.0);
+        b_lin = clamp(dot(dev_params.p2.xyz, prophoto), 0.0, 1.0);
+    }
 
     var r_u8 = u32(clamp(round(oetf_encode(r_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
     var g_u8 = u32(clamp(round(oetf_encode(g_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));

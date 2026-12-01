@@ -61,7 +61,7 @@ const BRADFORD_INV: [[f32; 3]; 3] = [
 
 const IDENTITY_MAT3: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DcpProfile {
     pub profile_name: String,
     pub color_matrix_1: [[f32; 3]; 3],
@@ -668,29 +668,59 @@ fn mat3_mul_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 }
 
 fn invert_mat3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
-    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
-    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
-    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let m00 = m[0][0] as f64;
+    let m01 = m[0][1] as f64;
+    let m02 = m[0][2] as f64;
+    let m10 = m[1][0] as f64;
+    let m11 = m[1][1] as f64;
+    let m12 = m[1][2] as f64;
+    let m20 = m[2][0] as f64;
+    let m21 = m[2][1] as f64;
+    let m22 = m[2][2] as f64;
 
-    let det = m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02;
-    if !det.is_finite() || det.abs() < 1e-12 {
+    let c00 = m11 * m22 - m12 * m21;
+    let c01 = -(m10 * m22 - m12 * m20);
+    let c02 = m10 * m21 - m11 * m20;
+
+    let det = m00 * c00 + m01 * c01 + m02 * c02;
+    if !det.is_finite() || det.abs() < 1e-7 {
         return None;
     }
     let inv_det = 1.0 / det;
 
-    let c10 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]);
-    let c11 = m[0][0] * m[2][2] - m[0][2] * m[2][0];
-    let c12 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]);
+    let c10 = -(m01 * m22 - m02 * m21);
+    let c11 = m00 * m22 - m02 * m20;
+    let c12 = -(m00 * m21 - m01 * m20);
 
-    let c20 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
-    let c21 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]);
-    let c22 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let c20 = m01 * m12 - m02 * m11;
+    let c21 = -(m00 * m12 - m02 * m10);
+    let c22 = m00 * m11 - m01 * m10;
 
-    Some([
-        [c00 * inv_det, c10 * inv_det, c20 * inv_det],
-        [c01 * inv_det, c11 * inv_det, c21 * inv_det],
-        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
-    ])
+    let out = [
+        [
+            (c00 * inv_det) as f32,
+            (c10 * inv_det) as f32,
+            (c20 * inv_det) as f32,
+        ],
+        [
+            (c01 * inv_det) as f32,
+            (c11 * inv_det) as f32,
+            (c21 * inv_det) as f32,
+        ],
+        [
+            (c02 * inv_det) as f32,
+            (c12 * inv_det) as f32,
+            (c22 * inv_det) as f32,
+        ],
+    ];
+    for row in out {
+        for v in row {
+            if !v.is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn normalize_rows_to_target(m: [[f32; 3]; 3], targets: [f32; 3]) -> Option<[[f32; 3]; 3]> {
@@ -883,38 +913,91 @@ fn nikon_z8_dcp_filename(picture_control_base: Option<&str>) -> &'static str {
     }
 }
 
-/// Auto-discovers the matching Nikon Z 8 `.dcp` camera profile across standard Adobe
-/// CameraRaw directories (Windows and WSL) and a local `profiles/` directory.
-pub fn find_nikon_z8_dcp(picture_control_base: Option<&str>) -> Option<PathBuf> {
+fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let exact = dir.join(target_name);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Auto-discovers the matching Nikon Z 8 `.dcp` camera profile.
+///
+/// First checks custom profile directories for `<picture_control_name>.dcp`
+/// (case-insensitive) when `picture_control_name` is provided, then falls back
+/// to matching `picture_control_base` against Adobe CameraRaw's `Camera\Nikon Z 8`
+/// profiles (and `NIKON Z 8 Camera Standard.dcp`).
+pub fn find_nikon_z8_dcp(
+    picture_control_name: Option<&str>,
+    picture_control_base: Option<&str>,
+) -> Option<PathBuf> {
+    let mut custom_dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(parent) = exe_path.parent() {
+            custom_dirs.push(parent.join("profiles"));
+        }
+    }
+    custom_dirs.push(PathBuf::from("profiles"));
+    custom_dirs.push(PathBuf::from(r"E:\rawpicker\profiles"));
+    custom_dirs.push(PathBuf::from("/mnt/e/rawpicker/profiles"));
+
+    if let Some(name_raw) = picture_control_name {
+        let trimmed = name_raw.trim();
+        if !trimmed.is_empty() {
+            let custom_target = if trimmed.len() >= 4
+                && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".dcp")
+            {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.dcp")
+            };
+            for dir in &custom_dirs {
+                if let Some(found) = find_file_case_insensitive(dir, &custom_target) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
     let target_name = nikon_z8_dcp_filename(picture_control_base);
     let fallback_name = "NIKON Z 8 Camera Standard.dcp";
 
-    let mut dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(6);
     dirs.push(PathBuf::from(
         r"C:\ProgramData\Adobe\CameraRaw\CameraProfiles\Camera\Nikon Z 8",
     ));
     dirs.push(PathBuf::from(
         "/mnt/c/ProgramData/Adobe/CameraRaw/CameraProfiles/Camera/Nikon Z 8",
     ));
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            dirs.push(parent.join("profiles"));
-        }
-    }
-    dirs.push(PathBuf::from("profiles"));
+    dirs.extend(custom_dirs);
 
     for dir in &dirs {
-        let candidate = dir.join(target_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(found) = find_file_case_insensitive(dir, target_name) {
+            return Some(found);
         }
     }
 
     if target_name != fallback_name {
         for dir in &dirs {
-            let candidate = dir.join(fallback_name);
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Some(found) = find_file_case_insensitive(dir, fallback_name) {
+                return Some(found);
             }
         }
     }
