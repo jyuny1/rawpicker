@@ -200,18 +200,23 @@ impl<'a> BitReader<'a> {
         Ok((self.bit_buf >> (64 - n)) as u32)
     }
 
-    fn consume_bits(&mut self, n: u32) {
+    fn consume_bits(&mut self, n: u32) -> Result<(), String> {
+        self.fill();
+        if self.bits_left < n {
+            return Err("Nikon lossless bitstream truncated at EOF".to_string());
+        }
         if n >= 64 {
             self.bit_buf = 0;
         } else if n > 0 {
             self.bit_buf <<= n;
         }
-        self.bits_left = self.bits_left.saturating_sub(n);
+        self.bits_left -= n;
+        Ok(())
     }
 
     fn get_bits(&mut self, n: u32) -> Result<u32, String> {
         let val = self.peek_bits(n)?;
-        self.consume_bits(n);
+        self.consume_bits(n)?;
         Ok(val)
     }
 
@@ -277,7 +282,7 @@ fn huff_decode_diff(bits: &mut BitReader<'_>, ht: &HuffTable) -> Result<i32, Str
     if code_len == 0 {
         return Err("Huffman: invalid code".into());
     }
-    bits.consume_bits(code_len as u32);
+    bits.consume_bits(code_len as u32)?;
 
     let len = (symbol & 0x0F) as u32;
     let shl = (symbol >> 4) as u32;
@@ -757,6 +762,10 @@ fn parse_nikon_meta(
         pos += NEFMETA_ENCRYPTED_BLOCK_SIZE;
     }
 
+    if bps != 12 && bps != 14 {
+        return Err(format!("unsupported BitsPerSample {bps}; expected 12 or 14"));
+    }
+
     let mut huff_select: usize = 0;
     if v0 == NEFMETA_VER_LOSSLESS {
         huff_select = HUFF_TABLE_LOSSLESS_12;
@@ -981,11 +990,18 @@ pub fn build_fixed_nef_bytes(
         return Err("Unsupported NEF format: Nikon HE/HE* (JPEG-XS) is not supported".into());
     }
 
-    // Safety check 2: Lossless 12-bit or 14-bit with no Huffman split row.
-    if info.split_row != 0 || (info.huff_select != 2 && info.huff_select != 5) {
+    // Safety check 2: Lossless 12-bit or 14-bit with matching Huffman table and no split row.
+    if info.bps != 12 && info.bps != 14 {
         return Err(format!(
-            "Unsupported NEF Huffman configuration (huff_select={}, split_row={}; lossless 12/14-bit only)",
-            info.huff_select, info.split_row
+            "unsupported BitsPerSample {}; expected 12 or 14",
+            info.bps
+        ));
+    }
+    let expected_huff_select = if info.bps == 14 { 5 } else { 2 };
+    if info.split_row != 0 || info.huff_select != expected_huff_select {
+        return Err(format!(
+            "Unsupported NEF Huffman configuration (huff_select={}, bps={}, split_row={}; lossless 12/14-bit only)",
+            info.huff_select, info.bps, info.split_row
         ));
     }
 
@@ -1466,5 +1482,105 @@ mod tests {
         );
         let err = build_fixed_nef_bytes(&uncomp_nef, BLACK_LEVEL_DEFAULT, true).unwrap_err();
         assert!(err.contains("compression"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn truncated_compressed_strip_returns_eof_error() {
+        let width = 16usize;
+        let height = 16usize;
+        let bps = 14u32;
+        let huff_select = 5usize;
+        let initial_predictors = [[1008, 1008], [1008, 1008]];
+        let mut pixels = vec![1008u16; width * height];
+        for (i, px) in pixels.iter_mut().enumerate() {
+            *px = 1000 + (i as u16 % 37) * 7;
+        }
+
+        let encoded = nikon_lossless::encode(
+            &pixels,
+            width,
+            height,
+            bps,
+            huff_select,
+            initial_predictors,
+            0,
+        )
+        .unwrap();
+        assert!(encoded.len() > 2);
+
+        // Truncating even a single byte from the end must fail cleanly with EOF error.
+        let err_last = nikon_lossless::decode(
+            &encoded[..encoded.len() - 1],
+            width,
+            height,
+            bps,
+            huff_select,
+            initial_predictors,
+            0,
+        )
+        .err()
+        .expect("expected error on 1-byte truncated strip");
+        assert!(
+            err_last.contains("truncated at EOF"),
+            "unexpected error: {err_last}"
+        );
+
+        // Empty strip must also fail cleanly instead of decoding zero-padded symbols.
+        let err_empty = nikon_lossless::decode(
+            &[],
+            width,
+            height,
+            bps,
+            huff_select,
+            initial_predictors,
+            0,
+        )
+        .err()
+        .expect("expected error on empty strip");
+        assert!(
+            err_empty.contains("truncated at EOF"),
+            "unexpected error: {err_empty}"
+        );
+
+        // Half-truncated strip must also fail cleanly.
+        let err_half = nikon_lossless::decode(
+            &encoded[..encoded.len() / 2],
+            width,
+            height,
+            bps,
+            huff_select,
+            initial_predictors,
+            0,
+        )
+        .err()
+        .expect("expected error on half-truncated strip");
+        assert!(
+            err_half.contains("truncated at EOF"),
+            "unexpected error: {err_half}"
+        );
+    }
+
+    #[test]
+    fn unsupported_bps_rejected_by_parse_and_build() {
+        let width = 16usize;
+        let height = 16usize;
+        let initial_predictors = [[1008, 1008], [1008, 1008]];
+        let pixels = vec![1008u16; width * height];
+
+        let (bad_bps_nef, _) = build_synthetic_lossless_nef(
+            width,
+            height,
+            10,
+            COMPRESSION_NIKON_LOSSLESS,
+            2,
+            initial_predictors,
+            &pixels,
+            0,
+        );
+        let err = build_fixed_nef_bytes(&bad_bps_nef, BLACK_LEVEL_DEFAULT, true).unwrap_err();
+        assert!(
+            err.contains("unsupported BitsPerSample 10"),
+            "unexpected error: {err}"
+        );
     }
 }
