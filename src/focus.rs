@@ -10,6 +10,15 @@ use crate::synth::Pcg32;
 /// Rayleigh 25th-percentile divisor: sqrt(-2 * ln(1 - 0.25)) = 0.7585276138...
 pub const RAYLEIGH_P25_DIVISOR: f64 = 0.758_527_613_847_755;
 
+/// Gaussian support truncation radius in sigmas (3 * sigma).
+pub const GAUSSIAN_TRUNCATION_SIGMA: f64 = 3.0;
+
+/// Step 4 G1/G2 equalization threshold multiplier: |eps| > 3 * SE(eps).
+pub const MISMATCH_EQUALIZE_SE_MULT: f64 = 3.0;
+
+/// Step 12 multi-file tie-group threshold multiplier: |Delta lnR| < 3 * SE_comb.
+pub const TIE_GROUP_SE_MULT: f64 = 3.0;
+
 /// Derivative order used for multi-band energy computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
@@ -143,7 +152,7 @@ impl Default for FocusParams {
             clip_margin_sigma: 3.0,
             b1_sigma: 1.0,
             b2_sigma,
-            r_max: (3.0 * b2_sigma).ceil() as usize,
+            r_max: (GAUSSIAN_TRUNCATION_SIGMA * b2_sigma).ceil() as usize,
             gate_sigma: 2.0,
             gate_k: 5.5,
             gate_n_min: 2,
@@ -311,6 +320,20 @@ pub struct RegionSummary {
     pub s_g: f64,
 }
 
+impl RegionSummary {
+    /// True when the coarse band of the pair is significant (`z_{k+1} >= z_thresh`).
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.state != RegionState::NoTexture
+    }
+
+    /// True when both coarse and fine bands are significant (`state == RegionState::Detected`).
+    #[inline]
+    pub fn is_detected(&self) -> bool {
+        self.state == RegionState::Detected
+    }
+}
+
 /// AF region summary (Step 10) for one derivative order.
 #[derive(Debug, Clone, Copy)]
 pub struct AfSummary {
@@ -349,6 +372,7 @@ pub struct FocusAnalysis {
     pub half_h: usize,
     pub grid_w: usize,
     pub grid_h: usize,
+    pub z_thresh: f64,
     pub noise_fit: NoiseFitResult,
     pub mismatch: MismatchResult,
     pub gate: GateResult,
@@ -404,7 +428,7 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
 
 /// Normalized 1D Gaussian kernel of radius `ceil(3 * sigma)`.
 pub fn gaussian_kernel_f64(sigma: f64) -> (Vec<f64>, usize) {
-    let radius = (3.0 * sigma).ceil().max(1.0) as usize;
+    let radius = (GAUSSIAN_TRUNCATION_SIGMA * sigma).ceil().max(1.0) as usize;
     let len = 2 * radius + 1;
     let mut k = vec![0.0_f64; len];
     // g[d] = exp(-d^2 / (2 * sigma^2)), normalized to unit sum.
@@ -1059,12 +1083,20 @@ fn fit_wls_huber(points: &[(f64, f64)], default_s2: f64) -> Result<(f64, f64, f6
     };
     let se_a = (s2 * sw / det).max(0.0).sqrt();
     let se_b = (s2 * swxx / det).max(0.0).sqrt();
+    if !se_a.is_finite() || !se_b.is_finite() {
+        return Err("noise model failed".to_string());
+    }
 
     Ok((a, b, se_a, se_b))
 }
 
 /// WLS slope of `mean_d = eps * mu + c0` with weights `1 / v_pred`.
-fn fit_mismatch_wls(tiles: &[&TileStat], a: f64, b: f64) -> Result<MismatchResult, String> {
+fn fit_mismatch_wls(
+    tiles: &[&TileStat],
+    a: f64,
+    b: f64,
+    tile_cells: usize,
+) -> Result<MismatchResult, String> {
     let n = tiles.len();
     if n < 2 {
         return Ok(MismatchResult {
@@ -1109,10 +1141,11 @@ fn fit_mismatch_wls(tiles: &[&TileStat], a: f64, b: f64) -> Result<MismatchResul
         let r = t.mean_d - (eps * t.mu + c0);
         rss_w += w * r * r;
     }
+    let tile_px = (tile_cells * tile_cells) as f64;
     let s2 = if n > 2 {
         rss_w / (n - 2) as f64
     } else {
-        2.0 / 4096.0
+        2.0 / tile_px
     };
     let se_eps = (s2 * sw / det).max(0.0).sqrt();
 
@@ -1314,19 +1347,23 @@ fn fit_noise_and_mismatch<T: BayerSample>(
     let default_s2 = 2.0 / (n_cells - 1) as f64;
     if flat_tiles.len() >= 8 && flat_bins.len() >= 2 {
         let pts: Vec<(f64, f64)> = flat_tiles.iter().map(|t| (t.mu, t.v)).collect();
-        let (a, b, se_a, se_b) = fit_wls_huber(&pts, default_s2)?;
-        let mut mismatch = fit_mismatch_wls(&flat_tiles, a, b)?;
-        mismatch.equalized = mismatch.eps.abs() > 3.0 * mismatch.se_eps || params.force_equalize;
-        let fit = NoiseFitResult {
-            kind: NoiseFitKind::Flat,
-            a,
-            b,
-            se_a,
-            se_b,
-            n_tiles: flat_tiles.len(),
-            n_bins: flat_bins.len(),
-        };
-        return Ok((fit, mismatch, unclipped_tiles));
+        if let Ok((a, b, se_a, se_b)) = fit_wls_huber(&pts, default_s2) {
+            if a.is_finite() && b.is_finite() && se_a.is_finite() && se_b.is_finite() && a > 0.0 {
+                let mut mismatch = fit_mismatch_wls(&flat_tiles, a, b, tile_cells)?;
+                mismatch.equalized = mismatch.eps.abs() > MISMATCH_EQUALIZE_SE_MULT * mismatch.se_eps
+                    || params.force_equalize;
+                let fit = NoiseFitResult {
+                    kind: NoiseFitKind::Flat,
+                    a,
+                    b,
+                    se_a,
+                    se_b,
+                    n_tiles: flat_tiles.len(),
+                    n_bins: flat_bins.len(),
+                };
+                return Ok((fit, mismatch, unclipped_tiles));
+            }
+        }
     }
 
     // Fallback "envelope": bin all unclipped tiles by log2(mu); in bins with >= 10 tiles, take 10th percentile of v.
@@ -1357,8 +1394,9 @@ fn fit_noise_and_mismatch<T: BayerSample>(
     }
 
     let (a, b, se_a, se_b) = fit_wls_huber(&env_pts, default_s2)?;
-    let mut mismatch = fit_mismatch_wls(&env_tiles, a, b)?;
-    mismatch.equalized = mismatch.eps.abs() > 3.0 * mismatch.se_eps || params.force_equalize;
+    let mut mismatch = fit_mismatch_wls(&env_tiles, a, b, tile_cells)?;
+    mismatch.equalized =
+        mismatch.eps.abs() > MISMATCH_EQUALIZE_SE_MULT * mismatch.se_eps || params.force_equalize;
     let fit = NoiseFitResult {
         kind: NoiseFitKind::Envelope,
         a,
@@ -1434,6 +1472,45 @@ pub fn count_clumps_per_cell(
     (edge, clumps_per_cell)
 }
 
+/// Validate Bayer dimensions, parameter bounds, layout, and buffer length before indexing.
+fn validate_image_and_params<T>(
+    data: &[T],
+    width: usize,
+    height: usize,
+    layout: BayerLayout,
+    params: &FocusParams,
+) -> Result<(), String> {
+    layout.validate()?;
+    if width < 128 || height < 128 {
+        return Err(format!(
+            "Image dimensions {width}x{height} too small (minimum 128x128)"
+        ));
+    }
+    if params.tile_cells < 2 {
+        return Err(format!(
+            "tile_cells ({}) must be >= 2",
+            params.tile_cells
+        ));
+    }
+    if params.cell_size_half_res < 1 {
+        return Err(format!(
+            "cell_size_half_res ({}) must be >= 1",
+            params.cell_size_half_res
+        ));
+    }
+    let required = width
+        .checked_mul(height)
+        .ok_or_else(|| "Image dimensions overflow buffer size".to_string())?;
+    if data.len() < required {
+        return Err(format!(
+            "Bayer buffer too small: len {} < {} ({width}x{height})",
+            data.len(),
+            required
+        ));
+    }
+    Ok(())
+}
+
 /// Run Steps 1-5 up to `E_c` and `dilated_clip` for fast T2 `(k, n_min)` threshold sweeping.
 pub fn compute_gate_sweep_data<T: BayerSample>(
     data: &[T],
@@ -1445,7 +1522,7 @@ pub fn compute_gate_sweep_data<T: BayerSample>(
     ref_stats: &ReferenceStats,
     params: &FocusParams,
 ) -> Result<GateSweepData, String> {
-    layout.validate()?;
+    validate_image_and_params(data, width, height, layout, params)?;
     let half_w = width / 2;
     let half_h = height / 2;
     let (noise_fit, mismatch, _) =
@@ -1533,8 +1610,21 @@ pub fn compute_gate_sweep_data<T: BayerSample>(
     })
 }
 
-/// Aggregate region statistics (Step 9) over any rectangular set of cells.
-pub fn region_stats(analysis: &FocusAnalysis, rect: CellRect, order: Order) -> RegionSummary {
+struct RegionAccum {
+    p: [f64; 3],
+    se: [f64; 3],
+    z: [f64; 3],
+    textured_cells: usize,
+    clipped_frac: f64,
+    n_r: usize,
+    s_g: f64,
+}
+
+fn accumulate_region_bands(
+    analysis: &FocusAnalysis,
+    rect: CellRect,
+    order: Order,
+) -> RegionAccum {
     let o = order.idx();
     let x1 = rect.x.saturating_add(rect.w).min(analysis.grid_w);
     let y1 = rect.y.saturating_add(rect.h).min(analysis.grid_h);
@@ -1580,60 +1670,116 @@ pub fn region_stats(analysis: &FocusAnalysis, rect: CellRect, order: Order) -> R
         z[k] = if se[k] > 0.0 { p[k] / se[k] } else { 0.0 };
     }
 
-    // Finest pair k in {0, 1} that is valid (z_{k+1} >= 3.0).
-    let selected_pair = if z[1] >= 3.0 {
-        Some(0)
-    } else if z[2] >= 3.0 {
-        Some(1)
-    } else {
-        None
-    };
+    RegionAccum {
+        p,
+        se,
+        z,
+        textured_cells,
+        clipped_frac,
+        n_r,
+        s_g,
+    }
+}
 
-    match selected_pair {
-        None => RegionSummary {
+fn summarize_region_pair(acc: &RegionAccum, pair: usize, z_thresh: f64) -> RegionSummary {
+    if pair >= 2 {
+        return RegionSummary {
             pair: None,
             state: RegionState::NoTexture,
             ln_r: None,
             se: None,
             z_k: None,
             z_k1: None,
-            textured_cells,
-            clipped_frac,
-            n_r,
-            s_g,
-        },
-        Some(k) => {
-            if z[k] >= 3.0 && p[k] > 0.0 && p[k + 1] > 0.0 {
-                let ln_r = (p[k] / p[k + 1]).ln();
-                let rel_k = se[k] / p[k];
-                let rel_k1 = se[k + 1] / p[k + 1];
-                let se_ln_r = (rel_k * rel_k + rel_k1 * rel_k1).sqrt();
-                RegionSummary {
-                    pair: Some(k),
-                    state: RegionState::Detected,
-                    ln_r: Some(ln_r),
-                    se: Some(se_ln_r),
-                    z_k: Some(z[k]),
-                    z_k1: Some(z[k + 1]),
-                    textured_cells,
-                    clipped_frac,
-                    n_r,
-                    s_g,
-                }
-            } else {
-                RegionSummary {
-                    pair: Some(k),
-                    state: RegionState::NotDetected,
-                    ln_r: None,
-                    se: None,
-                    z_k: Some(z[k]),
-                    z_k1: Some(z[k + 1]),
-                    textured_cells,
-                    clipped_frac,
-                    n_r,
-                    s_g,
-                }
-            }
+            textured_cells: acc.textured_cells,
+            clipped_frac: acc.clipped_frac,
+            n_r: acc.n_r,
+            s_g: acc.s_g,
+        };
+    }
+
+    let valid = acc.z[pair + 1] >= z_thresh;
+    if !valid {
+        return RegionSummary {
+            pair: Some(pair),
+            state: RegionState::NoTexture,
+            ln_r: None,
+            se: None,
+            z_k: Some(acc.z[pair]),
+            z_k1: Some(acc.z[pair + 1]),
+            textured_cells: acc.textured_cells,
+            clipped_frac: acc.clipped_frac,
+            n_r: acc.n_r,
+            s_g: acc.s_g,
+        };
+    }
+
+    if acc.z[pair] >= z_thresh && acc.p[pair] > 0.0 && acc.p[pair + 1] > 0.0 {
+        let ln_r = (acc.p[pair] / acc.p[pair + 1]).ln();
+        let rel_k = acc.se[pair] / acc.p[pair];
+        let rel_k1 = acc.se[pair + 1] / acc.p[pair + 1];
+        let se_ln_r = (rel_k * rel_k + rel_k1 * rel_k1).sqrt();
+        RegionSummary {
+            pair: Some(pair),
+            state: RegionState::Detected,
+            ln_r: Some(ln_r),
+            se: Some(se_ln_r),
+            z_k: Some(acc.z[pair]),
+            z_k1: Some(acc.z[pair + 1]),
+            textured_cells: acc.textured_cells,
+            clipped_frac: acc.clipped_frac,
+            n_r: acc.n_r,
+            s_g: acc.s_g,
+        }
+    } else {
+        RegionSummary {
+            pair: Some(pair),
+            state: RegionState::NotDetected,
+            ln_r: None,
+            se: None,
+            z_k: Some(acc.z[pair]),
+            z_k1: Some(acc.z[pair + 1]),
+            textured_cells: acc.textured_cells,
+            clipped_frac: acc.clipped_frac,
+            n_r: acc.n_r,
+            s_g: acc.s_g,
+        }
+    }
+}
+
+/// Aggregate region statistics (Step 9) for a specific band pair `pair` in `{0, 1}`,
+/// independent of which pair is the finest valid pair.
+pub fn region_stats_for_pair(
+    analysis: &FocusAnalysis,
+    rect: CellRect,
+    order: Order,
+    pair: usize,
+) -> RegionSummary {
+    let acc = accumulate_region_bands(analysis, rect, order);
+    summarize_region_pair(&acc, pair, analysis.z_thresh)
+}
+
+/// Aggregate region statistics (Step 9) over any rectangular set of cells.
+pub fn region_stats(analysis: &FocusAnalysis, rect: CellRect, order: Order) -> RegionSummary {
+    let acc = accumulate_region_bands(analysis, rect, order);
+    let z_thresh = analysis.z_thresh;
+
+    // Finest pair k in {0, 1} that is valid (z_{k+1} >= z_thresh).
+    if acc.z[1] >= z_thresh {
+        summarize_region_pair(&acc, 0, z_thresh)
+    } else if acc.z[2] >= z_thresh {
+        summarize_region_pair(&acc, 1, z_thresh)
+    } else {
+        RegionSummary {
+            pair: None,
+            state: RegionState::NoTexture,
+            ln_r: None,
+            se: None,
+            z_k: None,
+            z_k1: None,
+            textured_cells: acc.textured_cells,
+            clipped_frac: acc.clipped_frac,
+            n_r: acc.n_r,
+            s_g: acc.s_g,
         }
     }
 }
@@ -1689,6 +1835,7 @@ fn compute_af_summary(
     noise_b: f64,
     n_k: &[[f64; 3]; 2],
     af_cell_rect: Option<CellRect>,
+    z_thresh: f64,
     order: Order,
 ) -> AfSummary {
     let Some(rect) = af_cell_rect else {
@@ -1759,9 +1906,9 @@ fn compute_af_summary(
         z[k] = if se[k] > 0.0 { p[k] / se[k] } else { 0.0 };
     }
 
-    let selected_pair = if z[1] >= 3.0 {
+    let selected_pair = if z[1] >= z_thresh {
         Some(0)
-    } else if z[2] >= 3.0 {
+    } else if z[2] >= z_thresh {
         Some(1)
     } else {
         None
@@ -1781,7 +1928,7 @@ fn compute_af_summary(
             s_g,
         },
         Some(k) => {
-            if z[k] >= 3.0 && p[k] > 0.0 && p[k + 1] > 0.0 {
+            if z[k] >= z_thresh && p[k] > 0.0 && p[k + 1] > 0.0 {
                 let ln_r = (p[k] / p[k + 1]).ln();
                 let rk = se[k] / p[k];
                 let rk1 = se[k + 1] / p[k + 1];
@@ -2042,22 +2189,7 @@ pub fn analyze_image<T: BayerSample>(
     ref_stats: &ReferenceStats,
     params: &FocusParams,
 ) -> Result<FocusAnalysis, String> {
-    layout.validate()?;
-    if width < 128 || height < 128 {
-        return Err(format!(
-            "Image dimensions {width}x{height} too small (minimum 128x128)"
-        ));
-    }
-    let required = width
-        .checked_mul(height)
-        .ok_or_else(|| "Image dimensions overflow buffer size".to_string())?;
-    if data.len() < required {
-        return Err(format!(
-            "Bayer buffer too small: len {} < {} ({width}x{height})",
-            data.len(),
-            required
-        ));
-    }
+    validate_image_and_params(data, width, height, layout, params)?;
 
     let half_w = width / 2;
     let half_h = height / 2;
@@ -2349,8 +2481,28 @@ pub fn analyze_image<T: BayerSample>(
         cell_sz * 2,
     );
 
-    let af_l = compute_af_summary(&cells, grid_w, grid_h, a, b, n_k, af_cell_rect, Order::L);
-    let af_g = compute_af_summary(&cells, grid_w, grid_h, a, b, n_k, af_cell_rect, Order::G);
+    let af_l = compute_af_summary(
+        &cells,
+        grid_w,
+        grid_h,
+        a,
+        b,
+        n_k,
+        af_cell_rect,
+        params.z_thresh,
+        Order::L,
+    );
+    let af_g = compute_af_summary(
+        &cells,
+        grid_w,
+        grid_h,
+        a,
+        b,
+        n_k,
+        af_cell_rect,
+        params.z_thresh,
+        Order::G,
+    );
 
     let frame_l = compute_frame_map(&cells, width, height, af_sensor_rect, params, Order::L);
     let frame_g = compute_frame_map(&cells, width, height, af_sensor_rect, params, Order::G);
@@ -2362,6 +2514,7 @@ pub fn analyze_image<T: BayerSample>(
         half_h,
         grid_w,
         grid_h,
+        z_thresh: params.z_thresh,
         noise_fit,
         mismatch,
         gate,
@@ -2402,7 +2555,7 @@ pub fn assign_tie_groups(items: &[(f64, f64)]) -> Vec<usize> {
                     continue;
                 }
                 let (lv, sv) = items[v];
-                let thresh = 3.0 * (su * su + sv * sv).sqrt();
+                let thresh = TIE_GROUP_SE_MULT * (su * su + sv * sv).sqrt();
                 if (lu - lv).abs() < thresh {
                     group_id[v] = current_group;
                     queue.push_back(v);
@@ -2447,7 +2600,7 @@ pub fn compare_files(analyses: &[Option<&FocusAnalysis>], order: Order) -> Multi
                 }
             }
             let se1 = var1.sqrt();
-            se1 > 0.0 && (p1 / se1) >= 3.0
+            se1 > 0.0 && (p1 / se1) >= an.z_thresh
         })
     };
 
@@ -2524,7 +2677,7 @@ pub fn compare_files(analyses: &[Option<&FocusAnalysis>], order: Order) -> Multi
             }
         };
 
-        if z0 >= 3.0 && p0 > 0.0 && p1 > 0.0 {
+        if z0 >= an.z_thresh && p0 > 0.0 && p1 > 0.0 {
             let ln_r = (p0 / p1).ln();
             let rk0 = se0 / p0;
             let rk1 = se1 / p1;
@@ -2779,5 +2932,91 @@ mod tests {
         assert_eq!(groups[0], 2);
         assert_eq!(groups[4], 2);
         assert_eq!(groups[2], 3);
+    }
+
+    #[test]
+    fn compute_gate_sweep_data_validates_inputs() {
+        let params = FocusParams::default();
+        let ref_stats = compute_reference_stats(&params).expect("ref stats");
+        let layout = BayerLayout::rggb();
+        let black = [BLACK_LEVEL as f64; 4];
+        let white = [MAX_DN as f64; 4];
+        let buf = vec![BLACK_LEVEL as u16; 128 * 128];
+
+        assert!(compute_gate_sweep_data(&buf, 64, 128, layout, black, white, &ref_stats, &params).is_err());
+        assert!(compute_gate_sweep_data(&buf, 128, 64, layout, black, white, &ref_stats, &params).is_err());
+        assert!(compute_gate_sweep_data(&buf[..100], 128, 128, layout, black, white, &ref_stats, &params).is_err());
+
+        let mut bad_tile = params;
+        bad_tile.tile_cells = 1;
+        assert!(compute_gate_sweep_data(&buf, 128, 128, layout, black, white, &ref_stats, &bad_tile).is_err());
+
+        let mut bad_cell = params;
+        bad_cell.cell_size_half_res = 0;
+        assert!(compute_gate_sweep_data(&buf, 128, 128, layout, black, white, &ref_stats, &bad_cell).is_err());
+    }
+
+    #[test]
+    fn region_stats_for_pair_and_z_thresh_propagate() {
+        let mut params = FocusParams::default();
+        params.parallel_inner = false;
+        let ref_stats = compute_reference_stats(&params).expect("ref stats");
+        let layout = BayerLayout::rggb();
+        let black = [BLACK_LEVEL as f64; 4];
+        let white = [MAX_DN as f64; 4];
+
+        let mut rad = vec![0.0_f32; WIDTH * HEIGHT];
+        let angle = 5.0_f64.to_radians();
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        for y in 0..HEIGHT {
+            for x in 320..WIDTH {
+                let d = (x as f64 - 672.0) * cos_a + (y as f64 - 512.0) * sin_a;
+                if d >= 0.0 {
+                    rad[y * WIDTH + x] = 4800.0;
+                }
+            }
+        }
+        let blurred = blur_separable(&rad, WIDTH, HEIGHT, 0.85);
+        let cal_img = generate_multilevel_flat(Iso::Iso64, 55);
+        let mut img = vec![0u16; WIDTH * HEIGHT];
+        for y in 0..HEIGHT {
+            for x in 0..256 {
+                img[y * WIDTH + x] = cal_img[y * WIDTH + x];
+            }
+            for x in 256..WIDTH {
+                img[y * WIDTH + x] = (blurred[y * WIDTH + x].max(0.0) + BLACK_LEVEL).round() as u16;
+            }
+        }
+
+        let af_box = Some(AfBox {
+            cx: 672.0,
+            cy: 512.0,
+            w: 256.0,
+            h: 256.0,
+        });
+        let an = analyze_image(&img, WIDTH, HEIGHT, layout, black, white, None, af_box, &ref_stats, &params)
+            .expect("analysis");
+
+        let rect = CellRect::new(6, 1, 9, 14);
+        let p0 = region_stats_for_pair(&an, rect, Order::L, 0);
+        let p1 = region_stats_for_pair(&an, rect, Order::L, 1);
+        let p2 = region_stats_for_pair(&an, rect, Order::L, 2);
+        assert_eq!(p0.pair, Some(0));
+        assert_eq!(p1.pair, Some(1));
+        assert!(p0.is_detected());
+        assert!(p1.is_detected());
+        assert_ne!(p0.ln_r, p1.ln_r);
+        assert!(!p2.is_valid());
+
+        // Very high z_thresh must suppress detection in region_stats, AF summary, and compare_files.
+        let mut high_z = params;
+        high_z.z_thresh = 1e12;
+        let an_hi = analyze_image(&img, WIDTH, HEIGHT, layout, black, white, None, af_box, &ref_stats, &high_z)
+            .expect("analysis high z");
+        assert_eq!(region_stats(&an_hi, rect, Order::L).state, RegionState::NoTexture);
+        assert_eq!(an_hi.af[0].aggregate.state, RegionState::NoTexture);
+        let cmp = compare_files(&[Some(&an_hi)], Order::L);
+        assert_eq!(cmp.common_pair, None);
     }
 }
