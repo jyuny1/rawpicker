@@ -375,6 +375,7 @@ fn decode_raw_for_focus(
     let width = raw.width;
     let height = raw.height;
     let cpp = raw.cpp;
+    let clean_make = raw.camera.clean_make.clone();
     let clean_model = raw.camera.clean_model.clone();
     let layout = detect_bayer_layout(&raw.camera.cfa)?;
     let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
@@ -395,7 +396,7 @@ fn decode_raw_for_focus(
         return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
 
-    let bl_fix_result = if bl_fix && black_level_fix::is_nikon_z8_or_z9(&clean_model) {
+    let bl_fix_result = if bl_fix && black_level_fix::is_nikon_z8_or_z9(&clean_make, &clean_model) {
         let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
         black_level_fix::fix_black_level_in_place(&mut data, width, height, bl)
     } else {

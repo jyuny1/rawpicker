@@ -28,10 +28,14 @@ pub struct BlackLevelFixResult {
     pub counts_b2: [u64; 4],
 }
 
-/// Returns `true` if `clean_model` identifies a Nikon Z 8 or Z 9 (case-insensitive).
-pub fn is_nikon_z8_or_z9(clean_model: &str) -> bool {
-    let lower = clean_model.to_ascii_lowercase();
-    lower.contains("z 8") || lower.contains("z 9")
+/// Returns `true` if `make` and `model` identify a Nikon Z 8 or Z 9 (case-insensitive).
+pub fn is_nikon_z8_or_z9(make: &str, model: &str) -> bool {
+    if !make.to_ascii_lowercase().contains("nikon") {
+        return false;
+    }
+    let upper = model.trim().to_ascii_uppercase();
+    let normalized = upper.strip_prefix("NIKON ").unwrap_or(&upper).trim();
+    matches!(normalized, "Z 8" | "Z8" | "Z 9" | "Z9")
 }
 
 /// Computes the rounded green-channel black level from a 2x2 Bayer array, falling back to
@@ -464,10 +468,16 @@ mod tests {
 
     #[test]
     fn model_and_black_level_helpers() {
-        assert!(is_nikon_z8_or_z9("Z 8"));
-        assert!(is_nikon_z8_or_z9("nikon z 9"));
-        assert!(!is_nikon_z8_or_z9("Z 6_2"));
-        assert!(!is_nikon_z8_or_z9("EasyShare Z981"));
+        assert!(is_nikon_z8_or_z9("Nikon", "Z 8"));
+        assert!(is_nikon_z8_or_z9("NIKON CORPORATION", "NIKON Z 9"));
+        assert!(is_nikon_z8_or_z9("Nikon", "nikon z 9"));
+        assert!(is_nikon_z8_or_z9("Nikon", "Z8"));
+        assert!(is_nikon_z8_or_z9("Nikon", "Z9"));
+        assert!(!is_nikon_z8_or_z9("Nikon", "Z 80"));
+        assert!(!is_nikon_z8_or_z9("Nikon", "Z 90"));
+        assert!(!is_nikon_z8_or_z9("Canon", "Z 8"));
+        assert!(!is_nikon_z8_or_z9("Nikon", "Z 6_2"));
+        assert!(!is_nikon_z8_or_z9("Kodak", "EasyShare Z981"));
 
         assert_eq!(
             green_black_level_or_default(Some([1008.0, 1008.0, 1008.0, 1008.0]), (1, 0), (0, 1)),

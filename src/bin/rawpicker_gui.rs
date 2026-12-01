@@ -173,6 +173,7 @@ struct PreviewPayload {
 struct AnalysisPayload {
     job_id: u64,
     path: PathBuf,
+    black_level_fix_enabled: bool,
     metrics: AnalysisMetrics,
 }
 
@@ -188,6 +189,7 @@ struct RawDirectPayload {
     color_space: ColorSpace,
     show_clip: bool,
     use_dcp: bool,
+    black_level_fix_enabled: bool,
     dcp_profile_name: Option<String>,
     orig_w: usize,
     orig_h: usize,
@@ -210,6 +212,7 @@ enum WorkerEvent {
         color_space: ColorSpace,
         show_clip: bool,
         use_dcp: bool,
+        black_level_fix_enabled: bool,
         dcp_profile_name: Option<String>,
     },
     AnalysisReady(Box<AnalysisPayload>),
@@ -242,6 +245,7 @@ struct RawPreview {
     color_space: ColorSpace,
     show_clip: bool,
     use_dcp: bool,
+    black_level_fix_enabled: bool,
 }
 
 struct CachedPhoto {
@@ -525,6 +529,7 @@ impl RawPickerApp {
                             && rp.color_space == self.display_color_space
                             && rp.show_clip == self.raw_show_clip
                             && rp.use_dcp == self.raw_use_dcp
+                            && rp.black_level_fix_enabled == self.black_level_fix_enabled
                     });
                 self.cache.push_front(item);
                 if !needs_analysis {
@@ -576,12 +581,22 @@ impl RawPickerApp {
     }
 
     fn on_black_level_fix_toggled(&mut self) {
+        self.active_job_id = self.active_job_id.saturating_add(1);
+        let job_id = self.active_job_id;
+        self.latest_job_id.store(job_id, Ordering::Relaxed);
+
         for entry in &mut self.cache {
             entry.analysis = None;
             entry.analysis_error = None;
             entry.raw_preview = None;
         }
+        for badge in self.analyzed_badges.values_mut() {
+            badge.analyzed = false;
+            badge.af_ln_r = None;
+            badge.af_clipped_warn = false;
+        }
         self.in_flight_path = None;
+        self.loading_preview = false;
         self.loading_analysis = false;
         if self.view_mode != ViewMode::Single {
             return;
@@ -593,9 +608,6 @@ impl RawPickerApp {
             return;
         };
 
-        self.active_job_id = self.active_job_id.saturating_add(1);
-        let job_id = self.active_job_id;
-        self.latest_job_id.store(job_id, Ordering::Relaxed);
         self.in_flight_path = Some(path.clone());
         self.loading_preview = !self.has_cached_preview(&path);
         self.loading_analysis = true;
@@ -668,6 +680,7 @@ impl RawPickerApp {
                                 && rp.color_space == self.display_color_space
                                 && rp.show_clip == self.raw_show_clip
                                 && rp.use_dcp == self.raw_use_dcp
+                                && rp.black_level_fix_enabled == self.black_level_fix_enabled
                         })
                 });
                 if needs_redevelop {
@@ -895,6 +908,9 @@ impl RawPickerApp {
                     }
                 }
                 WorkerEvent::RawDirectReady(payload) => {
+                    if payload.black_level_fix_enabled != self.black_level_fix_enabled {
+                        continue;
+                    }
                     let is_manual = payload.exif.focus_mode == FocusMode::Manual;
                     self.analyzed_badges.insert(
                         payload.path.clone(),
@@ -928,6 +944,7 @@ impl RawPickerApp {
                         color_space: payload.color_space,
                         show_clip: payload.show_clip,
                         use_dcp: payload.use_dcp,
+                        black_level_fix_enabled: payload.black_level_fix_enabled,
                     };
 
                     let existing_jpeg = self
@@ -974,8 +991,19 @@ impl RawPickerApp {
                     color_space,
                     show_clip,
                     use_dcp,
+                    black_level_fix_enabled,
                     dcp_profile_name,
                 } => {
+                    let is_current_photo = self
+                        .selected_idx
+                        .and_then(|i| self.files.get(i))
+                        .is_some_and(|p| p == &path);
+                    if black_level_fix_enabled != self.black_level_fix_enabled
+                        || job_id != self.active_job_id
+                        || !is_current_photo
+                    {
+                        continue;
+                    }
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
                         let seq = self.color_tex_seq;
                         self.color_tex_seq = self.color_tex_seq.saturating_add(1);
@@ -999,6 +1027,7 @@ impl RawPickerApp {
                             color_space,
                             show_clip,
                             use_dcp,
+                            black_level_fix_enabled,
                         });
                         entry.dcp_profile_name = dcp_profile_name;
                         if entry.loupe_af_rect_norm.is_none() {
@@ -1007,6 +1036,9 @@ impl RawPickerApp {
                     }
                 }
                 WorkerEvent::AnalysisReady(payload) => {
+                    if payload.black_level_fix_enabled != self.black_level_fix_enabled {
+                        continue;
+                    }
                     let is_manual = self
                         .cache
                         .iter()
@@ -1057,10 +1089,10 @@ impl RawPickerApp {
                     path,
                     message,
                 } => {
-                    if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
-                        entry.analysis_error = Some(message.clone());
-                    }
                     if job_id == self.active_job_id {
+                        if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
+                            entry.analysis_error = Some(message.clone());
+                        }
                         self.loading_analysis = false;
                         self.in_flight_path = None;
                     }
@@ -3190,6 +3222,7 @@ fn worker_loop(
                                                     color_space: dst_color_space,
                                                     show_clip,
                                                     use_dcp,
+                                                    black_level_fix_enabled,
                                                     dcp_profile_name: dcp_name,
                                                     orig_w,
                                                     orig_h,
@@ -3212,14 +3245,17 @@ fn worker_loop(
                             if decode_and_send_embedded_jpeg(
                                 job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
                             ) {
-                                let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
-                                    AnalysisPayload {
-                                        job_id,
-                                        path,
-                                        metrics,
-                                    },
-                                )));
-                                egui_ctx.request_repaint();
+                                if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                    let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
+                                        AnalysisPayload {
+                                            job_id,
+                                            path,
+                                            black_level_fix_enabled,
+                                            metrics,
+                                        },
+                                    )));
+                                    egui_ctx.request_repaint();
+                                }
                             }
                         }
                         Err(e) => {
@@ -3285,28 +3321,38 @@ fn worker_loop(
                 ) {
                     Ok(metrics) => {
                         let used_gpu = metrics.used_gpu;
-                        let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(AnalysisPayload {
-                            job_id,
-                            path: path.clone(),
-                            metrics,
-                        })));
-                        egui_ctx.request_repaint();
-
                         if used_gpu {
-                            resident_photo =
-                                Some((path, exif, active_dcp, black_level_fix_enabled));
+                            resident_photo = Some((
+                                path.clone(),
+                                exif.clone(),
+                                active_dcp,
+                                black_level_fix_enabled,
+                            ));
                         } else {
                             resident_photo = None;
+                        }
+                        if latest_job_id.load(Ordering::Relaxed) == job_id {
+                            let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
+                                AnalysisPayload {
+                                    job_id,
+                                    path,
+                                    black_level_fix_enabled,
+                                    metrics,
+                                },
+                            )));
+                            egui_ctx.request_repaint();
                         }
                     }
                     Err(e) => {
                         resident_photo = None;
-                        let _ = evt_tx.send(WorkerEvent::AnalysisError {
-                            job_id,
-                            path,
-                            message: e,
-                        });
-                        egui_ctx.request_repaint();
+                        if latest_job_id.load(Ordering::Relaxed) == job_id {
+                            let _ = evt_tx.send(WorkerEvent::AnalysisError {
+                                job_id,
+                                path,
+                                message: e,
+                            });
+                            egui_ctx.request_repaint();
+                        }
                     }
                 }
             }
@@ -3418,6 +3464,7 @@ fn worker_loop(
                             color_space: dst_color_space,
                             show_clip,
                             use_dcp,
+                            black_level_fix_enabled,
                             dcp_profile_name: dcp_name,
                         });
                         egui_ctx.request_repaint();
@@ -3917,6 +3964,7 @@ fn upload_path_to_gpu_for_develop(
     let width = raw.width;
     let height = raw.height;
     let cpp = raw.cpp;
+    let clean_make = raw.camera.clean_make.clone();
     let clean_model = raw.camera.clean_model.clone();
     let layout = detect_bayer_layout(&raw.camera.cfa)?;
     let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
@@ -3935,7 +3983,7 @@ fn upload_path_to_gpu_for_develop(
     if cpp != 1 {
         return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
-    if black_level_fix_enabled && black_level_fix::is_nikon_z8_or_z9(&clean_model) {
+    if black_level_fix_enabled && black_level_fix::is_nikon_z8_or_z9(&clean_make, &clean_model) {
         let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
         let _ = black_level_fix::fix_black_level_in_place(&mut data, width, height, bl);
     }
@@ -4027,6 +4075,7 @@ fn run_stage2_analysis(
     let width = raw.width;
     let height = raw.height;
     let cpp = raw.cpp;
+    let clean_make = raw.camera.clean_make.clone();
     let clean_model = raw.camera.clean_model.clone();
     let layout = detect_bayer_layout(&raw.camera.cfa)?;
     let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
@@ -4047,8 +4096,9 @@ fn run_stage2_analysis(
         return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
 
-    let (black_level_fix, black_level_fix_ms) =
-        if black_level_fix_enabled && black_level_fix::is_nikon_z8_or_z9(&clean_model) {
+    let (black_level_fix, black_level_fix_ms) = if black_level_fix_enabled
+        && black_level_fix::is_nikon_z8_or_z9(&clean_make, &clean_model)
+    {
             let bl =
                 black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
             let t_bl = Instant::now();
