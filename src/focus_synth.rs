@@ -5,8 +5,8 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use crate::focus::{
-    analyze_image, compute_gate_sweep_data, count_clumps_per_cell, region_stats_for_pair,
-    BayerLayout, FocusParams, Order, ReferenceStats, RegionState, RegionSummary,
+    analyze_image, compute_gate_sweep_data, compute_reference_stats, count_clumps_per_cell,
+    region_stats_for_pair, BayerLayout, FocusParams, Order, RegionState, RegionSummary,
 };
 use crate::sharpness::CellRect;
 use crate::synth::{

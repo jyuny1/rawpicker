@@ -912,12 +912,12 @@ pub fn compute_reference_stats(params: &FocusParams) -> Result<ReferenceStats, S
     let mut all_cell_sums: [[Vec<f64>; 3]; 2] = Default::default();
     let mut all_ec = Vec::new();
 
-    for acc in per_img {
+    for mut acc in per_img {
         total_cnt += acc.n_cnt;
         for o in 0..2 {
             for k in 0..3 {
                 total_sum[o][k] += acc.n_sum[o][k];
-                all_cell_sums[o][k].extend(acc.cell_sums[o][k]);
+                all_cell_sums[o][k].extend(std::mem::take(&mut acc.cell_sums[o][k]));
             }
         }
         all_ec.extend(acc.ec_samples);
