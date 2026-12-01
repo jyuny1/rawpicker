@@ -25,15 +25,15 @@ const PARALLEL_THRESHOLD_BYTES: usize = 256 * 1024;
 const ENCODE_LUT_LEN: usize = 4096;
 
 const MAT_ADOBE_TO_SRGB: [[f32; 3]; 3] = [
-    [1.3983556, -0.3983556, 0.0],
+    [1.3983557, -0.3983557, 0.0],
     [0.0, 1.0, 0.0],
-    [0.0, -0.0429383, 1.0429383],
+    [0.0, -0.0429290, 1.0429290],
 ];
 
 const MAT_ADOBE_TO_DISPLAY_P3: [[f32; 3]; 3] = [
-    [1.1502260, -0.1502260, 0.0],
-    [0.0, 1.0, 0.0],
-    [0.0, -0.0159268, 1.0159268],
+    [1.1500944, -0.1500944, 0.0],
+    [0.0464173, 0.9535827, 0.0],
+    [0.0238876, 0.0265048, 0.9496076],
 ];
 
 const MAT_SRGB_TO_DISPLAY_P3: [[f32; 3]; 3] = [
@@ -43,21 +43,21 @@ const MAT_SRGB_TO_DISPLAY_P3: [[f32; 3]; 3] = [
 ];
 
 const MAT_SRGB_TO_ADOBE: [[f32; 3]; 3] = [
-    [0.7151232, 0.2848768, 0.0],
+    [0.7151256, 0.2848744, 0.0],
     [0.0, 1.0, 0.0],
-    [0.0, 0.0411706, 0.9588294],
+    [0.0, 0.0411619, 0.9588381],
 ];
 
 const MAT_DISPLAY_P3_TO_SRGB: [[f32; 3]; 3] = [
-    [1.2249401, -0.2249401, 0.0],
-    [-0.0420569, 1.0420569, 0.0],
-    [-0.0196376, -0.0786361, 1.0982737],
+    [1.2249402, -0.2249402, 0.0],
+    [-0.0420570, 1.0420570, 0.0],
+    [-0.0196376, -0.0786360, 1.0982736],
 ];
 
 const MAT_DISPLAY_P3_TO_ADOBE: [[f32; 3]; 3] = [
-    [0.8693944, 0.1306056, 0.0],
-    [0.0, 1.0, 0.0],
-    [0.0, 0.0156771, 0.9843229],
+    [0.8640051, 0.1359949, 0.0],
+    [-0.0420570, 1.0420570, 0.0],
+    [-0.0205604, -0.0325061, 1.0530665],
 ];
 
 static SRGB_DECODE_LUT: OnceLock<[f32; 256]> = OnceLock::new();
@@ -272,6 +272,80 @@ mod tests {
             );
         }
         assert_eq!(back_from_p3[3], 255);
+
+        let adobe_to_p3 = convert_rgba(&sample, ColorSpace::AdobeRgb, ColorSpace::DisplayP3);
+        let back_from_adobe_p3 = convert_rgba(&adobe_to_p3, ColorSpace::DisplayP3, ColorSpace::AdobeRgb);
+        for c in 0..3 {
+            assert!(
+                abs_diff(back_from_adobe_p3[c], sample[c]) <= 1,
+                "Adobe->P3->Adobe channel {c}: {} vs {}",
+                back_from_adobe_p3[c],
+                sample[c]
+            );
+        }
+        assert_eq!(back_from_adobe_p3[3], 255);
+    }
+
+    fn mat_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+        let mut out = [[0.0f32; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            }
+        }
+        out
+    }
+
+    fn assert_mat_approx_eq(lhs: &[[f32; 3]; 3], rhs: &[[f32; 3]; 3], tol: f32, label: &str) {
+        for i in 0..3 {
+            for j in 0..3 {
+                let diff = (lhs[i][j] - rhs[i][j]).abs();
+                assert!(
+                    diff <= tol,
+                    "{label} mismatch at [{i}][{j}]: {} vs {} (diff {diff})",
+                    lhs[i][j],
+                    rhs[i][j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_matrix_transitivity_and_inverses() {
+        const TOL: f32 = 1e-5;
+        let identity = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        // Explicit transitivity check: M(srgb->p3) * M(adobe->srgb) == M(adobe->p3)
+        let adobe_via_srgb_to_p3 = mat_mul(&MAT_SRGB_TO_DISPLAY_P3, &MAT_ADOBE_TO_SRGB);
+        assert_mat_approx_eq(
+            &adobe_via_srgb_to_p3,
+            &MAT_ADOBE_TO_DISPLAY_P3,
+            TOL,
+            "M(srgb->p3) * M(adobe->srgb) == M(adobe->p3)",
+        );
+
+        // All ordered transitivity triples and inverse pairs
+        for &a in &ALL_SPACES {
+            for &b in &ALL_SPACES {
+                let prod_inv = mat_mul(matrix_for(a, b), matrix_for(b, a));
+                assert_mat_approx_eq(
+                    &prod_inv,
+                    &identity,
+                    TOL,
+                    &format!("M({a:?}->{b:?}) * M({b:?}->{a:?}) == I"),
+                );
+
+                for &c in &ALL_SPACES {
+                    let composed = mat_mul(matrix_for(b, c), matrix_for(a, b));
+                    assert_mat_approx_eq(
+                        &composed,
+                        matrix_for(a, c),
+                        TOL,
+                        &format!("M({b:?}->{c:?}) * M({a:?}->{b:?}) == M({a:?}->{c:?})"),
+                    );
+                }
+            }
+        }
     }
 
     #[test]
