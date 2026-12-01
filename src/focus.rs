@@ -1,6 +1,7 @@
 //! Single-photo focus measurement (`focus_map` v1) CPU reference pipeline.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 
 use rayon::prelude::*;
 
@@ -24,6 +25,9 @@ pub const SE_LNR_COV_FLOOR_FACTOR: f64 = 0.25;
 
 /// Minimum number of AF cells with `n_r > 0` required for leave-one-cell-out jackknife.
 pub const JACKKNIFE_MIN_CELLS: usize = 4;
+
+/// Default cross-photo magnification/scale uncertainty `sigma_scale` for v1.1 group ranking.
+pub const DEFAULT_SIGMA_SCALE: f64 = 0.07;
 
 /// Derivative order used for multi-band energy computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +460,98 @@ pub struct FileComparisonEntry {
 pub struct MultiFileComparison {
     pub common_pair: Option<usize>,
     pub entries: Vec<Option<FileComparisonEntry>>,
+}
+
+/// Parsed row from a `--groups <tsv>` file (keyed by file basename).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupFileEntry {
+    pub file: String,
+    pub fnumber: String,
+    pub eye: bool,
+}
+
+/// Reason a photo was not ranked in group comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankReason {
+    NoGroupsFile,
+    NotInGroupsFile,
+    NotEye,
+    JkInsufficient,
+    SingleInGroup,
+    NoCommonPair,
+    AnalysisError,
+}
+
+impl RankReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            RankReason::NoGroupsFile => "no groups file",
+            RankReason::NotInGroupsFile => "not in groups file",
+            RankReason::NotEye => "not eye",
+            RankReason::JkInsufficient => "jk_insufficient",
+            RankReason::SingleInGroup => "single in f-number group",
+            RankReason::NoCommonPair => "no common pair",
+            RankReason::AnalysisError => "analysis error",
+        }
+    }
+}
+
+/// Group-ranking result for a single input photo.
+#[derive(Debug, Clone)]
+pub struct GroupFileResult {
+    pub group: Option<String>,
+    pub common_pair: Option<usize>,
+    pub state: RegionState,
+    pub common_ln_r: Option<f64>,
+    pub common_se_indep: Option<f64>,
+    pub common_se_cov: Option<f64>,
+    pub common_sigma_jk: Option<f64>,
+    pub common_se_tot: Option<f64>,
+    pub common_p75_ln_r: Option<f64>,
+    pub rank: Option<usize>,
+    pub tie_group: Option<usize>,
+    pub grp_tie_label: Option<String>,
+    pub rank_reason: Option<RankReason>,
+}
+
+impl GroupFileResult {
+    fn unranked(group: Option<String>, reason: RankReason) -> Self {
+        Self {
+            group,
+            common_pair: None,
+            state: RegionState::NoTexture,
+            common_ln_r: None,
+            common_se_indep: None,
+            common_se_cov: None,
+            common_sigma_jk: None,
+            common_se_tot: None,
+            common_p75_ln_r: None,
+            rank: None,
+            tie_group: None,
+            grp_tie_label: None,
+            rank_reason: Some(reason),
+        }
+    }
+}
+
+/// Pairwise comparison row within a ranked FNumber group (`pairs.tsv`).
+#[derive(Debug, Clone)]
+pub struct PairwiseComparisonRow {
+    pub group: String,
+    pub file_i: String,
+    pub file_j: String,
+    pub ln_r_i: Option<f64>,
+    pub ln_r_j: Option<f64>,
+    pub dln_r: Option<f64>,
+    pub se_tot_pair: Option<f64>,
+    pub label: String,
+}
+
+/// Complete v1.1 group-ranking output across all input files.
+#[derive(Debug, Clone)]
+pub struct GroupRankingResult {
+    pub files: Vec<GroupFileResult>,
+    pub pairs: Vec<PairwiseComparisonRow>,
 }
 
 /// Intermediate per-pixel gate & clip buffers for fast `(k, n_min)` threshold sweeps (T2).
@@ -2856,11 +2952,12 @@ pub fn analyze_image<T: BayerSample>(
     })
 }
 
-/// Assign tie-group IDs (`1, 2, ...` in descending rank order) to `(lnR, SE)` items.
+/// Assign tie-group IDs (`1, 2, ...` in descending rank order) to `(lnR, SE)` items
+/// with cross-photo scale uncertainty `sigma_scale`.
 ///
-/// Two items differ iff `|lnR_i - lnR_j| >= 3 * sqrt(SE_i^2 + SE_j^2)`.
+/// Two items differ iff `|lnR_i - lnR_j| >= 3 * sqrt(SE_i^2 + SE_j^2 + sigma_scale^2)`.
 /// Items linked by ties form connected components numbered by their highest rank.
-pub fn assign_tie_groups(items: &[(f64, f64)]) -> Vec<usize> {
+pub fn assign_tie_groups_with_scale(items: &[(f64, f64)], sigma_scale: f64) -> Vec<usize> {
     let n = items.len();
     if n == 0 {
         return Vec::new();
@@ -2871,6 +2968,7 @@ pub fn assign_tie_groups(items: &[(f64, f64)]) -> Vec<usize> {
     let mut group_id = vec![0usize; n];
     let mut current_group = 0usize;
     let mut queue = VecDeque::new();
+    let s2_scale = sigma_scale * sigma_scale;
 
     for &start in &order {
         if group_id[start] != 0 {
@@ -2887,7 +2985,7 @@ pub fn assign_tie_groups(items: &[(f64, f64)]) -> Vec<usize> {
                     continue;
                 }
                 let (lv, sv) = items[v];
-                let thresh = TIE_GROUP_SE_MULT * (su * su + sv * sv).sqrt();
+                let thresh = TIE_GROUP_SE_MULT * (su * su + sv * sv + s2_scale).sqrt();
                 if (lu - lv).abs() < thresh {
                     group_id[v] = current_group;
                     queue.push_back(v);
@@ -2897,6 +2995,447 @@ pub fn assign_tie_groups(items: &[(f64, f64)]) -> Vec<usize> {
     }
 
     group_id
+}
+
+/// Assign tie-group IDs (`1, 2, ...` in descending rank order) to `(lnR, SE)` items.
+///
+/// Two items differ iff `|lnR_i - lnR_j| >= 3 * sqrt(SE_i^2 + SE_j^2)`.
+/// Items linked by ties form connected components numbered by their highest rank.
+pub fn assign_tie_groups(items: &[(f64, f64)]) -> Vec<usize> {
+    assign_tie_groups_with_scale(items, 0.0)
+}
+
+/// Pairwise total SE: `sqrt(se_tot_i^2 + se_tot_j^2 + sigma_scale^2)`.
+#[inline]
+pub fn se_tot_pair(se_tot_i: f64, se_tot_j: f64, sigma_scale: f64) -> f64 {
+    (se_tot_i * se_tot_i + se_tot_j * se_tot_j + sigma_scale * sigma_scale).sqrt()
+}
+
+/// Pairwise comparison label with `(provisional)` suffix:
+/// `"different (provisional)"` iff `|lnR_i - lnR_j| >= 3 * se_tot_pair_val`,
+/// else `"tie (provisional)"`.
+#[inline]
+pub fn pairwise_label_provisional(
+    ln_r_i: f64,
+    ln_r_j: f64,
+    se_tot_pair_val: f64,
+) -> &'static str {
+    if (ln_r_i - ln_r_j).abs() >= TIE_GROUP_SE_MULT * se_tot_pair_val {
+        "different (provisional)"
+    } else {
+        "tie (provisional)"
+    }
+}
+
+fn file_basename(path: &str) -> &str {
+    Path::new(path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_else(|| path.trim())
+}
+
+/// Parse a `--groups <tsv>` table with columns `file`, `fnumber`, `eye` (`1`/`0`),
+/// keyed by file basename.
+pub fn parse_groups_tsv(content: &str) -> Result<BTreeMap<String, GroupFileEntry>, String> {
+    let mut lines = content
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        });
+
+    let (_, header_line) = lines
+        .next()
+        .ok_or_else(|| "Groups file is empty".to_string())?;
+    let headers: Vec<&str> = header_line.split('\t').map(|s| s.trim()).collect();
+
+    let find_col = |name: &str| -> Result<usize, String> {
+        headers
+            .iter()
+            .position(|&h| h == name)
+            .ok_or_else(|| format!("Groups file missing required column '{name}'"))
+    };
+
+    let idx_file = find_col("file")?;
+    let idx_fnumber = find_col("fnumber")?;
+    let idx_eye = find_col("eye")?;
+
+    let mut map = BTreeMap::new();
+    for (line_idx, line) in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < headers.len() {
+            return Err(format!(
+                "Groups line {} has {} columns, expected {}",
+                line_idx + 1,
+                fields.len(),
+                headers.len()
+            ));
+        }
+
+        let raw_file = fields[idx_file].trim();
+        if raw_file.is_empty() {
+            return Err(format!("Groups line {} has empty 'file' column", line_idx + 1));
+        }
+        let basename = file_basename(raw_file).to_string();
+
+        let eye = match fields[idx_eye].trim() {
+            "1" => true,
+            "0" => false,
+            other => {
+                return Err(format!(
+                    "Groups line {} has invalid eye '{other}': expected 1 or 0",
+                    line_idx + 1
+                ));
+            }
+        };
+
+        let fnumber = fields[idx_fnumber].trim().to_string();
+        if eye && fnumber.is_empty() {
+            return Err(format!(
+                "Groups line {} has empty 'fnumber' for eye=1 file '{}'",
+                line_idx + 1,
+                basename
+            ));
+        }
+
+        if map.contains_key(&basename) {
+            return Err(format!("Duplicate file '{basename}' in groups file"));
+        }
+
+        map.insert(
+            basename.clone(),
+            GroupFileEntry {
+                file: basename,
+                fnumber,
+                eye,
+            },
+        );
+    }
+
+    Ok(map)
+}
+
+/// Rank photos within `(eye=1, FNumber)` groups using covariance+jackknife SE (`se_tot`)
+/// and cross-photo scale uncertainty `sigma_scale`.
+pub fn rank_groups(
+    file_names: &[String],
+    analyses: &[Option<&FocusAnalysis>],
+    groups: Option<&BTreeMap<String, GroupFileEntry>>,
+    order: Order,
+    sigma_scale: f64,
+) -> GroupRankingResult {
+    let o = order.idx();
+    let n = file_names.len();
+    let mut file_results: Vec<GroupFileResult> = Vec::with_capacity(n);
+
+    let Some(gmap) = groups else {
+        for _ in 0..n {
+            file_results.push(GroupFileResult::unranked(None, RankReason::NoGroupsFile));
+        }
+        return GroupRankingResult {
+            files: file_results,
+            pairs: Vec::new(),
+        };
+    };
+
+    let mut fnumber_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let base = file_basename(&file_names[i]);
+        let Some(g_entry) = gmap.get(base) else {
+            file_results.push(GroupFileResult::unranked(None, RankReason::NotInGroupsFile));
+            continue;
+        };
+        if !g_entry.eye {
+            file_results.push(GroupFileResult::unranked(None, RankReason::NotEye));
+            continue;
+        }
+        let group_key = g_entry.fnumber.clone();
+        let Some(an) = analyses.get(i).copied().flatten() else {
+            file_results.push(GroupFileResult::unranked(
+                Some(group_key),
+                RankReason::AnalysisError,
+            ));
+            continue;
+        };
+        if an.af[o].jk_insufficient {
+            file_results.push(GroupFileResult::unranked(
+                Some(group_key),
+                RankReason::JkInsufficient,
+            ));
+            continue;
+        }
+        file_results.push(GroupFileResult::unranked(
+            Some(group_key.clone()),
+            RankReason::NoCommonPair,
+        ));
+        fnumber_groups.entry(group_key).or_default().push(i);
+    }
+
+    let mut pairs = Vec::new();
+
+    for (group_key, mut member_indices) in fnumber_groups {
+        loop {
+            if member_indices.len() < 2 {
+                for &idx in &member_indices {
+                    file_results[idx].rank_reason = Some(RankReason::SingleInGroup);
+                }
+                break;
+            }
+
+            let is_common = |k: usize| -> bool {
+                member_indices.iter().all(|&idx| {
+                    let an = analyses[idx].expect("validated Some(an)");
+                    let Some(rect) = an.af[o].af_cell_rect else {
+                        return false;
+                    };
+                    let x1 = rect.x.saturating_add(rect.w).min(an.grid_w);
+                    let y1 = rect.y.saturating_add(rect.h).min(an.grid_h);
+                    let mut p1 = 0.0_f64;
+                    let mut var1 = 0.0_f64;
+                    for cy in rect.y.min(an.grid_h)..y1 {
+                        for cx in rect.x.min(an.grid_w)..x1 {
+                            let c = &an.cells[cy * an.grid_w + cx];
+                            p1 += c.bands[o][k + 1].p;
+                            var1 += c.bands[o][k + 1].var_sum;
+                        }
+                    }
+                    let se1 = var1.sqrt();
+                    se1 > 0.0 && (p1 / se1) >= an.z_thresh
+                })
+            };
+
+            let common_pair = if is_common(0) {
+                Some(0)
+            } else if is_common(1) {
+                Some(1)
+            } else {
+                None
+            };
+
+            let Some(kc) = common_pair else {
+                for &idx in &member_indices {
+                    file_results[idx].rank_reason = Some(RankReason::NoCommonPair);
+                }
+                break;
+            };
+
+            struct MemberEval {
+                file_idx: usize,
+                ln_r: Option<f64>,
+                se_indep: Option<f64>,
+                se_cov: Option<f64>,
+                sigma_jk: Option<f64>,
+                se_tot: Option<f64>,
+                p75_ln_r: Option<f64>,
+                detected: bool,
+            }
+
+            let mut evals: Vec<MemberEval> = Vec::with_capacity(member_indices.len());
+            let mut removed_jk: Vec<usize> = Vec::new();
+
+            for &idx in &member_indices {
+                let an = analyses[idx].expect("validated Some(an)");
+                let rect = an.af[o].af_cell_rect.expect("validated rect in is_common");
+                let x1 = rect.x.saturating_add(rect.w).min(an.grid_w);
+                let y1 = rect.y.saturating_add(rect.h).min(an.grid_h);
+
+                let mut p0 = 0.0_f64;
+                let mut p1 = 0.0_f64;
+                let mut var0 = 0.0_f64;
+                let mut var1 = 0.0_f64;
+                let mut n_nd = 0usize;
+                let mut det_vals = Vec::new();
+
+                for cy in rect.y.min(an.grid_h)..y1 {
+                    for cx in rect.x.min(an.grid_w)..x1 {
+                        let c = &an.cells[cy * an.grid_w + cx];
+                        p0 += c.bands[o][kc].p;
+                        p1 += c.bands[o][kc + 1].p;
+                        var0 += c.bands[o][kc].var_sum;
+                        var1 += c.bands[o][kc + 1].var_sum;
+
+                        let r = &c.ratios[o][kc];
+                        if r.valid {
+                            if let Some(lr) = r.ln_r {
+                                det_vals.push(lr);
+                            } else {
+                                n_nd += 1;
+                            }
+                        }
+                    }
+                }
+
+                let se0 = var0.sqrt();
+                let z0 = if se0 > 0.0 { p0 / se0 } else { 0.0 };
+
+                let af_p75 = if n_nd + det_vals.len() == 0 {
+                    None
+                } else {
+                    det_vals.sort_unstable_by(f64::total_cmp);
+                    let n_val = n_nd + det_vals.len();
+                    let p_idx = 0.75 * (n_val - 1) as f64;
+                    let lo = p_idx.floor() as usize;
+                    let hi = p_idx.ceil() as usize;
+                    if lo < n_nd {
+                        None
+                    } else {
+                        let frac = p_idx - lo as f64;
+                        Some(det_vals[lo - n_nd] * (1.0 - frac) + det_vals[hi - n_nd] * frac)
+                    }
+                };
+
+                if z0 >= an.z_thresh && p0 > 0.0 && p1 > 0.0 {
+                    let se1 = var1.sqrt();
+                    let ln_r = (p0 / p1).ln();
+                    let rk0 = se0 / p0;
+                    let rk1 = se1 / p1;
+                    let (se_cov, se_indep, _) =
+                        se_lnr_with_cov(rk0, rk1, an.rho0_k[o][kc]);
+                    let sigma_jk = if an.af[o].aggregate.pair == Some(kc) {
+                        an.af[o].sigma_jk
+                    } else {
+                        af_jackknife_sigma(an, order, kc)
+                    };
+                    let Some(sjk) = sigma_jk else {
+                        removed_jk.push(idx);
+                        continue;
+                    };
+                    let se_tot = se_tot_photo(se_cov, sjk);
+                    evals.push(MemberEval {
+                        file_idx: idx,
+                        ln_r: Some(ln_r),
+                        se_indep: Some(se_indep),
+                        se_cov: Some(se_cov),
+                        sigma_jk: Some(sjk),
+                        se_tot: Some(se_tot),
+                        p75_ln_r: af_p75,
+                        detected: true,
+                    });
+                } else {
+                    evals.push(MemberEval {
+                        file_idx: idx,
+                        ln_r: None,
+                        se_indep: None,
+                        se_cov: None,
+                        sigma_jk: None,
+                        se_tot: None,
+                        p75_ln_r: af_p75,
+                        detected: false,
+                    });
+                }
+            }
+
+            if !removed_jk.is_empty() {
+                for &idx in &removed_jk {
+                    file_results[idx].rank_reason = Some(RankReason::JkInsufficient);
+                }
+                member_indices.retain(|idx| !removed_jk.contains(idx));
+                continue;
+            }
+
+            let mut detected_evals: Vec<&MemberEval> =
+                evals.iter().filter(|e| e.detected).collect();
+            let not_detected_evals: Vec<&MemberEval> =
+                evals.iter().filter(|e| !e.detected).collect();
+
+            detected_evals.sort_by(|a, b| {
+                b.ln_r
+                    .expect("detected")
+                    .total_cmp(&a.ln_r.expect("detected"))
+            });
+
+            let tie_items: Vec<(f64, f64)> = detected_evals
+                .iter()
+                .map(|e| (e.ln_r.expect("detected"), e.se_tot.expect("detected")))
+                .collect();
+            let tie_groups = assign_tie_groups_with_scale(&tie_items, sigma_scale);
+            let max_group = tie_groups.iter().copied().max().unwrap_or(0);
+
+            for (rank_idx, ev) in detected_evals.iter().enumerate() {
+                let tg = tie_groups[rank_idx];
+                let res = &mut file_results[ev.file_idx];
+                res.common_pair = Some(kc);
+                res.state = RegionState::Detected;
+                res.common_ln_r = ev.ln_r;
+                res.common_se_indep = ev.se_indep;
+                res.common_se_cov = ev.se_cov;
+                res.common_sigma_jk = ev.sigma_jk;
+                res.common_se_tot = ev.se_tot;
+                res.common_p75_ln_r = ev.p75_ln_r;
+                res.rank = Some(rank_idx + 1);
+                res.tie_group = Some(tg);
+                res.grp_tie_label = Some(format!("tie_group {tg} (provisional)"));
+                res.rank_reason = None;
+            }
+
+            let lowest_rank = detected_evals.len() + 1;
+            let nd_tie_group = max_group + 1;
+            for ev in &not_detected_evals {
+                let res = &mut file_results[ev.file_idx];
+                res.common_pair = Some(kc);
+                res.state = RegionState::NotDetected;
+                res.common_ln_r = None;
+                res.common_se_indep = None;
+                res.common_se_cov = None;
+                res.common_sigma_jk = None;
+                res.common_se_tot = None;
+                res.common_p75_ln_r = ev.p75_ln_r;
+                res.rank = Some(lowest_rank);
+                res.tie_group = Some(nd_tie_group);
+                res.grp_tie_label = Some("not detected (provisional)".to_string());
+                res.rank_reason = None;
+            }
+
+            let mut ordered: Vec<&MemberEval> = Vec::with_capacity(evals.len());
+            ordered.extend(detected_evals.iter().copied());
+            ordered.extend(not_detected_evals.iter().copied());
+
+            for a in 0..ordered.len() {
+                for b in (a + 1)..ordered.len() {
+                    let ea = ordered[a];
+                    let eb = ordered[b];
+                    let fa = file_basename(&file_names[ea.file_idx]).to_string();
+                    let fb = file_basename(&file_names[eb.file_idx]).to_string();
+                    match (ea.ln_r, ea.se_tot, eb.ln_r, eb.se_tot) {
+                        (Some(la), Some(sa), Some(lb), Some(sb)) => {
+                            let se_pair = se_tot_pair(sa, sb, sigma_scale);
+                            let label = pairwise_label_provisional(la, lb, se_pair).to_string();
+                            pairs.push(PairwiseComparisonRow {
+                                group: group_key.clone(),
+                                file_i: fa,
+                                file_j: fb,
+                                ln_r_i: Some(la),
+                                ln_r_j: Some(lb),
+                                dln_r: Some(la - lb),
+                                se_tot_pair: Some(se_pair),
+                                label,
+                            });
+                        }
+                        _ => {
+                            pairs.push(PairwiseComparisonRow {
+                                group: group_key.clone(),
+                                file_i: fa,
+                                file_j: fb,
+                                ln_r_i: ea.ln_r,
+                                ln_r_j: eb.ln_r,
+                                dln_r: None,
+                                se_tot_pair: None,
+                                label: "not detected (provisional)".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            break;
+        }
+    }
+
+    GroupRankingResult {
+        files: file_results,
+        pairs,
+    }
 }
 
 /// Step 12: Multi-file comparison on common pair `k_c` for one derivative order.
@@ -3505,5 +4044,315 @@ mod tests {
         let an_low = analyze_image(&img, WIDTH, HEIGHT, layout, black, white, None, af_box, &ref_stats, &params)
             .expect("analysis high z_low");
         assert!(an_low.af[0].low_snr);
+    }
+
+    fn make_group_test_analysis(
+        cell_specs: &[(usize, f64, f64, f64)],
+        var_per_band: [f64; 3],
+    ) -> FocusAnalysis {
+        let grid_w = cell_specs.len().max(1);
+        let grid_h = 1usize;
+        let z_thresh = 3.0;
+        let rho0_k = [[0.2, 0.2], [0.2, 0.2]];
+        let n_k = [[1.0; 3]; 2];
+
+        let mut cells = Vec::with_capacity(grid_w);
+        for (cx, &(n_r, p0, p1, p2)) in cell_specs.iter().enumerate() {
+            let ps = [p0, p1, p2];
+            let mut bands = [[BandCellStats::default(); 3]; 2];
+            let mut ratios = [[RatioStats::default(); 2]; 2];
+            for k in 0..3 {
+                let se = var_per_band[k].sqrt();
+                let z = if se > 0.0 { ps[k] / se } else { 0.0 };
+                bands[0][k] = BandCellStats {
+                    s_e: ps[k],
+                    p: ps[k],
+                    var_sum: var_per_band[k],
+                    se,
+                    z,
+                };
+            }
+            for k in 0..2 {
+                let valid = bands[0][k + 1].z >= z_thresh;
+                let detected = valid && bands[0][k].z >= z_thresh && ps[k] > 0.0 && ps[k + 1] > 0.0;
+                ratios[0][k] = RatioStats {
+                    valid,
+                    detected,
+                    ln_r: if detected { Some((ps[k] / ps[k + 1]).ln()) } else { None },
+                    se: None,
+                    se_lnr_cov: None,
+                    se_lnr_indep: None,
+                    se_cov_clamped: false,
+                };
+            }
+            cells.push(CellData {
+                cx,
+                cy: 0,
+                x0: cx * 64,
+                y0: 0,
+                w_hr: 32,
+                h_hr: 32,
+                textured: n_r > 0,
+                clumps: if n_r > 0 { 2 } else { 0 },
+                clip_px: 0,
+                n_r,
+                s_g: n_r as f64 * 100.0,
+                bands,
+                ratios,
+            });
+        }
+
+        let rect = Some(CellRect::new(0, 0, grid_w, grid_h));
+        let af_l = compute_af_summary(
+            &cells,
+            grid_w,
+            grid_h,
+            0.0,
+            0.0,
+            &n_k,
+            &rho0_k,
+            rect,
+            z_thresh,
+            0.0,
+            Order::L,
+        );
+        let af_g = compute_af_summary(
+            &cells,
+            grid_w,
+            grid_h,
+            0.0,
+            0.0,
+            &n_k,
+            &rho0_k,
+            None,
+            z_thresh,
+            0.0,
+            Order::G,
+        );
+        let empty_frame = FrameMapSummary {
+            frame_pair: None,
+            peak_ln_r: None,
+            se_peak: None,
+            in_focus_cells: 0,
+            in_focus_bbox: None,
+            in_focus_centroid: None,
+            af_overlap: false,
+            cell_in_focus: vec![false; grid_w],
+            cell_frame_ln_r: vec![None; grid_w],
+            cell_frame_se: vec![None; grid_w],
+            cell_frame_state: vec![RegionState::NoTexture; grid_w],
+        };
+
+        FocusAnalysis {
+            width: grid_w * 64,
+            height: 64,
+            half_w: grid_w * 32,
+            half_h: 32,
+            grid_w,
+            grid_h,
+            z_thresh,
+            rho0_k,
+            noise_fit: NoiseFitResult {
+                kind: NoiseFitKind::Override,
+                a: 0.0,
+                b: 0.0,
+                se_a: 0.0,
+                se_b: 0.0,
+                n_tiles: 0,
+                n_bins: 0,
+            },
+            mismatch: MismatchResult {
+                eps: 0.0,
+                se_eps: 0.0,
+                equalized: false,
+            },
+            gate: GateResult {
+                s_emp: None,
+                s_analytic: 1.0,
+                s_ratio: None,
+                noise_model_suspect: false,
+            },
+            cells,
+            af: [af_l, af_g],
+            frame: [empty_frame.clone(), empty_frame],
+        }
+    }
+
+    #[test]
+    fn pairwise_label_and_tie_groups_with_sigma_scale() {
+        let se_i = 0.03_f64;
+        let se_j = 0.04_f64;
+        let sigma_scale = DEFAULT_SIGMA_SCALE; // 0.07
+
+        // SE_tot_pair = sqrt(0.03^2 + 0.04^2 + 0.07^2) = sqrt(0.0074) ~ 0.086023
+        let pair_se = se_tot_pair(se_i, se_j, sigma_scale);
+        let expected_se = (0.03_f64 * 0.03 + 0.04 * 0.04 + 0.07 * 0.07).sqrt();
+        assert!((pair_se - expected_se).abs() < 1e-12);
+
+        // |dlnR| = 0.20 < 3 * 0.086023 = 0.25807 -> tie (with sigma_scale=0.07),
+        // even though without sigma_scale 3 * 0.05 = 0.15 <= 0.20 would be different.
+        assert_eq!(pairwise_label_provisional(1.20, 1.00, pair_se), "tie (provisional)");
+        assert_eq!(
+            pairwise_label_provisional(1.20, 1.00, se_tot_pair(se_i, se_j, 0.0)),
+            "different (provisional)"
+        );
+
+        // |dlnR| = 0.30 >= 3 * 0.086023 -> different (provisional)
+        assert_eq!(
+            pairwise_label_provisional(1.30, 1.00, pair_se),
+            "different (provisional)"
+        );
+
+        // Tie groups respect sigma_scale: 1.20 and 1.00 tie together (group 1), 0.70 is separate (group 2).
+        let items = vec![(1.00, se_j), (1.20, se_i), (0.70, se_j)];
+        let tg = assign_tie_groups_with_scale(&items, sigma_scale);
+        assert_eq!(tg[1], 1);
+        assert_eq!(tg[0], 1);
+        assert_eq!(tg[2], 2);
+    }
+
+    #[test]
+    fn group_parsing_and_assembly_exclusions() {
+        let tsv = "\
+file\tfnumber\teye
+/shoot/_DBJ0001.NEF\t2.8\t1
+_DBJ0002.NEF\t2.8\t1
+_DBJ0003.NEF\t2.8\t0
+_DBJ0004.NEF\t2.8\t1
+_DBJ0005.NEF\t4.0\t1
+";
+        let gmap = parse_groups_tsv(tsv).expect("parse groups");
+        assert_eq!(gmap.len(), 5);
+        assert_eq!(gmap["_DBJ0001.NEF"].fnumber, "2.8");
+        assert!(gmap["_DBJ0001.NEF"].eye);
+        assert!(!gmap["_DBJ0003.NEF"].eye);
+
+        // Invalid groups files must error cleanly.
+        assert!(parse_groups_tsv("file\teye\na.NEF\t1\n").is_err());
+        assert!(parse_groups_tsv("file\tfnumber\teye\na.NEF\t2.8\t2\n").is_err());
+
+        // Build 6 analyses:
+        // 0: _DBJ0001 (2.8, eye=1, higher lnR)
+        // 1: _DBJ0002 (2.8, eye=1, lower lnR)
+        // 2: _DBJ0003 (2.8, eye=0 -> not eye)
+        // 3: _DBJ0004 (2.8, eye=1, only 3 cells -> jk_insufficient, removed before common pair)
+        // 4: _DBJ0005 (4.0, eye=1, single in f-number group)
+        // 5: _DBJ0006 (not in groups file)
+        let an_hi = make_group_test_analysis(&[(10, 400.0, 100.0, 40.0); 4], [1.0, 1.0, 1.0]);
+        let an_lo = make_group_test_analysis(&[(10, 200.0, 100.0, 40.0); 4], [1.0, 1.0, 1.0]);
+        let an_eye0 = make_group_test_analysis(&[(10, 500.0, 100.0, 40.0); 4], [1.0, 1.0, 1.0]);
+        let an_jk = make_group_test_analysis(&[(10, 300.0, 100.0, 40.0); 3], [1.0, 1.0, 1.0]);
+        assert!(an_jk.af[0].jk_insufficient);
+        let an_single = make_group_test_analysis(&[(10, 300.0, 100.0, 40.0); 4], [1.0, 1.0, 1.0]);
+        let an_unlisted = make_group_test_analysis(&[(10, 300.0, 100.0, 40.0); 4], [1.0, 1.0, 1.0]);
+
+        let names = vec![
+            "/dir/_DBJ0001.NEF".to_string(),
+            "/dir/_DBJ0002.NEF".to_string(),
+            "/dir/_DBJ0003.NEF".to_string(),
+            "/dir/_DBJ0004.NEF".to_string(),
+            "/dir/_DBJ0005.NEF".to_string(),
+            "/dir/_DBJ0006.NEF".to_string(),
+        ];
+        let ans = vec![
+            Some(&an_hi),
+            Some(&an_lo),
+            Some(&an_eye0),
+            Some(&an_jk),
+            Some(&an_single),
+            Some(&an_unlisted),
+        ];
+
+        let res = rank_groups(&names, &ans, Some(&gmap), Order::L, DEFAULT_SIGMA_SCALE);
+        assert_eq!(res.files[0].rank, Some(1));
+        assert_eq!(res.files[0].group.as_deref(), Some("2.8"));
+        assert_eq!(res.files[0].rank_reason, None);
+
+        assert_eq!(res.files[1].rank, Some(2));
+        assert_eq!(res.files[1].group.as_deref(), Some("2.8"));
+        assert_eq!(res.files[1].rank_reason, None);
+
+        assert_eq!(res.files[2].rank, None);
+        assert_eq!(res.files[2].rank_reason, Some(RankReason::NotEye));
+
+        assert_eq!(res.files[3].rank, None);
+        assert_eq!(res.files[3].rank_reason, Some(RankReason::JkInsufficient));
+
+        assert_eq!(res.files[4].rank, None);
+        assert_eq!(res.files[4].group.as_deref(), Some("4.0"));
+        assert_eq!(res.files[4].rank_reason, Some(RankReason::SingleInGroup));
+
+        assert_eq!(res.files[5].rank, None);
+        assert_eq!(res.files[5].rank_reason, Some(RankReason::NotInGroupsFile));
+
+        assert_eq!(res.pairs.len(), 1);
+        assert_eq!(res.pairs[0].group, "2.8");
+        assert_eq!(res.pairs[0].file_i, "_DBJ0001.NEF");
+        assert_eq!(res.pairs[0].file_j, "_DBJ0002.NEF");
+        assert_eq!(res.pairs[0].label, "different (provisional)");
+
+        // Without --groups, nobody is ranked and reason is "no groups file".
+        let no_grp = rank_groups(&names, &ans, None, Order::L, DEFAULT_SIGMA_SCALE);
+        assert!(no_grp.pairs.is_empty());
+        assert!(no_grp
+            .files
+            .iter()
+            .all(|f| f.rank.is_none() && f.rank_reason == Some(RankReason::NoGroupsFile)));
+    }
+
+    #[test]
+    fn not_detected_member_ranked_last_and_recomputes_common_pair() {
+        let tsv = "\
+file\tfnumber\teye
+hi.NEF\t5.6\t1
+lo.NEF\t5.6\t1
+nd.NEF\t5.6\t1
+";
+        let gmap = parse_groups_tsv(tsv).expect("parse groups");
+
+        // hi: pair 0 & pair 1 detected (lnR_1 = ln(100/25) = ln(4))
+        // lo: pair 0 & pair 1 detected (lnR_1 = ln(50/25) = ln(2))
+        // nd: pair 0 invalid (z1 < 3), pair 1 valid (z2 >= 3) & not detected (z1 < 3)
+        //   -> common_pair for group "5.6" falls back to pair 1; hi & lo recompute on pair 1;
+        //      nd stays in group and is ranked last!
+        let an_hi = make_group_test_analysis(&[(10, 400.0, 100.0, 25.0); 4], [1.0, 1.0, 1.0]);
+        let an_lo = make_group_test_analysis(&[(10, 200.0, 50.0, 25.0); 4], [1.0, 1.0, 1.0]);
+        let an_nd = make_group_test_analysis(&[(10, 1.0, 1.0, 25.0); 4], [1.0, 100.0, 1.0]);
+
+        let names = vec![
+            "nd.NEF".to_string(),
+            "lo.NEF".to_string(),
+            "hi.NEF".to_string(),
+        ];
+        let ans = vec![Some(&an_nd), Some(&an_lo), Some(&an_hi)];
+
+        let res = rank_groups(&names, &ans, Some(&gmap), Order::L, DEFAULT_SIGMA_SCALE);
+        // hi is rank 1, common_pair = 1, lnR recomputed on pair 1 = ln(4)
+        assert_eq!(res.files[2].common_pair, Some(1));
+        assert_eq!(res.files[2].rank, Some(1));
+        assert!((res.files[2].common_ln_r.unwrap() - 4.0_f64.ln()).abs() < 1e-12);
+
+        // lo is rank 2, common_pair = 1, lnR recomputed on pair 1 = ln(2)
+        assert_eq!(res.files[1].common_pair, Some(1));
+        assert_eq!(res.files[1].rank, Some(2));
+        assert!((res.files[1].common_ln_r.unwrap() - 2.0_f64.ln()).abs() < 1e-12);
+
+        // nd stays in group and gets lowest rank (3) with "not detected (provisional)"
+        assert_eq!(res.files[0].common_pair, Some(1));
+        assert_eq!(res.files[0].rank, Some(3));
+        assert_eq!(res.files[0].state, RegionState::NotDetected);
+        assert_eq!(
+            res.files[0].grp_tie_label.as_deref(),
+            Some("not detected (provisional)")
+        );
+
+        assert_eq!(res.pairs.len(), 3);
+        let nd_pairs: Vec<&PairwiseComparisonRow> = res
+            .pairs
+            .iter()
+            .filter(|p| p.file_i == "nd.NEF" || p.file_j == "nd.NEF")
+            .collect();
+        assert_eq!(nd_pairs.len(), 2);
+        assert!(nd_pairs.iter().all(|p| p.label == "not detected (provisional)"));
     }
 }

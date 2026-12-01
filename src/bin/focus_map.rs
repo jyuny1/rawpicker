@@ -12,17 +12,21 @@ use rawler::RawImageData;
 use rayon::prelude::*;
 
 use rawpicker::focus::{
-    analyze_image, compare_files, compute_reference_stats, AfBox, BayerLayout, FocusAnalysis,
-    FocusParams, Order, ReferenceStats, RegionState,
+    analyze_image, compute_reference_stats, parse_groups_tsv, rank_groups, AfBox, BayerLayout,
+    FocusAnalysis, FocusParams, GroupFileEntry, GroupFileResult, Order, PairwiseComparisonRow,
+    ReferenceStats, RegionState, DEFAULT_SIGMA_SCALE,
 };
 
 struct CliArgs {
     manifest: PathBuf,
     out_dir: PathBuf,
+    groups: Option<PathBuf>,
     order: Order,
     gate_k: Option<f64>,
     gate_n_min: Option<u32>,
     force_equalize: bool,
+    z_low: Option<f64>,
+    sigma_scale: f64,
 }
 
 struct ManifestRow {
@@ -33,7 +37,7 @@ struct ManifestRow {
 
 fn print_usage(program: &str) {
     eprintln!(
-        "Usage: {program} --manifest <manifest.tsv> --out <dir> [--order L|G] [--gate-k <f64>] [--gate-nmin <u32>] [--force-equalize]"
+        "Usage: {program} --manifest <manifest.tsv> --out <dir> [--groups <groups.tsv>] [--order L|G] [--gate-k <f64>] [--gate-nmin <u32>] [--force-equalize] [--z-low <f64>] [--sigma-scale <f64>]"
     );
 }
 
@@ -51,10 +55,13 @@ fn parse_args() -> Result<CliArgs, String> {
 
     let mut manifest: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut groups: Option<PathBuf> = None;
     let mut order = Order::L;
     let mut gate_k: Option<f64> = None;
     let mut gate_n_min: Option<u32> = None;
     let mut force_equalize = false;
+    let mut z_low: Option<f64> = None;
+    let mut sigma_scale: f64 = DEFAULT_SIGMA_SCALE;
 
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
@@ -74,6 +81,13 @@ fn parse_args() -> Result<CliArgs, String> {
             out_dir = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--out=") {
             out_dir = Some(PathBuf::from(v));
+        } else if arg == "--groups" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --groups".to_string())?;
+            groups = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--groups=") {
+            groups = Some(PathBuf::from(v));
         } else if arg == "--order" {
             let v = args
                 .next()
@@ -113,6 +127,34 @@ fn parse_args() -> Result<CliArgs, String> {
             );
         } else if arg == "--force-equalize" {
             force_equalize = true;
+        } else if arg == "--z-low" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --z-low".to_string())?;
+            z_low = Some(
+                v.trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid --z-low '{v}'"))?,
+            );
+        } else if let Some(v) = arg.strip_prefix("--z-low=") {
+            z_low = Some(
+                v.trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid --z-low '{v}'"))?,
+            );
+        } else if arg == "--sigma-scale" {
+            let v = args
+                .next()
+                .ok_or_else(|| "Missing value after --sigma-scale".to_string())?;
+            sigma_scale = v
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid --sigma-scale '{v}'"))?;
+        } else if let Some(v) = arg.strip_prefix("--sigma-scale=") {
+            sigma_scale = v
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid --sigma-scale '{v}'"))?;
         } else {
             return Err(format!("Unknown argument '{arg}'"));
         }
@@ -130,14 +172,27 @@ fn parse_args() -> Result<CliArgs, String> {
             return Err("--gate-nmin must be >= 1".to_string());
         }
     }
+    if let Some(zl) = z_low {
+        if !zl.is_finite() || zl < 0.0 {
+            return Err(format!("--z-low must be non-negative finite, got {zl}"));
+        }
+    }
+    if !sigma_scale.is_finite() || sigma_scale < 0.0 {
+        return Err(format!(
+            "--sigma-scale must be non-negative finite, got {sigma_scale}"
+        ));
+    }
 
     Ok(CliArgs {
         manifest,
         out_dir,
+        groups,
         order,
         gate_k,
         gate_n_min,
         force_equalize,
+        z_low,
+        sigma_scale,
     })
 }
 
@@ -354,19 +409,24 @@ fn write_cells_csv(path: &Path, an: &FocusAnalysis, default_order: Order) -> Res
         L_P0,L_SE0,L_z0,L_P1,L_SE1,L_z1,L_P2,L_SE2,L_z2,\
         G_P0,G_SE0,G_z0,G_P1,G_SE1,G_z1,G_P2,G_SE2,G_z2,\
         L_lnR0,L_se0,L_lnR1,L_se1,G_lnR0,G_se0,G_lnR1,G_se1,\
-        frame_lnR,frame_se,frame_state,in_focus"
+        frame_lnR,frame_se,frame_state,in_focus,\
+        L_se_cov0,L_se_cov1,G_se_cov0,G_se_cov1,frame_se_cov"
     )
     .map_err(|e| format!("Write failed for '{}': {e}", path.display()))?;
 
     let frame = &an.frame[default_order.idx()];
     for (idx, c) in an.cells.iter().enumerate() {
+        let frame_se_indep = frame
+            .frame_pair
+            .and_then(|kf| c.ratios[default_order.idx()][kf].se_lnr_indep);
         writeln!(
             w,
             "{},{},{},{},{},{},{},{},\
             {:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},\
             {:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},\
             {},{},{},{},{},{},{},{},\
-            {},{},{},{}",
+            {},{},{},{},\
+            {},{},{},{},{}",
             c.cx,
             c.cy,
             c.x0,
@@ -394,17 +454,22 @@ fn write_cells_csv(path: &Path, an: &FocusAnalysis, default_order: Order) -> Res
             c.bands[1][2].se,
             c.bands[1][2].z,
             fmt_opt_f64(c.ratios[0][0].ln_r, 5),
-            fmt_opt_f64(c.ratios[0][0].se, 5),
+            fmt_opt_f64(c.ratios[0][0].se_lnr_indep, 5),
             fmt_opt_f64(c.ratios[0][1].ln_r, 5),
-            fmt_opt_f64(c.ratios[0][1].se, 5),
+            fmt_opt_f64(c.ratios[0][1].se_lnr_indep, 5),
             fmt_opt_f64(c.ratios[1][0].ln_r, 5),
-            fmt_opt_f64(c.ratios[1][0].se, 5),
+            fmt_opt_f64(c.ratios[1][0].se_lnr_indep, 5),
             fmt_opt_f64(c.ratios[1][1].ln_r, 5),
-            fmt_opt_f64(c.ratios[1][1].se, 5),
+            fmt_opt_f64(c.ratios[1][1].se_lnr_indep, 5),
             fmt_opt_f64(frame.cell_frame_ln_r[idx], 5),
-            fmt_opt_f64(frame.cell_frame_se[idx], 5),
+            fmt_opt_f64(frame_se_indep, 5),
             frame.cell_frame_state[idx].label(),
-            frame.cell_in_focus[idx]
+            frame.cell_in_focus[idx],
+            fmt_opt_f64(c.ratios[0][0].se_lnr_cov, 5),
+            fmt_opt_f64(c.ratios[0][1].se_lnr_cov, 5),
+            fmt_opt_f64(c.ratios[1][0].se_lnr_cov, 5),
+            fmt_opt_f64(c.ratios[1][1].se_lnr_cov, 5),
+            fmt_opt_f64(frame.cell_frame_se[idx], 5)
         )
         .map_err(|e| format!("Write failed for '{}': {e}", path.display()))?;
     }
@@ -414,12 +479,39 @@ fn write_cells_csv(path: &Path, an: &FocusAnalysis, default_order: Order) -> Res
     Ok(())
 }
 
-fn write_params_txt(path: &Path, params: &FocusParams, ref_stats: &ReferenceStats) -> Result<(), String> {
+const CAVEAT_TEXT: &str =
+    "frame map is relative to the sharpest content in this photo; not a depth-of-field map; cross-photo labels are provisional";
+
+fn write_params_txt(
+    path: &Path,
+    params: &FocusParams,
+    ref_stats: &ReferenceStats,
+    cli: &CliArgs,
+) -> Result<(), String> {
     let file =
         File::create(path).map_err(|e| format!("Failed to create '{}': {e}", path.display()))?;
     let mut w = BufWriter::new(file);
 
-    writeln!(w, "focus_map v1 parameters")
+    let z_low_line = match cli.z_low {
+        Some(zl) => format!("z_low={zl:.4}"),
+        None => "z_low not set".to_string(),
+    };
+    let groups_line = match &cli.groups {
+        Some(p) => format!("groups_file={}", p.display()),
+        None => "groups_file=none".to_string(),
+    };
+
+    writeln!(w, "focus_map v1.1 parameters")
+        .and_then(|_| writeln!(w, "caveat={CAVEAT_TEXT}"))
+        .and_then(|_| {
+            writeln!(
+                w,
+                "se_note=decisions use se_lnr_cov; legacy *_se columns are independent-band SE"
+            )
+        })
+        .and_then(|_| writeln!(w, "{z_low_line}"))
+        .and_then(|_| writeln!(w, "sigma_scale={:.4}", cli.sigma_scale))
+        .and_then(|_| writeln!(w, "{groups_line}"))
         .and_then(|_| writeln!(w, "default_order={}", params.default_order.label()))
         .and_then(|_| writeln!(w, "alt_order={}", params.default_order.other().label()))
         .and_then(|_| writeln!(w, "tile_cells={}", params.tile_cells))
@@ -465,6 +557,13 @@ fn write_params_txt(path: &Path, params: &FocusParams, ref_stats: &ReferenceStat
         .and_then(|_| {
             writeln!(
                 w,
+                "rho0_k_L=[{:.6}, {:.6}]",
+                ref_stats.rho0_k[0][0], ref_stats.rho0_k[0][1]
+            )
+        })
+        .and_then(|_| {
+            writeln!(
+                w,
                 "n_k_G=[{:.8}, {:.8}, {:.8}]",
                 ref_stats.n_k[1][0], ref_stats.n_k[1][1], ref_stats.n_k[1][2]
             )
@@ -485,6 +584,13 @@ fn write_params_txt(path: &Path, params: &FocusParams, ref_stats: &ReferenceStat
                 ref_stats.c_k[1][0], ref_stats.c_k[1][1], ref_stats.c_k[1][2]
             )
         })
+        .and_then(|_| {
+            writeln!(
+                w,
+                "rho0_k_G=[{:.6}, {:.6}]",
+                ref_stats.rho0_k[1][0], ref_stats.rho0_k[1][1]
+            )
+        })
         .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
 
     w.flush()
@@ -494,12 +600,13 @@ fn write_params_txt(path: &Path, params: &FocusParams, ref_stats: &ReferenceStat
 
 fn format_order_cols(
     an: Option<&FocusAnalysis>,
-    comp: &rawpicker::focus::MultiFileComparison,
-    file_idx: usize,
+    grp_res: &GroupFileResult,
     order: Order,
 ) -> Vec<String> {
     let Some(an) = an else {
-        return vec!["NA".to_string(); 21];
+        let mut cols = vec!["NA".to_string(); 15];
+        cols.extend(vec![String::new(); 6]);
+        return cols;
     };
     let oi = order.idx();
     let fr = &an.frame[oi];
@@ -515,30 +622,31 @@ fn format_order_cols(
         None => "NA".to_string(),
     };
 
-    let (kc_str, c_lnr, c_se, c_p75, c_rank, c_grp) = match (comp.common_pair, &comp.entries[file_idx]) {
-        (Some(kc), Some(ent)) => {
-            let lnr_s = match ent.state {
-                RegionState::Detected => fmt_opt_f64(ent.af_ln_r, 5),
-                _ => ent.state.label().to_string(),
-            };
-            (
-                kc.to_string(),
-                lnr_s,
-                fmt_opt_f64(ent.af_se, 5),
-                fmt_opt_f64(ent.af_p75_ln_r, 5),
-                fmt_opt_usize(ent.rank),
-                fmt_opt_usize(ent.tie_group),
-            )
-        }
-        _ => (
-            "no common band".to_string(),
-            "NA".to_string(),
-            "NA".to_string(),
-            "NA".to_string(),
-            "NA".to_string(),
-            "NA".to_string(),
-        ),
-    };
+    let (kc_str, c_lnr, c_se, c_p75, c_rank, c_grp) =
+        match (grp_res.rank, grp_res.common_pair) {
+            (Some(rank), Some(kc)) => {
+                let lnr_s = match grp_res.state {
+                    RegionState::Detected => fmt_opt_f64(grp_res.common_ln_r, 5),
+                    _ => grp_res.state.label().to_string(),
+                };
+                (
+                    kc.to_string(),
+                    lnr_s,
+                    fmt_opt_f64(grp_res.common_se_indep, 5),
+                    fmt_opt_f64(grp_res.common_p75_ln_r, 5),
+                    rank.to_string(),
+                    fmt_opt_usize(grp_res.tie_group),
+                )
+            }
+            _ => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
 
     let af_lnr_str = match agg.state {
         RegionState::Detected => fmt_opt_f64(agg.ln_r, 5),
@@ -558,7 +666,7 @@ fn format_order_cols(
         fmt_opt_usize(agg.pair),
         agg.state.label().to_string(),
         af_lnr_str,
-        fmt_opt_f64(agg.se, 5),
+        fmt_opt_f64(agg.se_lnr_indep, 5),
         fmt_opt_f64(agg.z_k, 3),
         fmt_opt_f64(agg.z_k1, 3),
         af_p75_str,
@@ -574,6 +682,92 @@ fn format_order_cols(
     ]
 }
 
+fn format_v11_cols(an: Option<&FocusAnalysis>, grp_res: &GroupFileResult, order: Order) -> Vec<String> {
+    let group_str = grp_res.group.clone().unwrap_or_default();
+    let reason_str = grp_res
+        .rank_reason
+        .map(|r| r.label().to_string())
+        .unwrap_or_default();
+    let tie_label_str = grp_res.grp_tie_label.clone().unwrap_or_default();
+
+    let Some(an) = an else {
+        return vec![
+            group_str,
+            reason_str,
+            tie_label_str,
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+            "NA".to_string(),
+        ];
+    };
+
+    let af = &an.af[order.idx()];
+    let agg = &af.aggregate;
+    let clamped_str = if agg.se_lnr_cov.is_some() {
+        agg.se_cov_clamped.to_string()
+    } else {
+        "NA".to_string()
+    };
+    let jk_flag_str = if af.jk_insufficient {
+        "jk_insufficient".to_string()
+    } else {
+        String::new()
+    };
+
+    vec![
+        group_str,
+        reason_str,
+        tie_label_str,
+        fmt_opt_f64(agg.se_lnr_indep, 5),
+        fmt_opt_f64(agg.se_lnr_cov, 5),
+        clamped_str,
+        fmt_opt_f64(af.sigma_jk, 5),
+        fmt_opt_f64(af.se_tot_photo, 5),
+        jk_flag_str,
+        fmt_opt_f64(af.mean_level_dn, 2),
+        fmt_opt_f64(af.z_k1, 3),
+        af.low_snr.to_string(),
+    ]
+}
+
+fn write_pairs_tsv(path: &Path, pairs: &[PairwiseComparisonRow]) -> Result<(), String> {
+    let file =
+        File::create(path).map_err(|e| format!("Failed to create '{}': {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+
+    writeln!(
+        w,
+        "group\tfile_i\tfile_j\tlnR_i\tlnR_j\tdlnR\tse_tot_pair\tlabel"
+    )
+    .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+
+    for p in pairs {
+        writeln!(
+            w,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            p.group,
+            p.file_i,
+            p.file_j,
+            fmt_opt_f64(p.ln_r_i, 5),
+            fmt_opt_f64(p.ln_r_j, 5),
+            fmt_opt_f64(p.dln_r, 5),
+            fmt_opt_f64(p.se_tot_pair, 5),
+            p.label
+        )
+        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+    }
+
+    w.flush()
+        .map_err(|e| format!("Failed to flush '{}': {e}", path.display()))?;
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let cli = parse_args()?;
     fs::create_dir_all(&cli.out_dir)
@@ -581,6 +775,16 @@ fn run() -> Result<(), String> {
 
     let (headers, rows) = read_manifest(&cli.manifest)?;
     let manifest_dir = cli.manifest.parent();
+
+    let groups_map: Option<std::collections::BTreeMap<String, GroupFileEntry>> = match &cli.groups
+    {
+        Some(path) => {
+            let content = fs::read_to_string(path)
+                .map_err(|e| format!("Failed to read groups file '{}': {e}", path.display()))?;
+            Some(parse_groups_tsv(&content)?)
+        }
+        None => None,
+    };
 
     let mut params = FocusParams::default();
     params.default_order = cli.order;
@@ -591,9 +795,12 @@ fn run() -> Result<(), String> {
         params.gate_n_min = n;
     }
     params.force_equalize = cli.force_equalize;
+    if let Some(zl) = cli.z_low {
+        params.z_low = zl;
+    }
 
     let ref_stats = compute_reference_stats(&params)?;
-    write_params_txt(&cli.out_dir.join("params.txt"), &params, &ref_stats)?;
+    write_params_txt(&cli.out_dir.join("params.txt"), &params, &ref_stats, &cli)?;
 
     let total = rows.len();
     let done_counter = AtomicUsize::new(0);
@@ -606,7 +813,14 @@ fn run() -> Result<(), String> {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let idx = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
             match &res {
-                Ok(_) => println!("[{idx}/{total}] {}: ok ({ms:.1} ms)", row.file_path),
+                Ok(an) => {
+                    let clamped_note = if an.af[cli.order.idx()].aggregate.se_cov_clamped {
+                        " [se_cov clamped]"
+                    } else {
+                        ""
+                    };
+                    println!("[{idx}/{total}] {}: ok ({ms:.1} ms){clamped_note}", row.file_path);
+                }
                 Err(err) => println!("[{idx}/{total}] {}: ERR ({err}) ({ms:.1} ms)", row.file_path),
             }
             res
@@ -630,16 +844,34 @@ fn run() -> Result<(), String> {
         }
     }
 
+    let file_names: Vec<String> = rows.iter().map(|r| r.file_path.clone()).collect();
     let opt_refs: Vec<Option<&FocusAnalysis>> =
         results.iter().map(|r| r.as_ref().ok()).collect();
-    let comp_main = compare_files(&opt_refs, cli.order);
-    let comp_alt = compare_files(&opt_refs, cli.order.other());
+    let grp_main = rank_groups(
+        &file_names,
+        &opt_refs,
+        groups_map.as_ref(),
+        cli.order,
+        cli.sigma_scale,
+    );
+    let grp_alt = rank_groups(
+        &file_names,
+        &opt_refs,
+        groups_map.as_ref(),
+        cli.order.other(),
+        cli.sigma_scale,
+    );
+
+    write_pairs_tsv(&cli.out_dir.join("pairs.tsv"), &grp_main.pairs)?;
 
     // Write summary.tsv.
     let summary_path = cli.out_dir.join("summary.tsv");
     let summary_file = File::create(&summary_path)
         .map_err(|e| format!("Failed to create '{}': {e}", summary_path.display()))?;
     let mut sw = BufWriter::new(summary_file);
+
+    writeln!(sw, "# {CAVEAT_TEXT}")
+        .map_err(|e| format!("Failed to write '{}': {e}", summary_path.display()))?;
 
     let mut out_headers = headers.clone();
     out_headers.extend(
@@ -697,6 +929,18 @@ fn run() -> Result<(), String> {
             "common_p75_lnR_alt",
             "rank_alt",
             "tie_group_alt",
+            "group",
+            "rank_reason",
+            "grp_tie_label",
+            "se_lnr_indep",
+            "se_lnr_cov",
+            "se_cov_clamped",
+            "sigma_jk",
+            "se_tot",
+            "jk_flag",
+            "af_mean_dn",
+            "af_z_k1",
+            "low_snr",
         ]
         .iter()
         .map(|s| (*s).to_string()),
@@ -719,15 +963,25 @@ fn run() -> Result<(), String> {
                 cols.push(an.mismatch.equalized.to_string());
                 cols.push(fmt_opt_f64(an.gate.s_ratio, 4));
                 cols.push(an.gate.noise_model_suspect.to_string());
-                cols.extend(format_order_cols(Some(an), &comp_main, idx, cli.order));
-                cols.extend(format_order_cols(Some(an), &comp_alt, idx, cli.order.other()));
+                cols.extend(format_order_cols(Some(an), &grp_main.files[idx], cli.order));
+                cols.extend(format_order_cols(
+                    Some(an),
+                    &grp_alt.files[idx],
+                    cli.order.other(),
+                ));
+                cols.extend(format_v11_cols(Some(an), &grp_main.files[idx], cli.order));
             }
             Err(err) => {
                 let sanitized = err.replace(['\t', '\n', '\r'], " ");
                 cols.push(format!("error: {sanitized}"));
                 cols.extend(vec!["NA".to_string(); 10]);
-                cols.extend(format_order_cols(None, &comp_main, idx, cli.order));
-                cols.extend(format_order_cols(None, &comp_alt, idx, cli.order.other()));
+                cols.extend(format_order_cols(None, &grp_main.files[idx], cli.order));
+                cols.extend(format_order_cols(
+                    None,
+                    &grp_alt.files[idx],
+                    cli.order.other(),
+                ));
+                cols.extend(format_v11_cols(None, &grp_main.files[idx], cli.order));
             }
         }
         writeln!(sw, "{}", cols.join("\t"))
