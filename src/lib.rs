@@ -9,6 +9,5 @@ pub mod focus_gpu;
 pub mod focus_synth;
 pub mod meta;
 pub mod nef_writer;
-pub mod nikon_af;
 pub mod sharpness;
 pub mod synth;
