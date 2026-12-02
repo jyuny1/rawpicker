@@ -1053,9 +1053,28 @@ pub fn list_camera_dcps(make: &str, model: &str) -> Vec<PathBuf> {
     list_camera_dcps_in_root(&dcp_library_root(), make, model)
 }
 
+fn is_safe_plain_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    if !is_safe_plain_filename(target_name) {
+        return None;
+    }
     let exact = dir.join(target_name);
-    if exact.is_file() {
+    if exact.parent() == Some(dir) && exact.is_file() {
         return Some(exact);
     }
     let entries = fs::read_dir(dir).ok()?;
@@ -1064,7 +1083,7 @@ fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> 
             continue;
         };
         let path = entry.path();
-        if !path.is_file() {
+        if path.parent() != Some(dir) || !path.is_file() {
             continue;
         }
         if path
@@ -1108,7 +1127,7 @@ pub fn find_camera_dcp_in_root(
 
     if let Some(name_raw) = picture_control_name {
         let trimmed = name_raw.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && is_safe_plain_filename(trimmed) {
             let custom_target = if trimmed.as_bytes().len() >= 4
                 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".dcp")
             {
@@ -1116,8 +1135,10 @@ pub fn find_camera_dcp_in_root(
             } else {
                 format!("{trimmed}.dcp")
             };
-            if let Some(found) = find_file_case_insensitive(&model_dir, &custom_target) {
-                return Some(found);
+            if is_safe_plain_filename(&custom_target) {
+                if let Some(found) = find_file_case_insensitive(&model_dir, &custom_target) {
+                    return Some(found);
+                }
             }
         }
     }
@@ -1702,6 +1723,28 @@ mod tests {
             find_camera_dcp_in_root(&root, "NIKON CORPORATION", "   ", None, None),
             None
         );
+
+        // Untrusted picture_control_name path traversal / path injection must be rejected
+        let escaped = root.join("x.dcp");
+        fs::write(&escaped, b"").unwrap();
+        for bad_pc in ["../../x", "/tmp/x.dcp", "..\\x", "C:\\x.dcp", ".hidden", "a:b", "a\0b"] {
+            assert_ne!(
+                find_camera_dcp_in_root(
+                    &root,
+                    "NIKON CORPORATION",
+                    "NIKON D300S",
+                    Some(bad_pc),
+                    Some("NEUTRAL"),
+                ),
+                Some(escaped.clone()),
+                "unsafe picture_control_name '{bad_pc}' must not escape model_dir"
+            );
+            assert_eq!(
+                find_file_case_insensitive(&d300s_dir, bad_pc),
+                None,
+                "find_file_case_insensitive must reject '{bad_pc}'"
+            );
+        }
     }
 
     #[test]

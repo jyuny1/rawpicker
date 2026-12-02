@@ -67,20 +67,124 @@ pub fn sanitize_path_component(raw: &str) -> String {
     }
 }
 
-fn map_vendor_first_word(word: &str) -> String {
+fn map_vendor_first_word(word: &str) -> Option<&'static str> {
     match word.to_ascii_lowercase().as_str() {
-        "nikon" => "Nikon".to_string(),
-        "canon" => "Canon".to_string(),
-        "sony" => "Sony".to_string(),
-        "fujifilm" => "Fujifilm".to_string(),
-        "panasonic" => "Panasonic".to_string(),
-        "olympus" => "Olympus".to_string(),
-        "pentax" => "Pentax".to_string(),
-        "ricoh" => "Ricoh".to_string(),
-        "leica" => "Leica".to_string(),
-        "sigma" => "Sigma".to_string(),
-        "apple" => "Apple".to_string(),
-        _ => word.to_string(),
+        "apple" => Some("Apple"),
+        "canon" => Some("Canon"),
+        "casio" => Some("Casio"),
+        "contax" => Some("Contax"),
+        "dji" => Some("DJI"),
+        "dxo" => Some("DxO"),
+        "epson" => Some("Epson"),
+        "fujifilm" => Some("Fujifilm"),
+        "gopro" => Some("GoPro"),
+        "google" => Some("Google"),
+        "hasselblad" => Some("Hasselblad"),
+        "hmd" => Some("HMD"),
+        "huawei" => Some("Huawei"),
+        "insta360" => Some("Insta360"),
+        "kodak" => Some("Kodak"),
+        "konica" => Some("Konica Minolta"),
+        "leaf" => Some("Leaf"),
+        "leica" => Some("Leica"),
+        "lg" => Some("LG"),
+        "mamiya" => Some("Mamiya"),
+        "minolta" => Some("Minolta"),
+        "motorola" | "moto" => Some("Motorola"),
+        "nikon" => Some("Nikon"),
+        "olympus" => Some("Olympus"),
+        "oneplus" => Some("OnePlus"),
+        "oppo" => Some("OPPO"),
+        "panasonic" => Some("Panasonic"),
+        "parrot" => Some("Parrot"),
+        "pentax" => Some("Pentax"),
+        "phase" => Some("Phase One"),
+        "pixii" => Some("Pixii"),
+        "ricoh" => Some("Ricoh"),
+        "samsung" => Some("Samsung"),
+        "sigma" => Some("Sigma"),
+        "skydio" => Some("Skydio"),
+        "sony" => Some("Sony"),
+        "xiaomi" => Some("Xiaomi"),
+        "yuneec" => Some("Yuneec"),
+        "zeiss" => Some("Zeiss"),
+        _ => None,
+    }
+}
+
+fn match_multiword_vendor_prefix<'a>(trimmed: &'a str, prefix: &str) -> Option<&'a str> {
+    if !trimmed
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    {
+        return None;
+    }
+    if trimmed.len() == prefix.len()
+        || trimmed
+            .as_bytes()
+            .get(prefix.len())
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        Some(trimmed[prefix.len()..].trim())
+    } else {
+        None
+    }
+}
+
+fn starts_with_body_prefix(trimmed: &str, prefix: &str, allow_digit_after: bool) -> bool {
+    if !trimmed
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    {
+        return false;
+    }
+    match trimmed.as_bytes().get(prefix.len()) {
+        None => true,
+        Some(&b) => {
+            b.is_ascii_whitespace()
+                || b == b'-'
+                || b == b'('
+                || (allow_digit_after && b.is_ascii_digit())
+        }
+    }
+}
+
+fn is_leica_body_ucm(trimmed: &str) -> bool {
+    if starts_with_body_prefix(trimmed, "M Monochrom", false) {
+        return true;
+    }
+    for p in ["M8", "M9", "S2", "D-LUX", "C-LUX", "V-LUX", "X1", "X2"] {
+        if starts_with_body_prefix(trimmed, p, true) {
+            return true;
+        }
+    }
+    for p in ["Q", "SL", "CL", "TL"] {
+        if starts_with_body_prefix(trimmed, p, true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_unknown_vendor(word: &str) -> String {
+    let has_alpha = word.chars().any(|c| c.is_ascii_alphabetic());
+    let all_caps = has_alpha
+        && word
+            .chars()
+            .all(|c| !c.is_ascii_alphabetic() || c.is_ascii_uppercase());
+    if all_caps && word.len() > 3 {
+        let mut chars = word.chars();
+        let Some(first) = chars.next() else {
+            return String::new();
+        };
+        let mut out = String::with_capacity(word.len());
+        out.push(first.to_ascii_uppercase());
+        for c in chars {
+            out.push(c.to_ascii_lowercase());
+        }
+        out
+    } else {
+        word.to_string()
     }
 }
 
@@ -91,25 +195,41 @@ pub fn vendor_and_model_from_ucm(ucm: &str) -> Option<(String, String)> {
         return None;
     }
 
-    const OM_PREFIX: &str = "om digital solutions";
-    let (raw_vendor, raw_model) = if trimmed
-        .get(..OM_PREFIX.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(OM_PREFIX))
-        && (trimmed.len() == OM_PREFIX.len()
-            || trimmed
-                .as_bytes()
-                .get(OM_PREFIX.len())
-                .is_some_and(u8::is_ascii_whitespace))
-    {
-        let rest = trimmed[OM_PREFIX.len()..].trim();
-        ("OM System".to_string(), rest)
-    } else {
-        let (first, rest) = match trimmed.find(char::is_whitespace) {
-            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
-            None => (trimmed, ""),
+    let (raw_vendor, raw_model) =
+        if let Some(rest) = match_multiword_vendor_prefix(trimmed, "om digital solutions") {
+            ("OM System".to_string(), rest)
+        } else if let Some(rest) = match_multiword_vendor_prefix(trimmed, "konica minolta") {
+            ("Konica Minolta".to_string(), rest)
+        } else if let Some(rest) = match_multiword_vendor_prefix(trimmed, "phase one") {
+            ("Phase One".to_string(), rest)
+        } else {
+            let (first, rest) = match trimmed.find(char::is_whitespace) {
+                Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+                None => (trimmed, ""),
+            };
+            if let Some(canonical) = map_vendor_first_word(first) {
+                (canonical.to_string(), rest)
+            } else if trimmed
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("iphone"))
+                || trimmed
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("ipad"))
+            {
+                ("Apple".to_string(), trimmed)
+            } else if trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("pixel"))
+            {
+                ("Google".to_string(), trimmed)
+            } else if is_leica_body_ucm(trimmed) {
+                ("Leica".to_string(), trimmed)
+            } else if starts_with_body_prefix(trimmed, "GR", true) {
+                ("Ricoh".to_string(), trimmed)
+            } else {
+                (normalize_unknown_vendor(first), rest)
+            }
         };
-        (map_vendor_first_word(first), rest)
-    };
 
     let vendor = sanitize_path_component(&raw_vendor);
     let model_src = if raw_model.is_empty() {
@@ -122,33 +242,48 @@ pub fn vendor_and_model_from_ucm(ucm: &str) -> Option<(String, String)> {
 }
 
 fn is_safe_relative_dir(rel: &str) -> bool {
-    if rel.trim().is_empty() {
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.contains('\0')
+        || rel.starts_with('/')
+    {
+        return false;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
         return false;
     }
     let path = Path::new(rel);
     if path.is_absolute() {
         return false;
     }
-    let mut has_normal = false;
+    let mut normal_count = 0usize;
     for comp in path.components() {
         match comp {
-            Component::Normal(_) => has_normal = true,
-            Component::CurDir => {}
+            Component::Normal(_) => normal_count += 1,
             _ => return false,
         }
     }
-    has_normal
+    normal_count == 2
 }
 
 impl DcpLibraryIndex {
     pub fn parse_tsv(text: &str) -> Self {
         let mut by_ucm_lower = HashMap::new();
-        for line in text.lines() {
+        for raw_line in text.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let Some((ucm_raw, rel_raw)) = trimmed.split_once('\t') else {
+            let mut fields = line.split('\t');
+            let (Some(ucm_raw), Some(rel_raw), None) =
+                (fields.next(), fields.next(), fields.next())
+            else {
                 continue;
             };
             let ucm = ucm_raw.trim();
@@ -356,6 +491,7 @@ pub fn import_adobe_profiles(
 
     let mut summary = ImportSummary::default();
     let mut planned_sources: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut seen_vendors: HashMap<String, String> = HashMap::new();
     let mut dry_vendors: BTreeSet<String> = BTreeSet::new();
     let mut dry_models: BTreeSet<(String, String)> = BTreeSet::new();
 
@@ -401,7 +537,7 @@ pub fn import_adobe_profiles(
             ));
             continue;
         };
-        let Some((vendor, model)) = vendor_and_model_from_ucm(&ucm) else {
+        let Some((parsed_vendor, model)) = vendor_and_model_from_ucm(&ucm) else {
             summary.skipped += 1;
             summary.skipped_messages.push(format!(
                 "SKIP (empty UniqueCameraModel): {}",
@@ -409,6 +545,10 @@ pub fn import_adobe_profiles(
             ));
             continue;
         };
+        let vendor = seen_vendors
+            .entry(parsed_vendor.to_ascii_lowercase())
+            .or_insert(parsed_vendor)
+            .clone();
         let Some(file_name) = src_path.file_name() else {
             summary.skipped += 1;
             continue;
@@ -600,8 +740,87 @@ mod tests {
             vendor_and_model_from_ucm("Hasselblad X2D 100C"),
             Some(("Hasselblad".to_string(), "X2D 100C".to_string()))
         );
+        assert_eq!(
+            vendor_and_model_from_ucm("iPhone10,1 back camera"),
+            Some(("Apple".to_string(), "iPhone10,1 back camera".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("M8 Digital Camera"),
+            Some(("Leica".to_string(), "M8 Digital Camera".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("CASIO EX-ZR100"),
+            Some(("Casio".to_string(), "EX-ZR100".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("Casio EX-F1"),
+            Some(("Casio".to_string(), "EX-F1".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("HUAWEI P30"),
+            Some(("Huawei".to_string(), "P30".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("Phase One IQ4"),
+            Some(("Phase One".to_string(), "IQ4".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("Pixel 7 Pro"),
+            Some(("Google".to_string(), "Pixel 7 Pro".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("GR III"),
+            Some(("Ricoh".to_string(), "GR III".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("Konica Minolta DYNAX 7D"),
+            Some(("Konica Minolta".to_string(), "DYNAX 7D".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("SOMEBRAND X1"),
+            Some(("Somebrand".to_string(), "X1".to_string()))
+        );
         assert_eq!(sanitize_path_component("A/B:C*?. "), "A_B_C__");
         assert_eq!(vendor_and_model_from_ucm("   "), None);
+    }
+
+    #[test]
+    fn test_parse_tsv_strict_and_path_safety() {
+        let tsv = "# comment\r\n\
+            \r\n\
+            Canon EOS R5\tCanon/EOS R5\r\n\
+            Bad3Col\tCanon/EOS R5\textra\r\n\
+            Bad1Col\r\n\
+            BadTraversal1\t..\\..\\etc\r\n\
+            BadTraversal2\tNikon/../x\r\n\
+            BadAbs\t/abs/x\r\n\
+            BadDepth1\tNikon\r\n\
+            BadDepth3\tNikon/D300S/sub\r\n\
+            BadColon\tC:/Nikon\r\n\
+            Nikon D300S\tNikon/D300S\n";
+
+        let index = DcpLibraryIndex::parse_tsv(tsv);
+        let root = Path::new("/tmp/dcp_lib");
+        assert_eq!(
+            index.resolve_model_dir(root, "Canon", "Canon EOS R5"),
+            Some(root.join("Canon/EOS R5"))
+        );
+        assert_eq!(
+            index.resolve_model_dir(root, "NIKON CORPORATION", "NIKON D300S"),
+            Some(root.join("Nikon/D300S"))
+        );
+        assert_eq!(index.resolve_model_dir(root, "", "Bad3Col"), None);
+        assert_eq!(index.resolve_model_dir(root, "", "Bad1Col"), None);
+        assert_eq!(index.resolve_model_dir(root, "", "BadTraversal1"), None);
+        assert_eq!(index.resolve_model_dir(root, "", "BadTraversal2"), None);
+        assert_eq!(index.resolve_model_dir(root, "", "BadAbs"), None);
+        assert_eq!(index.resolve_model_dir(root, "", "BadDepth1"), None);
+        assert_eq!(index.resolve_model_dir(root, "", "BadDepth3"), None);
+        assert_eq!(index.resolve_model_dir(root, "", "BadColon"), None);
+        assert!(!is_safe_relative_dir("..\\..\\etc"));
+        assert!(!is_safe_relative_dir("Nikon/../x"));
+        assert!(!is_safe_relative_dir("/abs/x"));
+        assert!(is_safe_relative_dir("Phase One/IQ4"));
     }
 
     #[test]
