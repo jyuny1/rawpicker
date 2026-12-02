@@ -42,12 +42,16 @@ pub fn apply_continuous_zoom(cur_phys: f32, scroll_points_y: f32, pinch_factor: 
     } else {
         1.0
     };
-    let candidate = clamp(cur * scroll_factor * pinch);
-    if (cur - 1.0).abs() > 1e-4 && (candidate - 1.0).abs() <= SNAP_100_BAND {
-        1.0
-    } else {
-        candidate
+    let factor = scroll_factor * pinch;
+    let candidate = clamp(cur * factor);
+    let approaching_from_below = cur < 1.0 - 1e-4 && factor > 1.0;
+    let approaching_from_above = cur > 1.0 + 1e-4 && factor < 1.0;
+    if (approaching_from_below || approaching_from_above)
+        && (candidate - 1.0).abs() <= SNAP_100_BAND
+    {
+        return 1.0;
     }
+    candidate
 }
 
 pub fn next_preset(cur_phys: f32, dir: i32) -> f32 {
@@ -261,5 +265,45 @@ mod tests {
 
         assert_eq!(apply_continuous_zoom(2.0, 1e6, 100.0), MAX_ZOOM);
         assert_eq!(apply_continuous_zoom(0.2, -1e6, 0.001), MIN_ZOOM);
+    }
+
+    #[test]
+    fn continuous_zoom_multistep_small_scroll_escapes_100_monotonically() {
+        let mut z_up = 1.0;
+        for _ in 0..5 {
+            let next = apply_continuous_zoom(z_up, 2.0, 1.0);
+            assert!(next > z_up && next != 1.0, "z_up={z_up}, next={next}");
+            z_up = next;
+        }
+
+        let mut z_down = 1.0;
+        for _ in 0..5 {
+            let next = apply_continuous_zoom(z_down, -2.0, 1.0);
+            assert!(next < z_down && next != 1.0, "z_down={z_down}, next={next}");
+            z_down = next;
+        }
+    }
+
+    #[test]
+    fn continuous_zoom_multistep_small_pinch_escapes_100_monotonically() {
+        let mut z_up = 1.0;
+        for _ in 0..5 {
+            let next = apply_continuous_zoom(z_up, 0.0, 1.01);
+            assert!(next > z_up && next != 1.0, "z_up={z_up}, next={next}");
+            z_up = next;
+        }
+
+        let mut z_down = 1.0;
+        for _ in 0..5 {
+            let next = apply_continuous_zoom(z_down, 0.0, 0.99);
+            assert!(next < z_down && next != 1.0, "z_down={z_down}, next={next}");
+            z_down = next;
+        }
+    }
+
+    #[test]
+    fn continuous_zoom_noop_inside_snap_band_preserves_zoom() {
+        assert_eq!(apply_continuous_zoom(0.98, 0.0, 1.0), 0.98);
+        assert_eq!(apply_continuous_zoom(1.02, 0.0, 1.0), 1.02);
     }
 }

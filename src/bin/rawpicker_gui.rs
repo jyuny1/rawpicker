@@ -2756,7 +2756,11 @@ impl RawPickerApp {
                 };
                 let new_zoom_phys =
                     viewer::zoom::apply_continuous_zoom(prev_zoom_phys, scroll_y, pinch);
-                if (new_zoom_phys - prev_zoom_phys).abs() > 1e-5 {
+                let zooming_in = pinch > 1.0 + 1e-4 || (pinch == 1.0 && scroll_y > 0.0);
+                let zooming_out = pinch < 1.0 - 1e-4 || (pinch == 1.0 && scroll_y < 0.0);
+                let valid_change = (zooming_in && new_zoom_phys > prev_zoom_phys + 1e-5)
+                    || (zooming_out && new_zoom_phys < prev_zoom_phys - 1e-5);
+                if valid_change {
                     if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
                         let prev_zoom_points = viewer::zoom::phys_to_points(prev_zoom_phys, ppp);
                         let prev_center = if self.viewport.fit_mode {
