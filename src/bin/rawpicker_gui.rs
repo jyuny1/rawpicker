@@ -4270,7 +4270,9 @@ fn upload_path_to_gpu_for_develop(
     if cpp != 1 {
         return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
-    if black_level_fix_enabled && black_level_fix::is_nikon_z8_or_z9(&clean_make, &clean_model) {
+    if black_level_fix_enabled
+        && rawpicker::meta::quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
+    {
         let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
         let _ = black_level_fix::fix_black_level_in_place(&mut data, width, height, bl);
     }
@@ -4386,7 +4388,7 @@ fn run_stage2_analysis(
     let black_level =
         black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
     let (black_level_fix, black_level_fix_ms) = if black_level_fix_enabled
-        && black_level_fix::is_nikon_z8_or_z9(&clean_make, &clean_model)
+        && rawpicker::meta::quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
     {
         let t_bl = Instant::now();
         let res = black_level_fix::fix_black_level_in_place(&mut data, width, height, black_level);

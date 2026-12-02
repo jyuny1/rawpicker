@@ -396,7 +396,9 @@ fn decode_raw_for_focus(
         return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
     }
 
-    let bl_fix_result = if bl_fix && black_level_fix::is_nikon_z8_or_z9(&clean_make, &clean_model) {
+    let bl_fix_result = if bl_fix
+        && rawpicker::meta::quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
+    {
         let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
         black_level_fix::fix_black_level_in_place(&mut data, width, height, bl)
     } else {

@@ -29,13 +29,9 @@ pub struct BlackLevelFixResult {
 }
 
 /// Returns `true` if `make` and `model` identify a Nikon Z 8 or Z 9 (case-insensitive).
+#[inline]
 pub fn is_nikon_z8_or_z9(make: &str, model: &str) -> bool {
-    if !make.to_ascii_lowercase().contains("nikon") {
-        return false;
-    }
-    let upper = model.trim().to_ascii_uppercase();
-    let normalized = upper.strip_prefix("NIKON ").unwrap_or(&upper).trim();
-    matches!(normalized, "Z 8" | "Z8" | "Z 9" | "Z9")
+    crate::meta::quirks::quirks_for(make, model).black_level_notch_fix
 }
 
 /// Computes the rounded green-channel black level from a 2x2 Bayer array, falling back to

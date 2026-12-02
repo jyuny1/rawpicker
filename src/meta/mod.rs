@@ -7,12 +7,14 @@
 //! - [`nikon`]: Nikon Type-3 MakerNote parsing and public Nikon metadata types.
 //! - [`nikon::afinfo2`]: Nikon AFInfo2 decoders dispatched by `AFInfo2` version
 //!   (`b"0400"`, legacy `0100`/`0101`, etc.) rather than by camera model.
+//! - [`quirks`]: Per-model camera behavior flags.
 
 pub mod exif;
 pub mod frame;
 pub mod model;
 pub mod nikon;
 pub mod preview;
+pub mod quirks;
 pub mod tiff;
 
 pub use exif::parse_nikon_metadata;
