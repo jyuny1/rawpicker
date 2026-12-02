@@ -175,6 +175,7 @@ struct PreviewPayload {
     orig_h: usize,
     oriented_w: usize,
     oriented_h: usize,
+    reduced_resolution: bool,
     preview_ms: f64,
 }
 
@@ -205,6 +206,7 @@ struct RawDirectPayload {
     orig_h: usize,
     oriented_w: usize,
     oriented_h: usize,
+    reduced_resolution: bool,
     analysis: AnalysisMetrics,
 }
 
@@ -226,6 +228,7 @@ enum WorkerEvent {
         black_level_fix_enabled: bool,
         dcp_profile_name: Option<String>,
         dcp_error: Option<String>,
+        reduced_resolution: bool,
     },
     AnalysisReady(Box<AnalysisPayload>),
     PreviewError {
@@ -257,6 +260,7 @@ struct JpegPreview {
     loupe_src_rgba: Vec<u8>,
     loupe_tex_size: [usize; 2],
     loupe_tex: egui::TextureHandle,
+    reduced_resolution: bool,
 }
 
 struct RawPreview {
@@ -269,6 +273,7 @@ struct RawPreview {
     use_dcp: bool,
     dcp_override: Option<PathBuf>,
     black_level_fix_enabled: bool,
+    reduced_resolution: bool,
 }
 
 struct CachedPhoto {
@@ -366,13 +371,22 @@ impl RawPickerApp {
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
+        let max_texture_side = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|rs| rs.device.limits().max_texture_dimension_2d as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(8192);
+
         let latest_job_id = Arc::new(AtomicU64::new(0));
         let (req_tx, req_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
 
         let worker_ctx = cc.egui_ctx.clone();
         let worker_job_id = Arc::clone(&latest_job_id);
-        thread::spawn(move || worker_loop(req_rx, evt_tx, worker_job_id, worker_ctx));
+        thread::spawn(move || {
+            worker_loop(req_rx, evt_tx, worker_job_id, worker_ctx, max_texture_side)
+        });
 
         let thumb_gen = Arc::new(AtomicU64::new(0));
         let (thumb_req_tx, thumb_req_rx) = mpsc::channel::<ThumbBatchRequest>();
@@ -938,6 +952,7 @@ impl RawPickerApp {
                         loupe_src_rgba: payload.loupe_rgba,
                         loupe_tex_size: payload.loupe_size,
                         loupe_tex,
+                        reduced_resolution: payload.reduced_resolution,
                     };
 
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
@@ -1015,6 +1030,7 @@ impl RawPickerApp {
                         use_dcp: payload.use_dcp,
                         dcp_override: payload.dcp_override,
                         black_level_fix_enabled: payload.black_level_fix_enabled,
+                        reduced_resolution: payload.reduced_resolution,
                     };
 
                     let existing_jpeg = self
@@ -1066,6 +1082,7 @@ impl RawPickerApp {
                     black_level_fix_enabled,
                     dcp_profile_name,
                     dcp_error,
+                    reduced_resolution,
                 } => {
                     let is_current_photo = self
                         .selected_idx
@@ -1102,6 +1119,7 @@ impl RawPickerApp {
                             use_dcp,
                             dcp_override,
                             black_level_fix_enabled,
+                            reduced_resolution,
                         });
                         entry.dcp_profile_name = dcp_profile_name;
                         entry.dcp_error = dcp_error;
@@ -2330,17 +2348,29 @@ impl RawPickerApp {
             compute_image_screen_rect(viewport_rect, ow, oh, eff_zoom_points, eff_center, ppp);
 
         let painter = ui.painter_at(viewport_rect);
-        let display_tex_id = match self.display_source {
+        let (display_tex_id, active_reduced_res) = match self.display_source {
             DisplaySource::EmbeddedJpeg => photo
                 .jpeg_preview
                 .as_ref()
-                .map(|jp| jp.display_tex.id())
-                .or_else(|| photo.raw_preview.as_ref().map(|rp| rp.display_tex.id())),
+                .map(|jp| (jp.display_tex.id(), jp.reduced_resolution))
+                .or_else(|| {
+                    photo
+                        .raw_preview
+                        .as_ref()
+                        .map(|rp| (rp.display_tex.id(), rp.reduced_resolution))
+                })
+                .map_or((None, false), |(id, red)| (Some(id), red)),
             DisplaySource::GpuRaw => photo
                 .raw_preview
                 .as_ref()
-                .map(|rp| rp.display_tex.id())
-                .or_else(|| photo.jpeg_preview.as_ref().map(|jp| jp.display_tex.id())),
+                .map(|rp| (rp.display_tex.id(), rp.reduced_resolution))
+                .or_else(|| {
+                    photo
+                        .jpeg_preview
+                        .as_ref()
+                        .map(|jp| (jp.display_tex.id(), jp.reduced_resolution))
+                })
+                .map_or((None, false), |(id, red)| (Some(id), red)),
         };
         if let Some(tex_id) = display_tex_id {
             painter.image(
@@ -2391,6 +2421,18 @@ impl RawPickerApp {
                 egui::Color32::from_rgba_unmultiplied(15, 15, 18, 190),
                 egui::Color32::from_gray(200),
                 egui::Stroke::NONE,
+            );
+        }
+
+        if active_reduced_res {
+            draw_text_pill(
+                &painter,
+                egui::pos2(viewport_rect.right() - 10.0, viewport_rect.top() + 10.0),
+                egui::Align2::RIGHT_TOP,
+                "reduced resolution",
+                egui::Color32::from_rgba_unmultiplied(45, 32, 10, 200),
+                egui::Color32::from_rgb(245, 185, 70),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(245, 185, 70)),
             );
         }
 
@@ -3620,6 +3662,7 @@ fn decode_and_send_embedded_jpeg(
     path: &Path,
     bytes: &[u8],
     exif: &NikonExifSummary,
+    max_texture_side: usize,
     evt_tx: &mpsc::Sender<WorkerEvent>,
     egui_ctx: &egui::Context,
 ) -> bool {
@@ -3647,8 +3690,8 @@ fn decode_and_send_embedded_jpeg(
         }
     };
 
-    let (display_rgba, display_size, oriented_w, oriented_h) =
-        build_display_rgba(&rgb_full, orig_w, orig_h, exif.orientation);
+    let (display_rgba, display_size, oriented_w, oriented_h, reduced_resolution) =
+        build_display_rgba(&rgb_full, orig_w, orig_h, exif.orientation, max_texture_side);
     let (loupe_rgba, loupe_size, loupe_af_rect_norm) =
         build_loupe_rgba(&rgb_full, orig_w, orig_h, exif);
     let preview_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
@@ -3666,6 +3709,7 @@ fn decode_and_send_embedded_jpeg(
         orig_h,
         oriented_w,
         oriented_h,
+        reduced_resolution,
         preview_ms,
     })));
     egui_ctx.request_repaint();
@@ -3677,6 +3721,7 @@ fn worker_loop(
     evt_tx: mpsc::Sender<WorkerEvent>,
     latest_job_id: Arc<AtomicU64>,
     egui_ctx: egui::Context,
+    max_texture_side: usize,
 ) {
     let mut focus_params = FocusParams::default();
     focus_params.default_order = Order::G;
@@ -3794,7 +3839,13 @@ fn worker_loop(
                         Ok(ref rs) => rs,
                         Err(ref e) => {
                             if decode_and_send_embedded_jpeg(
-                                job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
+                                job_id,
+                                &path,
+                                &bytes,
+                                &exif,
+                                max_texture_side,
+                                &evt_tx,
+                                &egui_ctx,
                             ) {
                                 let _ = evt_tx.send(WorkerEvent::AnalysisError {
                                     job_id,
@@ -3845,8 +3896,12 @@ fn worker_loop(
                                         use_dcp,
                                     ) {
                                         if latest_job_id.load(Ordering::Relaxed) == job_id {
-                                            let raw_image =
-                                                build_raw_display_image(&dev_out, exif.orientation);
+                                            let (raw_image, reduced_resolution) =
+                                                build_raw_display_image(
+                                                    &dev_out,
+                                                    exif.orientation,
+                                                    max_texture_side,
+                                                );
                                             let (raw_loupe, loupe_af_rect_norm) =
                                                 build_raw_loupe_image_and_rect(&dev_out, &exif);
                                             let orig_w = dev_out.width.max(1);
@@ -3874,6 +3929,7 @@ fn worker_loop(
                                                     orig_h,
                                                     oriented_w,
                                                     oriented_h,
+                                                    reduced_resolution,
                                                     analysis: metrics,
                                                 }),
                                             ));
@@ -3889,7 +3945,13 @@ fn worker_loop(
                                 continue;
                             }
                             if decode_and_send_embedded_jpeg(
-                                job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
+                                job_id,
+                                &path,
+                                &bytes,
+                                &exif,
+                                max_texture_side,
+                                &evt_tx,
+                                &egui_ctx,
                             ) {
                                 if latest_job_id.load(Ordering::Relaxed) == job_id {
                                     let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
@@ -3910,7 +3972,13 @@ fn worker_loop(
                                 continue;
                             }
                             if decode_and_send_embedded_jpeg(
-                                job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
+                                job_id,
+                                &path,
+                                &bytes,
+                                &exif,
+                                max_texture_side,
+                                &evt_tx,
+                                &egui_ctx,
                             ) {
                                 let _ = evt_tx.send(WorkerEvent::AnalysisError {
                                     job_id,
@@ -3926,7 +3994,13 @@ fn worker_loop(
 
                 // EmbeddedJpeg mode (or GPU unavailable): Stage 1 embedded JPEG + Stage 2 analysis
                 if !decode_and_send_embedded_jpeg(
-                    job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
+                    job_id,
+                    &path,
+                    &bytes,
+                    &exif,
+                    max_texture_side,
+                    &evt_tx,
+                    &egui_ctx,
                 ) {
                     continue;
                 }
@@ -4030,7 +4104,13 @@ fn worker_loop(
                     continue;
                 }
                 let _ = decode_and_send_embedded_jpeg(
-                    job_id, &path, &bytes, &exif, &evt_tx, &egui_ctx,
+                    job_id,
+                    &path,
+                    &bytes,
+                    &exif,
+                    max_texture_side,
+                    &evt_tx,
+                    &egui_ctx,
                 );
             }
             WorkerCmd::ReDevelopRaw {
@@ -4090,7 +4170,8 @@ fn worker_loop(
                     engine.develop_resident_raw(exposure_ev, dst_color_space, show_clip, use_dcp)
                 {
                     if latest_job_id.load(Ordering::Relaxed) == job_id {
-                        let image = build_raw_display_image(&dev_out, exif.orientation);
+                        let (image, reduced_resolution) =
+                            build_raw_display_image(&dev_out, exif.orientation, max_texture_side);
                         let (loupe_image, loupe_af_rect_norm) =
                             build_raw_loupe_image_and_rect(&dev_out, &exif);
                         let _ = evt_tx.send(WorkerEvent::RawPreviewReady {
@@ -4108,6 +4189,7 @@ fn worker_loop(
                             black_level_fix_enabled,
                             dcp_profile_name: resolved_dcp.file_stem,
                             dcp_error: resolved_dcp.error,
+                            reduced_resolution,
                         });
                         egui_ctx.request_repaint();
                     }
@@ -4399,16 +4481,34 @@ fn build_display_rgba(
     w: usize,
     h: usize,
     orientation: u16,
-) -> (Vec<u8>, [usize; 2], usize, usize) {
+    max_texture_side: usize,
+) -> (Vec<u8>, [usize; 2], usize, usize, bool) {
+    let limit = max_texture_side.max(1);
     let (oriented_w, oriented_h) = oriented_dims(orientation, w, h);
-    if w > 4096 || h > 4096 {
-        let (ds_w, ds_h, ds) = downsample_2x_rgb(rgb_full, w, h);
-        let (tex_w, tex_h, oriented) = orient_rgb_buffer(&ds, ds_w, ds_h, orientation);
-        (rgb_to_rgba(&oriented), [tex_w, tex_h], oriented_w, oriented_h)
-    } else {
-        let (tex_w, tex_h, oriented) = orient_rgb_buffer(rgb_full, w, h, orientation);
-        (rgb_to_rgba(&oriented), [tex_w, tex_h], oriented_w, oriented_h)
+    let mut cur_w = w;
+    let mut cur_h = h;
+    let mut cur_buf: Option<Vec<u8>> = None;
+    let mut reduced = false;
+    while cur_w > limit || cur_h > limit {
+        let src = cur_buf.as_deref().unwrap_or(rgb_full);
+        let (ds_w, ds_h, ds) = downsample_2x_rgb(src, cur_w, cur_h);
+        cur_w = ds_w;
+        cur_h = ds_h;
+        cur_buf = Some(ds);
+        reduced = true;
+        if cur_w <= 1 && cur_h <= 1 {
+            break;
+        }
     }
+    let src = cur_buf.as_deref().unwrap_or(rgb_full);
+    let (tex_w, tex_h, oriented) = orient_rgb_buffer(src, cur_w, cur_h, orientation);
+    (
+        rgb_to_rgba(&oriented),
+        [tex_w, tex_h],
+        oriented_w,
+        oriented_h,
+        reduced,
+    )
 }
 
 fn build_loupe_rgba(
@@ -4503,16 +4603,29 @@ fn build_loupe_rgba(
     (rgba, [olw, olh], loupe_af_norm)
 }
 
-fn build_raw_display_image(dev_out: &RawDevelopOutput, orientation: u16) -> egui::ColorImage {
+fn build_raw_display_image(
+    dev_out: &RawDevelopOutput,
+    orientation: u16,
+    max_texture_side: usize,
+) -> (egui::ColorImage, bool) {
+    let limit = max_texture_side.max(1);
     let (mut ow, mut oh, mut oriented_rgba) =
         orient_rgba_buffer(&dev_out.rgba, dev_out.width, dev_out.height, orientation);
-    while ow > 8192 || oh > 8192 {
+    let mut reduced = false;
+    while ow > limit || oh > limit {
         let (nw, nh, ds) = downsample_2x_rgba(&oriented_rgba, ow, oh);
         ow = nw;
         oh = nh;
         oriented_rgba = ds;
+        reduced = true;
+        if ow <= 1 && oh <= 1 {
+            break;
+        }
     }
-    egui::ColorImage::from_rgba_unmultiplied([ow, oh], &oriented_rgba)
+    (
+        egui::ColorImage::from_rgba_unmultiplied([ow, oh], &oriented_rgba),
+        reduced,
+    )
 }
 
 fn build_raw_loupe_image_and_rect(
@@ -5031,6 +5144,33 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_title("rawpicker — Nikon Z8 Focus Culling"),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+                eframe::egui_wgpu::WgpuSetupCreateNew {
+                    device_descriptor: Arc::new(|adapter| {
+                        let base_limits =
+                            if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+                                eframe::wgpu::Limits::downlevel_webgl2_defaults()
+                            } else {
+                                eframe::wgpu::Limits::default()
+                            };
+                        eframe::wgpu::DeviceDescriptor {
+                            label: Some("egui wgpu device"),
+                            required_features: eframe::wgpu::Features::default(),
+                            required_limits: eframe::wgpu::Limits {
+                                max_texture_dimension_2d: adapter
+                                    .limits()
+                                    .max_texture_dimension_2d,
+                                ..base_limits
+                            },
+                            memory_hints: eframe::wgpu::MemoryHints::default(),
+                        }
+                    }),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
