@@ -1,5 +1,5 @@
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,10 +34,10 @@ use rawpicker::meta::{
     FocusResult, NikonExifSummary,
 };
 
-const LRU_CAPACITY: usize = 6;
+const CACHE_CAPACITY: usize = 8;
 const LOUPE_SIZE: usize = 512;
-const SIDE_PANEL_WIDTH: f32 = 300.0;
-const BOTTOM_PANEL_HEIGHT: f32 = 112.0;
+const SIDE_PANEL_WIDTH: f32 = 316.0;
+const BOTTOM_PANEL_HEIGHT: f32 = 120.0;
 const LOUPE_DISPLAY_SIZE: f32 = 260.0;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
 const HEATMAP_SE_GATED: f64 = 0.08;
@@ -141,6 +141,16 @@ enum WorkerCmd {
         key: ExactScaleKey,
         source_level: usize,
         dcp_choices: HashMap<String, Option<PathBuf>>,
+    },
+    PrefetchRaw {
+        job_id: u64,
+        path: PathBuf,
+        exposure_ev: f32,
+        dst_color_space: ColorSpace,
+        show_clip: bool,
+        color_mode: DevelopColorMode,
+        dcp_path: Option<PathBuf>,
+        black_level_fix_enabled: bool,
     },
 }
 
@@ -335,6 +345,15 @@ enum WorkerEvent {
         path: PathBuf,
         message: String,
     },
+    PrefetchReady(Box<RawDirectPayload>),
+    PrefetchAborted {
+        job_id: u64,
+        path: PathBuf,
+    },
+    PrefetchFailed {
+        job_id: u64,
+        path: PathBuf,
+    },
 }
 
 enum ExportStatus {
@@ -506,6 +525,10 @@ struct RawPickerApp {
     active_job_id: u64,
     latest_job_id: Arc<AtomicU64>,
     in_flight_path: Option<PathBuf>,
+    last_nav_at: Instant,
+    prefetch_in_flight: Option<PathBuf>,
+    prefetch_job_id: u64,
+    prefetch_failed: HashSet<PathBuf>,
     req_tx: mpsc::Sender<WorkerCmd>,
     evt_rx: mpsc::Receiver<WorkerEvent>,
 
@@ -539,8 +562,6 @@ struct RawPickerApp {
     heatmap_opacity: f32,
     viewport: ViewportState,
     last_fit_zoom_phys: Option<f32>,
-    zoom_input_text: String,
-    zoom_input_dirty: bool,
     max_texture_side: usize,
     level_req_key: Option<(u64, PathBuf, DisplaySource, usize)>,
     exact_state: ExactScaleState,
@@ -559,6 +580,11 @@ impl RawPickerApp {
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
+            style.spacing.window_margin = egui::Margin::same(10);
+        });
 
         let max_texture_side = cc
             .wgpu_render_state
@@ -596,10 +622,14 @@ impl RawPickerApp {
             scroll_filmstrip_to_selected: false,
             scroll_grid_to_selected: false,
             grid_cols: 1,
-            cache: VecDeque::with_capacity(LRU_CAPACITY),
+            cache: VecDeque::with_capacity(CACHE_CAPACITY),
             active_job_id: 0,
             latest_job_id,
             in_flight_path: None,
+            last_nav_at: Instant::now(),
+            prefetch_in_flight: None,
+            prefetch_job_id: 0,
+            prefetch_failed: HashSet::new(),
             req_tx,
             evt_rx,
             thumbs: Vec::new(),
@@ -630,8 +660,6 @@ impl RawPickerApp {
             heatmap_opacity: DEFAULT_HEATMAP_OPACITY,
             viewport: ViewportState::default(),
             last_fit_zoom_phys: None,
-            zoom_input_text: "Fit".to_string(),
-            zoom_input_dirty: false,
             max_texture_side,
             level_req_key: None,
             exact_state: ExactScaleState::default(),
@@ -659,7 +687,6 @@ impl RawPickerApp {
                 self.cache.clear();
                 self.viewport = ViewportState::default();
                 self.last_fit_zoom_phys = None;
-                self.zoom_input_dirty = false;
                 self.level_req_key = None;
                 self.exact_state = ExactScaleState::default();
                 self.view_mode = if select_file.is_some() {
@@ -672,6 +699,9 @@ impl RawPickerApp {
                 self.latest_job_id
                     .store(self.active_job_id, Ordering::Relaxed);
                 self.in_flight_path = None;
+                self.prefetch_in_flight = None;
+                self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
+                self.prefetch_failed.clear();
                 self.loading_preview = false;
                 self.loading_analysis = false;
 
@@ -686,6 +716,7 @@ impl RawPickerApp {
 
                 if self.files.is_empty() {
                     self.selected_idx = None;
+                    self.last_nav_at = Instant::now();
                     self.status_error = Some("No .NEF files found in folder.".to_string());
                     return;
                 }
@@ -702,11 +733,40 @@ impl RawPickerApp {
                     self.select_index(idx);
                 } else {
                     self.selected_idx = Some(idx);
+                    self.last_nav_at = Instant::now();
                     self.scroll_grid_to_selected = true;
                 }
             }
             Err(err) => {
                 self.status_error = Some(err);
+            }
+        }
+    }
+
+    fn evict_farthest_if_full(&mut self) {
+        while self.cache.len() >= CACHE_CAPACITY {
+            let sel = self.selected_idx;
+            let victim_pos = self
+                .cache
+                .iter()
+                .enumerate()
+                .max_by_key(|(cache_pos, entry)| {
+                    let file_idx = self.files.iter().position(|p| p == &entry.path);
+                    match (file_idx, sel) {
+                        (None, _) => (true, true, usize::MAX, *cache_pos),
+                        (Some(e_idx), Some(s_idx)) => {
+                            let diff = e_idx as isize - s_idx as isize;
+                            let is_protected = (-1..=2).contains(&diff);
+                            (false, !is_protected, diff.unsigned_abs(), *cache_pos)
+                        }
+                        (Some(_), None) => (false, true, 0, *cache_pos),
+                    }
+                })
+                .map(|(pos, _)| pos);
+            if let Some(pos) = victim_pos {
+                self.cache.remove(pos);
+            } else {
+                break;
             }
         }
     }
@@ -771,6 +831,7 @@ impl RawPickerApp {
 
     fn open_selected_in_single_view(&mut self) {
         self.view_mode = ViewMode::Single;
+        self.last_nav_at = Instant::now();
         self.load_selected();
     }
 
@@ -797,7 +858,10 @@ impl RawPickerApp {
         let current = self.selected_idx.unwrap_or(0) as isize;
         let len = self.files.len() as isize;
         let next = (current + delta).clamp(0, len - 1) as usize;
-        self.selected_idx = Some(next);
+        if Some(next) != self.selected_idx {
+            self.selected_idx = Some(next);
+            self.last_nav_at = Instant::now();
+        }
         self.scroll_grid_to_selected = true;
     }
 
@@ -822,11 +886,11 @@ impl RawPickerApp {
         self.loading_analysis = false;
 
         self.selected_idx = Some(idx);
+        self.last_nav_at = Instant::now();
         self.scroll_filmstrip_to_selected = true;
         self.status_error = None;
         self.viewport = ViewportState::default();
         self.last_fit_zoom_phys = None;
-        self.zoom_input_dirty = false;
         self.level_req_key = None;
         self.exact_state = ExactScaleState::default();
         if !self.export_in_progress {
@@ -942,6 +1006,9 @@ impl RawPickerApp {
             badge.af_clipped_warn = false;
         }
         self.in_flight_path = None;
+        self.prefetch_in_flight = None;
+        self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
+        self.prefetch_failed.clear();
         self.loading_preview = false;
         self.loading_analysis = false;
         self.level_req_key = None;
@@ -1240,9 +1307,7 @@ impl RawPickerApp {
                         entry.oriented_h = payload.oriented_h;
                         entry.preview_ms = payload.preview_ms;
                     } else {
-                        while self.cache.len() >= LRU_CAPACITY {
-                            self.cache.pop_back();
-                        }
+                        self.evict_farthest_if_full();
                         self.cache.push_front(CachedPhoto {
                             path: payload.path,
                             exif: payload.exif,
@@ -1268,97 +1333,30 @@ impl RawPickerApp {
                     }
                     if payload.job_id == self.active_job_id {
                         self.loading_preview = false;
+                        if !self.loading_analysis {
+                            ctx.request_repaint_after(Duration::from_millis(260));
+                        }
                     }
                 }
                 WorkerEvent::RawDirectReady(payload) => {
                     if payload.black_level_fix_enabled != self.black_level_fix_enabled {
                         continue;
                     }
-                    let is_manual = payload.exif.focus_mode == FocusMode::Manual;
-                    self.analyzed_badges.insert(
-                        payload.path.clone(),
-                        PhotoBadge {
-                            analyzed: true,
-                            af_ln_r: payload.analysis.af_ln_r,
-                            af_clipped_warn: payload.analysis.af_clipped_warn,
-                            is_manual,
-                        },
-                    );
-
-                    let seq = self.color_tex_seq;
-                    self.color_tex_seq = self.color_tex_seq.saturating_add(1);
-                    let reduced_resolution = payload.pyramid.reduced_resolution;
-                    let name_prefix = format!("photo_raw_direct_{}_{seq}", payload.job_id);
-                    let pyramid = PyramidTextures::from_bundle(
-                        ctx,
-                        &name_prefix,
-                        payload.pyramid,
-                        payload.color_space,
-                        payload.color_space,
-                    );
-                    let loupe_tex = payload.raw_loupe.map(|li| {
-                        ctx.load_texture(
-                            format!("{name_prefix}_loupe"),
-                            li,
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
-                    let raw_preview = RawPreview {
-                        pyramid,
-                        loupe_tex,
-                        develop_ms: payload.develop_ms,
-                        exposure_ev: payload.exposure_ev,
-                        color_space: payload.color_space,
-                        show_clip: payload.show_clip,
-                        requested_color_mode: payload.requested_color_mode,
-                        active_color_mode: payload.active_color_mode,
-                        dcp_override: payload.dcp_override,
-                        black_level_fix_enabled: payload.black_level_fix_enabled,
-                        reduced_resolution,
-                    };
-
                     let is_current_photo = self
                         .selected_idx
                         .and_then(|i| self.files.get(i))
                         .is_some_and(|p| p == &payload.path);
-
-                    let existing_jpeg = self
-                        .cache
-                        .iter()
-                        .position(|c| c.path == payload.path)
-                        .and_then(|pos| self.cache.remove(pos))
-                        .and_then(|c| c.jpeg_preview);
-
-                    while self.cache.len() >= LRU_CAPACITY {
-                        self.cache.pop_back();
-                    }
-
-                    self.cache.push_front(CachedPhoto {
-                        path: payload.path,
-                        exif: payload.exif,
-                        jpeg_preview: existing_jpeg,
-                        raw_preview: Some(raw_preview),
-                        cube_lut_name: payload.cube_lut_name,
-                        dcp_profile_name: payload.dcp_profile_name,
-                        dcp_error: payload.dcp_error,
-                        loupe_af_rect_norm: payload.loupe_af_rect_norm,
-                        orig_w: payload.orig_w,
-                        orig_h: payload.orig_h,
-                        oriented_w: payload.oriented_w,
-                        oriented_h: payload.oriented_h,
-                        preview_ms: payload.develop_ms,
-                        analysis: Some(payload.analysis),
-                        analysis_error: None,
-                    });
-
+                    let job_id = payload.job_id;
+                    self.insert_raw_direct_payload(ctx, *payload, "photo_raw_direct", true);
                     self.evict_non_current_oversized();
                     if is_current_photo {
                         self.level_req_key = None;
                     }
-                    if payload.job_id == self.active_job_id {
+                    if job_id == self.active_job_id {
                         self.loading_preview = false;
                         self.loading_analysis = false;
                         self.in_flight_path = None;
+                        ctx.request_repaint_after(Duration::from_millis(260));
                     }
                 }
                 WorkerEvent::RawPreviewReady {
@@ -1559,6 +1557,9 @@ impl RawPickerApp {
                     if payload.job_id == self.active_job_id {
                         self.loading_analysis = false;
                         self.in_flight_path = None;
+                        if !self.loading_preview {
+                            ctx.request_repaint_after(Duration::from_millis(260));
+                        }
                     }
                 }
                 WorkerEvent::PreviewError {
@@ -1592,7 +1593,196 @@ impl RawPickerApp {
                         self.in_flight_path = None;
                     }
                 }
+                WorkerEvent::PrefetchReady(payload) => {
+                    if payload.job_id == self.prefetch_job_id {
+                        self.prefetch_in_flight = None;
+                    }
+                    if payload.job_id != self.prefetch_job_id
+                        || payload.black_level_fix_enabled != self.black_level_fix_enabled
+                        || !self.files.iter().any(|p| p == &payload.path)
+                    {
+                        continue;
+                    }
+                    let is_current_photo = self
+                        .selected_idx
+                        .and_then(|i| self.files.get(i))
+                        .is_some_and(|p| p == &payload.path);
+                    self.insert_raw_direct_payload(ctx, *payload, "photo_raw_prefetch", false);
+                    self.evict_non_current_oversized();
+                    if is_current_photo {
+                        self.level_req_key = None;
+                    }
+                }
+                WorkerEvent::PrefetchAborted { job_id, path: _ } => {
+                    if job_id == self.prefetch_job_id {
+                        self.prefetch_in_flight = None;
+                    }
+                }
+                WorkerEvent::PrefetchFailed { job_id, path } => {
+                    if job_id == self.prefetch_job_id {
+                        self.prefetch_in_flight = None;
+                    }
+                    self.prefetch_failed.insert(path);
+                }
             }
+        }
+    }
+
+    fn insert_raw_direct_payload(
+        &mut self,
+        ctx: &egui::Context,
+        payload: RawDirectPayload,
+        prefix: &str,
+        push_front: bool,
+    ) {
+        let is_manual = payload.exif.focus_mode == FocusMode::Manual;
+        self.analyzed_badges.insert(
+            payload.path.clone(),
+            PhotoBadge {
+                analyzed: true,
+                af_ln_r: payload.analysis.af_ln_r,
+                af_clipped_warn: payload.analysis.af_clipped_warn,
+                is_manual,
+            },
+        );
+
+        let seq = self.color_tex_seq;
+        self.color_tex_seq = self.color_tex_seq.saturating_add(1);
+        let reduced_resolution = payload.pyramid.reduced_resolution;
+        let name_prefix = format!("{prefix}_{}_{seq}", payload.job_id);
+        let pyramid = PyramidTextures::from_bundle(
+            ctx,
+            &name_prefix,
+            payload.pyramid,
+            payload.color_space,
+            payload.color_space,
+        );
+        let loupe_tex = payload.raw_loupe.map(|li| {
+            ctx.load_texture(
+                format!("{name_prefix}_loupe"),
+                li,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let raw_preview = RawPreview {
+            pyramid,
+            loupe_tex,
+            develop_ms: payload.develop_ms,
+            exposure_ev: payload.exposure_ev,
+            color_space: payload.color_space,
+            show_clip: payload.show_clip,
+            requested_color_mode: payload.requested_color_mode,
+            active_color_mode: payload.active_color_mode,
+            dcp_override: payload.dcp_override,
+            black_level_fix_enabled: payload.black_level_fix_enabled,
+            reduced_resolution,
+        };
+
+        let existing_jpeg = self
+            .cache
+            .iter()
+            .position(|c| c.path == payload.path)
+            .and_then(|pos| self.cache.remove(pos))
+            .and_then(|c| c.jpeg_preview);
+
+        self.evict_farthest_if_full();
+
+        let item = CachedPhoto {
+            path: payload.path,
+            exif: payload.exif,
+            jpeg_preview: existing_jpeg,
+            raw_preview: Some(raw_preview),
+            cube_lut_name: payload.cube_lut_name,
+            dcp_profile_name: payload.dcp_profile_name,
+            dcp_error: payload.dcp_error,
+            loupe_af_rect_norm: payload.loupe_af_rect_norm,
+            orig_w: payload.orig_w,
+            orig_h: payload.orig_h,
+            oriented_w: payload.oriented_w,
+            oriented_h: payload.oriented_h,
+            preview_ms: payload.develop_ms,
+            analysis: Some(payload.analysis),
+            analysis_error: None,
+        };
+        if push_front {
+            self.cache.push_front(item);
+        } else {
+            self.cache.push_back(item);
+        }
+    }
+
+    fn maybe_dispatch_prefetch(&mut self, ctx: &egui::Context) {
+        if self.view_mode != ViewMode::Single
+            || self.loading_preview
+            || self.loading_analysis
+            || self.prefetch_in_flight.is_some()
+        {
+            return;
+        }
+        let Some(sel) = self.selected_idx else {
+            return;
+        };
+        if sel >= self.files.len() {
+            return;
+        }
+        let settle_delay = Duration::from_millis(250);
+        let elapsed = self.last_nav_at.elapsed();
+        if elapsed < settle_delay {
+            ctx.request_repaint_after(
+                Duration::from_millis(260)
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(10)),
+            );
+            return;
+        }
+
+        let mut candidates = Vec::with_capacity(3);
+        if sel + 1 < self.files.len() {
+            candidates.push(sel + 1);
+        }
+        if sel + 2 < self.files.len() {
+            candidates.push(sel + 2);
+        }
+        if sel > 0 {
+            candidates.push(sel - 1);
+        }
+
+        let Some(target_path) = candidates
+            .into_iter()
+            .filter_map(|idx| self.files.get(idx))
+            .find(|path| {
+                !self.cache.iter().any(|c| &c.path == *path)
+                    && !self.prefetch_failed.contains(*path)
+            })
+            .cloned()
+        else {
+            return;
+        };
+
+        self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
+        let job_id = self.prefetch_job_id;
+        let dcp_path = self
+            .current_photo()
+            .and_then(|p| self.current_dcp_override_for_model(p.exif.camera_model.as_deref()))
+            .or_else(|| self.dcp_choice_by_model.values().flatten().next().cloned());
+
+        self.prefetch_in_flight = Some(target_path.clone());
+        if self
+            .req_tx
+            .send(WorkerCmd::PrefetchRaw {
+                job_id,
+                path: target_path.clone(),
+                exposure_ev: self.raw_exposure_ev,
+                dst_color_space: self.display_color_space,
+                show_clip: self.raw_show_clip,
+                color_mode: self.effective_color_mode(),
+                dcp_path,
+                black_level_fix_enabled: self.black_level_fix_enabled,
+            })
+            .is_err()
+        {
+            self.prefetch_in_flight = None;
+            self.prefetch_failed.insert(target_path);
         }
     }
 
@@ -1824,10 +2014,17 @@ impl eframe::App for RawPickerApp {
         self.drain_worker_events(ctx);
         self.drain_export_events();
         self.handle_keyboard(ctx);
+        self.maybe_dispatch_prefetch(ctx);
 
         // Top toolbar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.horizontal_wrapped(|ui| {
                 if ui.button("Open Folder...").clicked() {
                     self.open_folder_dialog();
                 }
@@ -1904,6 +2101,21 @@ impl eframe::App for RawPickerApp {
                 }
 
                 let eff_zoom_phys = self.effective_zoom_phys();
+                let zoom_pill_text = if has_photo {
+                    viewer::zoom::label(eff_zoom_phys)
+                } else {
+                    "--".to_string()
+                };
+                draw_pill(
+                    ui,
+                    &zoom_pill_text,
+                    egui::Color32::from_gray(32),
+                    if has_photo {
+                        egui::Color32::from_gray(215)
+                    } else {
+                        egui::Color32::from_gray(115)
+                    },
+                );
                 let combo_selected = if self.viewport.fit_mode {
                     viewer::zoom::fit_label(eff_zoom_phys)
                 } else {
@@ -1911,7 +2123,7 @@ impl eframe::App for RawPickerApp {
                 };
                 ui.add_enabled_ui(has_photo, |ui| {
                     egui::ComboBox::from_id_salt("zoom_preset_combo")
-                        .width(84.0)
+                        .width(88.0)
                         .selected_text(combo_selected)
                         .show_ui(ui, |ui| {
                             if ui
@@ -1935,40 +2147,6 @@ impl eframe::App for RawPickerApp {
                                 }
                             }
                         });
-
-                    let edit_id = ui.make_persistent_id("zoom_input_edit");
-                    let has_focus = ui.memory(|m| m.has_focus(edit_id));
-                    if !has_focus && !self.zoom_input_dirty {
-                        self.zoom_input_text = viewer::zoom::label(eff_zoom_phys);
-                    }
-                    let te_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.zoom_input_text)
-                            .id(edit_id)
-                            .desired_width(56.0),
-                    );
-                    if te_resp.gained_focus() {
-                        self.zoom_input_dirty = false;
-                    }
-                    if te_resp.changed() {
-                        self.zoom_input_dirty = true;
-                    }
-                    let cancelled =
-                        te_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    if te_resp.lost_focus() {
-                        if !cancelled && self.zoom_input_dirty {
-                            if let Some(parsed) =
-                                viewer::zoom::parse_zoom_input(&self.zoom_input_text)
-                            {
-                                if self.viewport.fit_mode {
-                                    self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
-                                }
-                                self.viewport.fit_mode = false;
-                                self.viewport.zoom_phys = parsed;
-                            }
-                        }
-                        self.zoom_input_dirty = false;
-                        self.zoom_input_text = viewer::zoom::label(self.effective_zoom_phys());
-                    }
                 });
 
                 ui.separator();
@@ -2035,6 +2213,7 @@ impl eframe::App for RawPickerApp {
                     }
 
                     if self.display_source == DisplaySource::GpuRaw {
+                        ui.separator();
                         let mut redevelop = false;
                         if ui
                             .add(egui::Button::new("DCP").selected(self.raw_use_dcp))
@@ -2173,6 +2352,10 @@ impl eframe::App for RawPickerApp {
                 // Bottom thumbnail filmstrip
                 egui::TopBottomPanel::bottom("filmstrip")
                     .exact_height(BOTTOM_PANEL_HEIGHT)
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.style())
+                            .inner_margin(egui::Margin::symmetric(8, 6)),
+                    )
                     .show(ctx, |ui| {
                         self.render_filmstrip(ui);
                     });
@@ -2181,6 +2364,10 @@ impl eframe::App for RawPickerApp {
                 egui::SidePanel::right("inspector")
                     .exact_width(SIDE_PANEL_WIDTH)
                     .resizable(false)
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.style())
+                            .inner_margin(egui::Margin::symmetric(12, 10)),
+                    )
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             self.render_side_panel(ui);
@@ -2207,7 +2394,6 @@ impl eframe::App for RawPickerApp {
 
 impl RawPickerApp {
     fn render_filmstrip(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(3.0);
         if self.files.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.weak("No NEF files loaded");
@@ -2225,7 +2411,7 @@ impl RawPickerApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     for (idx, path) in self.files.iter().enumerate() {
                         let is_sel = selected_idx == Some(idx);
                         let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
@@ -2331,9 +2517,15 @@ impl RawPickerApp {
             });
 
         if let Some(idx) = open_single {
+            if self.selected_idx != Some(idx) {
+                self.last_nav_at = Instant::now();
+            }
             self.selected_idx = Some(idx);
             self.open_selected_in_single_view();
         } else if let Some(idx) = click_select {
+            if self.selected_idx != Some(idx) {
+                self.last_nav_at = Instant::now();
+            }
             self.selected_idx = Some(idx);
         }
     }
@@ -2501,143 +2693,163 @@ impl RawPickerApp {
             }
         }
 
-        ui.add_space(4.0);
-        ui.label(format_exif_line(&photo.exif));
-        if let Some(ref lens) = photo.exif.lens_model {
-            ui.weak(lens);
-        } else {
-            ui.weak("Lens: Unknown");
-        }
+        ui.add_space(10.0);
 
-        ui.separator();
+        // EXIF & Focus Mode card
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong("EXIF");
+                ui.add_space(4.0);
+                ui.label(format_exif_line(&photo.exif));
+                if let Some(ref lens) = photo.exif.lens_model {
+                    ui.weak(lens);
+                } else {
+                    ui.weak("Lens: Unknown");
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let is_mf = photo.exif.focus_mode == FocusMode::Manual;
+                    if is_mf {
+                        draw_pill(
+                            ui,
+                            "MF - Manual Focus",
+                            egui::Color32::from_rgb(55, 36, 8),
+                            egui::Color32::from_rgb(245, 175, 45),
+                        );
+                    } else {
+                        let mode_str = format_focus_mode(&photo.exif);
+                        draw_pill(
+                            ui,
+                            &mode_str,
+                            egui::Color32::from_rgb(22, 42, 48),
+                            egui::Color32::from_rgb(140, 220, 235),
+                        );
+                    }
 
-        // Focus mode + camera focus result badge
-        ui.horizontal_wrapped(|ui| {
-            let is_mf = photo.exif.focus_mode == FocusMode::Manual;
-            if is_mf {
-                draw_pill(
-                    ui,
-                    "MF - Manual Focus",
-                    egui::Color32::from_rgb(55, 36, 8),
-                    egui::Color32::from_rgb(245, 175, 45),
-                );
-            } else {
-                let mode_str = format_focus_mode(&photo.exif);
-                draw_pill(
-                    ui,
-                    &mode_str,
-                    egui::Color32::from_rgb(22, 42, 48),
-                    egui::Color32::from_rgb(140, 220, 235),
-                );
-            }
+                    let (res_label, res_bg, res_fg) = match photo.exif.focus_result {
+                        FocusResult::Focus => (
+                            "Cam: Focus",
+                            egui::Color32::from_rgb(12, 48, 32),
+                            egui::Color32::from_rgb(0, 230, 140),
+                        ),
+                        FocusResult::OutOfFocus => (
+                            "Cam: OOF",
+                            egui::Color32::from_rgb(55, 22, 16),
+                            egui::Color32::from_rgb(255, 95, 60),
+                        ),
+                        FocusResult::NotRecorded => (
+                            "Cam: n/a",
+                            egui::Color32::from_gray(42),
+                            egui::Color32::from_gray(175),
+                        ),
+                        FocusResult::Unknown(_) => (
+                            "Cam: Unknown",
+                            egui::Color32::from_rgb(48, 42, 14),
+                            egui::Color32::from_rgb(255, 220, 60),
+                        ),
+                    };
+                    draw_pill(ui, res_label, res_bg, res_fg);
+                });
+            });
 
-            let (res_label, res_bg, res_fg) = match photo.exif.focus_result {
-                FocusResult::Focus => (
-                    "Cam: Focus",
-                    egui::Color32::from_rgb(12, 48, 32),
-                    egui::Color32::from_rgb(0, 230, 140),
-                ),
-                FocusResult::OutOfFocus => (
-                    "Cam: OOF",
-                    egui::Color32::from_rgb(55, 22, 16),
-                    egui::Color32::from_rgb(255, 95, 60),
-                ),
-                FocusResult::NotRecorded => (
-                    "Cam: n/a",
-                    egui::Color32::from_gray(42),
-                    egui::Color32::from_gray(175),
-                ),
-                FocusResult::Unknown(_) => (
-                    "Cam: Unknown",
-                    egui::Color32::from_rgb(48, 42, 14),
-                    egui::Color32::from_rgb(255, 220, 60),
-                ),
-            };
-            draw_pill(ui, res_label, res_bg, res_fg);
-        });
+        ui.add_space(10.0);
 
-        ui.separator();
-
-        // 100% AF Loupe
+        // 100% AF Loupe card
         let loupe_title = if photo.exif.focus_mode == FocusMode::Manual {
             "100% Center Loupe (MF)"
         } else {
             "100% AF Loupe"
         };
-        ui.strong(loupe_title);
-        ui.add_space(4.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong(loupe_title);
+                ui.add_space(6.0);
 
-        let loupe_size = egui::vec2(LOUPE_DISPLAY_SIZE, LOUPE_DISPLAY_SIZE);
-        let (loupe_rect, _) = ui.allocate_exact_size(loupe_size, egui::Sense::hover());
-        let painter = ui.painter_at(loupe_rect);
-        painter.rect_filled(
-            loupe_rect,
-            egui::CornerRadius::ZERO,
-            egui::Color32::from_gray(12),
-        );
-        let loupe_tex_id = match self.display_source {
-            DisplaySource::EmbeddedJpeg => photo
-                .jpeg_preview
-                .as_ref()
-                .map(|jp| jp.loupe_tex.id())
-                .or_else(|| {
-                    photo
+                let side = ui.available_width().min(LOUPE_DISPLAY_SIZE);
+                let loupe_size = egui::vec2(side, side);
+                let (loupe_rect, _) = ui.allocate_exact_size(loupe_size, egui::Sense::hover());
+                let painter = ui.painter_at(loupe_rect);
+                painter.rect_filled(
+                    loupe_rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_gray(12),
+                );
+                let loupe_tex_id = match self.display_source {
+                    DisplaySource::EmbeddedJpeg => photo
+                        .jpeg_preview
+                        .as_ref()
+                        .map(|jp| jp.loupe_tex.id())
+                        .or_else(|| {
+                            photo
+                                .raw_preview
+                                .as_ref()
+                                .and_then(|rp| rp.loupe_tex.as_ref())
+                                .map(|t| t.id())
+                        }),
+                    DisplaySource::GpuRaw => photo
                         .raw_preview
                         .as_ref()
                         .and_then(|rp| rp.loupe_tex.as_ref())
                         .map(|t| t.id())
-                }),
-            DisplaySource::GpuRaw => photo
-                .raw_preview
-                .as_ref()
-                .and_then(|rp| rp.loupe_tex.as_ref())
-                .map(|t| t.id())
-                .or_else(|| photo.jpeg_preview.as_ref().map(|jp| jp.loupe_tex.id())),
-        };
-        if let Some(tex_id) = loupe_tex_id {
-            painter.image(
-                tex_id,
-                loupe_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        }
-        if self.show_af_box && photo.exif.focus_mode != FocusMode::Manual {
-            if let Some(af_norm) = photo.loupe_af_rect_norm {
-                let r = norm_rect_to_screen(af_norm, loupe_rect);
-                let col = focus_result_color(photo.exif.focus_result);
-                draw_corner_brackets(&painter, r, col, 1.75, 0.25);
-            }
-        }
-        painter.rect_stroke(
-            loupe_rect,
-            egui::CornerRadius::ZERO,
-            egui::Stroke::new(1.0, egui::Color32::from_gray(70)),
-            egui::StrokeKind::Inside,
-        );
-
-        ui.separator();
-
-        // v1.2 Focus Metrics
-        ui.strong("v1.2 Focus Metrics (Order G)");
-        ui.add_space(4.0);
-
-        if let Some(ref metrics) = photo.analysis {
-            render_metrics_grid(ui, metrics, photo.preview_ms);
-        } else if let Some(ref err) = photo.analysis_error {
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 110, 90),
-                format!("Analysis error: {err}"),
-            );
-            ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
-        } else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Analyzing 14-bit RAW...");
+                        .or_else(|| photo.jpeg_preview.as_ref().map(|jp| jp.loupe_tex.id())),
+                };
+                if let Some(tex_id) = loupe_tex_id {
+                    painter.image(
+                        tex_id,
+                        loupe_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                if self.show_af_box && photo.exif.focus_mode != FocusMode::Manual {
+                    if let Some(af_norm) = photo.loupe_af_rect_norm {
+                        let r = norm_rect_to_screen(af_norm, loupe_rect);
+                        let col = focus_result_color(photo.exif.focus_result);
+                        draw_corner_brackets(&painter, r, col, 1.75, 0.25);
+                    }
+                }
+                painter.rect_stroke(
+                    loupe_rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(1.0, egui::Color32::from_gray(70)),
+                    egui::StrokeKind::Inside,
+                );
             });
-            ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
-        }
 
+        ui.add_space(10.0);
+
+        // v1.2 Focus Metrics card
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong("v1.2 Focus Metrics (Order G)");
+                ui.add_space(6.0);
+
+                if let Some(ref metrics) = photo.analysis {
+                    render_metrics_grid(ui, metrics, photo.preview_ms);
+                } else if let Some(ref err) = photo.analysis_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 110, 90),
+                        format!("Analysis error: {err}"),
+                    );
+                    ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Analyzing 14-bit RAW...");
+                    });
+                    ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
+                }
+            });
+
+        ui.add_space(10.0);
+
+        // Black Level Fix & Export card
         let export_src_path = photo.path.clone();
         let export_black_level = photo
             .analysis
@@ -2645,31 +2857,48 @@ impl RawPickerApp {
             .map(|a| a.black_level)
             .unwrap_or(black_level_fix::BLACK_LEVEL_DEFAULT);
 
-        ui.add_space(6.0);
-        let export_clicked = ui
-            .add_enabled(
-                !self.export_in_progress,
-                egui::Button::new("Export Fixed NEF..."),
-            )
-            .clicked();
+        let mut export_clicked = false;
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong("Black Level Fix");
+                ui.add_space(4.0);
 
-        if let Some(ref status) = self.export_status {
-            ui.add_space(2.0);
-            match status {
-                ExportStatus::Running => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Exporting fixed NEF...");
-                    });
+                if let Some(ref metrics) = photo.analysis {
+                    render_black_level_fix_status(ui, metrics);
+                } else if !self.black_level_fix_enabled {
+                    ui.colored_label(egui::Color32::from_gray(145), "Black level fix: off");
+                } else {
+                    ui.colored_label(egui::Color32::from_gray(145), "Black level fix: pending");
                 }
-                ExportStatus::Success(msg) => {
-                    ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
+
+                ui.add_space(6.0);
+                export_clicked = ui
+                    .add_enabled(
+                        !self.export_in_progress,
+                        egui::Button::new("Export Fixed NEF..."),
+                    )
+                    .clicked();
+
+                if let Some(ref status) = self.export_status {
+                    ui.add_space(4.0);
+                    match status {
+                        ExportStatus::Running => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Exporting fixed NEF...");
+                            });
+                        }
+                        ExportStatus::Success(msg) => {
+                            ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
+                        }
+                        ExportStatus::Error(err) => {
+                            ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
+                        }
+                    }
                 }
-                ExportStatus::Error(err) => {
-                    ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
-                }
-            }
-        }
+            });
 
         if export_clicked {
             self.start_export_dialog(ui.ctx(), &export_src_path, export_black_level);
@@ -2699,7 +2928,48 @@ impl RawPickerApp {
 
         let Some(photo) = self.current_photo() else {
             let painter = ui.painter_at(viewport_rect);
-            if self.loading_preview {
+            let thumb_tex = self
+                .selected_idx
+                .and_then(|idx| self.thumbs.get(idx))
+                .and_then(|t| t.as_ref());
+            if let Some(err) = self.status_error.as_ref().filter(|_| !self.loading_preview) {
+                painter.text(
+                    viewport_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    err,
+                    egui::FontId::proportional(15.0),
+                    egui::Color32::from_rgb(255, 110, 90),
+                );
+            } else if let Some(thumb) = thumb_tex {
+                let [tw, th] = thumb.size();
+                let tw = tw.max(1) as f32;
+                let th = th.max(1) as f32;
+                let scale = (viewport_rect.width() / tw).min(viewport_rect.height() / th);
+                let draw_size = egui::vec2(tw * scale, th * scale);
+                let thumb_rect = egui::Rect::from_center_size(viewport_rect.center(), draw_size);
+                painter.image(
+                    thumb.id(),
+                    thumb_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                if self.loading_preview {
+                    let msg = if self.display_source == DisplaySource::GpuRaw {
+                        "Developing 14-bit RAW on GPU..."
+                    } else {
+                        "Decoding embedded JPEG preview..."
+                    };
+                    draw_text_pill(
+                        &painter,
+                        egui::pos2(viewport_rect.left() + 14.0, viewport_rect.bottom() - 10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        msg,
+                        egui::Color32::from_rgba_unmultiplied(15, 15, 18, 190),
+                        egui::Color32::from_gray(200),
+                        egui::Stroke::NONE,
+                    );
+                }
+            } else if self.loading_preview {
                 let msg = if self.display_source == DisplaySource::GpuRaw {
                     "Decoding & developing 14-bit RAW on GPU..."
                 } else {
@@ -2711,14 +2981,6 @@ impl RawPickerApp {
                     msg,
                     egui::FontId::proportional(16.0),
                     egui::Color32::from_gray(200),
-                );
-            } else if let Some(ref err) = self.status_error {
-                painter.text(
-                    viewport_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    err,
-                    egui::FontId::proportional(15.0),
-                    egui::Color32::from_rgb(255, 110, 90),
                 );
             }
             return;
@@ -3219,8 +3481,9 @@ fn render_metrics_grid(ui: &mut egui::Ui, m: &AnalysisMetrics, preview_ms: f64) 
             }
         });
     }
+}
 
-    ui.add_space(4.0);
+fn render_black_level_fix_status(ui: &mut egui::Ui, m: &AnalysisMetrics) {
     if !m.black_level_fix_enabled {
         ui.colored_label(egui::Color32::from_gray(145), "Black level fix: off");
     } else if let Some(ref bl) = m.black_level_fix {
@@ -4521,8 +4784,202 @@ fn cmd_job_id(cmd: &WorkerCmd) -> u64 {
         | WorkerCmd::ReDevelopRaw { job_id, .. }
         | WorkerCmd::LoadEmbeddedJpeg { job_id, .. }
         | WorkerCmd::RequestPyramidLevels { job_id, .. }
-        | WorkerCmd::BuildExactScale { job_id, .. } => *job_id,
+        | WorkerCmd::BuildExactScale { job_id, .. }
+        | WorkerCmd::PrefetchRaw { job_id, .. } => *job_id,
     }
+}
+
+fn abort_pending_prefetches(
+    pending: &mut VecDeque<WorkerCmd>,
+    evt_tx: &mpsc::Sender<WorkerEvent>,
+    egui_ctx: &egui::Context,
+) {
+    let mut i = 0;
+    while i < pending.len() {
+        if matches!(pending[i], WorkerCmd::PrefetchRaw { .. }) {
+            if let Some(WorkerCmd::PrefetchRaw { job_id, path, .. }) = pending.remove(i) {
+                let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                egui_ctx.request_repaint();
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn enqueue_worker_cmd(
+    pending: &mut VecDeque<WorkerCmd>,
+    newer: WorkerCmd,
+    evt_tx: &mpsc::Sender<WorkerEvent>,
+    egui_ctx: &egui::Context,
+) {
+    match newer {
+        WorkerCmd::LoadPhoto { .. } => {
+            abort_pending_prefetches(pending, evt_tx, egui_ctx);
+            pending.clear();
+            pending.push_back(newer);
+        }
+        WorkerCmd::ReDevelopRaw {
+            job_id: new_id,
+            ref path,
+            exposure_ev: new_ev,
+            dst_color_space: new_cs,
+            show_clip: new_clip,
+            color_mode: new_mode,
+            ref dcp_choices,
+            black_level_fix_enabled: new_bl_fix,
+            eager_full_res: new_eager,
+        } => {
+            abort_pending_prefetches(pending, evt_tx, egui_ctx);
+            pending.retain(|c| {
+                matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
+            });
+            if let Some(WorkerCmd::LoadPhoto {
+                display_source: cur_src,
+                exposure_ev: cur_ev,
+                dst_color_space: cur_cs,
+                show_clip: cur_clip,
+                color_mode: cur_mode,
+                dcp_choices: cur_choices,
+                black_level_fix_enabled: cur_bl_fix,
+                eager_full_res: cur_eager,
+                ..
+            }) = pending.back_mut()
+            {
+                *cur_src = DisplaySource::GpuRaw;
+                *cur_ev = new_ev;
+                *cur_cs = new_cs;
+                *cur_clip = new_clip;
+                *cur_mode = new_mode;
+                *cur_choices = dcp_choices.clone();
+                *cur_bl_fix = new_bl_fix;
+                *cur_eager = new_eager;
+                return;
+            }
+            pending.push_back(newer);
+        }
+        WorkerCmd::LoadEmbeddedJpeg {
+            job_id: new_id,
+            ref path,
+            eager_full_res: new_eager,
+        } => {
+            abort_pending_prefetches(pending, evt_tx, egui_ctx);
+            pending.retain(|c| {
+                matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
+            });
+            if let Some(WorkerCmd::LoadPhoto {
+                display_source: cur_src,
+                eager_full_res: cur_eager,
+                ..
+            }) = pending.back_mut()
+            {
+                *cur_src = DisplaySource::EmbeddedJpeg;
+                *cur_eager = new_eager;
+                return;
+            }
+            pending.push_back(newer);
+        }
+        WorkerCmd::BuildExactScale { job_id: new_id, .. } => {
+            abort_pending_prefetches(pending, evt_tx, egui_ctx);
+            pending.retain(|c| {
+                cmd_job_id(c) == new_id && !matches!(c, WorkerCmd::BuildExactScale { .. })
+            });
+            pending.push_back(newer);
+        }
+        WorkerCmd::RequestPyramidLevels {
+            job_id: new_id,
+            ref path,
+            display_source: new_src,
+            min_level: new_min,
+            exposure_ev: new_ev,
+            dst_color_space: new_cs,
+            show_clip: new_clip,
+            color_mode: new_mode,
+            ref dcp_choices,
+            black_level_fix_enabled: new_bl_fix,
+        } => {
+            abort_pending_prefetches(pending, evt_tx, egui_ctx);
+            pending.retain(|c| cmd_job_id(c) == new_id);
+            let mut merged = false;
+            for c in &mut pending {
+                if let WorkerCmd::RequestPyramidLevels {
+                    job_id,
+                    path: p,
+                    display_source,
+                    min_level,
+                    exposure_ev,
+                    dst_color_space,
+                    show_clip,
+                    color_mode,
+                    dcp_choices: cur_choices,
+                    black_level_fix_enabled,
+                } = c
+                {
+                    if *job_id == new_id && p == path && *display_source == new_src {
+                        *min_level = (*min_level).min(new_min);
+                        *exposure_ev = new_ev;
+                        *dst_color_space = new_cs;
+                        *show_clip = new_clip;
+                        *color_mode = new_mode;
+                        *cur_choices = dcp_choices.clone();
+                        *black_level_fix_enabled = new_bl_fix;
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+            if !merged {
+                pending.push_back(newer);
+            }
+        }
+        WorkerCmd::PrefetchRaw {
+            job_id,
+            path,
+            exposure_ev,
+            dst_color_space,
+            show_clip,
+            color_mode,
+            dcp_path,
+            black_level_fix_enabled,
+        } => {
+            if pending
+                .iter()
+                .any(|c| !matches!(c, WorkerCmd::PrefetchRaw { .. }))
+            {
+                let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                egui_ctx.request_repaint();
+            } else {
+                abort_pending_prefetches(pending, evt_tx, egui_ctx);
+                pending.push_back(WorkerCmd::PrefetchRaw {
+                    job_id,
+                    path,
+                    exposure_ev,
+                    dst_color_space,
+                    show_clip,
+                    color_mode,
+                    dcp_path,
+                    black_level_fix_enabled,
+                });
+            }
+        }
+    }
+}
+
+fn should_abort_prefetch(
+    req_rx: &mpsc::Receiver<WorkerCmd>,
+    pending: &mut VecDeque<WorkerCmd>,
+    latest_job_id: &Arc<AtomicU64>,
+    baseline_job_id: u64,
+    evt_tx: &mpsc::Sender<WorkerEvent>,
+    egui_ctx: &egui::Context,
+) -> bool {
+    while let Ok(newer) = req_rx.try_recv() {
+        enqueue_worker_cmd(pending, newer, evt_tx, egui_ctx);
+    }
+    latest_job_id.load(Ordering::Relaxed) != baseline_job_id
+        || pending
+            .iter()
+            .any(|c| !matches!(c, WorkerCmd::PrefetchRaw { .. }))
 }
 
 fn resident_pyramid_matches_request(
@@ -4576,121 +5033,7 @@ fn worker_loop(
         let mut pending: VecDeque<WorkerCmd> = VecDeque::new();
         pending.push_back(first_cmd);
         while let Ok(newer) = req_rx.try_recv() {
-            match newer {
-                WorkerCmd::LoadPhoto { .. } => {
-                    pending.clear();
-                    pending.push_back(newer);
-                }
-                WorkerCmd::ReDevelopRaw {
-                    job_id: new_id,
-                    ref path,
-                    exposure_ev: new_ev,
-                    dst_color_space: new_cs,
-                    show_clip: new_clip,
-                    color_mode: new_mode,
-                    ref dcp_choices,
-                    black_level_fix_enabled: new_bl_fix,
-                    eager_full_res: new_eager,
-                } => {
-                    pending.retain(|c| {
-                        matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
-                    });
-                    if let Some(WorkerCmd::LoadPhoto {
-                        display_source: cur_src,
-                        exposure_ev: cur_ev,
-                        dst_color_space: cur_cs,
-                        show_clip: cur_clip,
-                        color_mode: cur_mode,
-                        dcp_choices: cur_choices,
-                        black_level_fix_enabled: cur_bl_fix,
-                        eager_full_res: cur_eager,
-                        ..
-                    }) = pending.back_mut()
-                    {
-                        *cur_src = DisplaySource::GpuRaw;
-                        *cur_ev = new_ev;
-                        *cur_cs = new_cs;
-                        *cur_clip = new_clip;
-                        *cur_mode = new_mode;
-                        *cur_choices = dcp_choices.clone();
-                        *cur_bl_fix = new_bl_fix;
-                        *cur_eager = new_eager;
-                        continue;
-                    }
-                    pending.push_back(newer);
-                }
-                WorkerCmd::LoadEmbeddedJpeg {
-                    job_id: new_id,
-                    ref path,
-                    eager_full_res: new_eager,
-                } => {
-                    pending.retain(|c| {
-                        matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
-                    });
-                    if let Some(WorkerCmd::LoadPhoto {
-                        display_source: cur_src,
-                        eager_full_res: cur_eager,
-                        ..
-                    }) = pending.back_mut()
-                    {
-                        *cur_src = DisplaySource::EmbeddedJpeg;
-                        *cur_eager = new_eager;
-                        continue;
-                    }
-                    pending.push_back(newer);
-                }
-                WorkerCmd::BuildExactScale { job_id: new_id, .. } => {
-                    pending.retain(|c| {
-                        cmd_job_id(c) == new_id && !matches!(c, WorkerCmd::BuildExactScale { .. })
-                    });
-                    pending.push_back(newer);
-                }
-                WorkerCmd::RequestPyramidLevels {
-                    job_id: new_id,
-                    ref path,
-                    display_source: new_src,
-                    min_level: new_min,
-                    exposure_ev: new_ev,
-                    dst_color_space: new_cs,
-                    show_clip: new_clip,
-                    color_mode: new_mode,
-                    ref dcp_choices,
-                    black_level_fix_enabled: new_bl_fix,
-                } => {
-                    pending.retain(|c| cmd_job_id(c) == new_id);
-                    let mut merged = false;
-                    for c in &mut pending {
-                        if let WorkerCmd::RequestPyramidLevels {
-                            job_id,
-                            path: p,
-                            display_source,
-                            min_level,
-                            exposure_ev,
-                            dst_color_space,
-                            show_clip,
-                            color_mode,
-                            dcp_choices: cur_choices,
-                            black_level_fix_enabled,
-                        } = c
-                        {
-                            if *job_id == new_id && p == path && *display_source == new_src {
-                                *min_level = (*min_level).min(new_min);
-                                *exposure_ev = new_ev;
-                                *dst_color_space = new_cs;
-                                *show_clip = new_clip;
-                                *color_mode = new_mode;
-                                *cur_choices = dcp_choices.clone();
-                                *black_level_fix_enabled = new_bl_fix;
-                                merged = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !merged {
-                        pending.push_back(newer);
-                    }
-                }
-            }
+            enqueue_worker_cmd(&mut pending, newer, &evt_tx, &egui_ctx);
         }
 
         while let Some(cmd) = pending.pop_front() {
@@ -5484,6 +5827,194 @@ fn worker_loop(
                         }
                     }
                 }
+                WorkerCmd::PrefetchRaw {
+                    job_id,
+                    path,
+                    exposure_ev,
+                    dst_color_space,
+                    show_clip,
+                    color_mode,
+                    dcp_path,
+                    black_level_fix_enabled,
+                } => {
+                    let baseline_job_id = latest_job_id.load(Ordering::Relaxed);
+                    if should_abort_prefetch(
+                        &req_rx,
+                        &mut pending,
+                        &latest_job_id,
+                        baseline_job_id,
+                        &evt_tx,
+                        &egui_ctx,
+                    ) {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+                    if gpu_engine.is_none() {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+                    let Ok(ref ref_stats) = ref_stats_res else {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    };
+
+                    let Ok(bytes) = fs::read(&path) else {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    };
+                    if should_abort_prefetch(
+                        &req_rx,
+                        &mut pending,
+                        &latest_job_id,
+                        baseline_job_id,
+                        &evt_tx,
+                        &egui_ctx,
+                    ) {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+
+                    let Ok(exif) = meta::parse_nikon_metadata(&bytes) else {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    };
+                    let t_analysis = Instant::now();
+                    let Ok(decoded) = decode_raw_for_analysis(&bytes, black_level_fix_enabled)
+                    else {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    };
+                    if should_abort_prefetch(
+                        &req_rx,
+                        &mut pending,
+                        &latest_job_id,
+                        baseline_job_id,
+                        &evt_tx,
+                        &egui_ctx,
+                    ) {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+
+                    let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
+                    let cube_name = cube_display_name(&active_cube);
+                    let resolved_dcp =
+                        resolve_dcp_for_exif(&exif, dcp_path.as_deref(), &mut dcp_cache);
+                    if let Some(ref mut engine) = gpu_engine {
+                        engine.set_cube_lut(active_cube);
+                        engine.set_dcp_profile(resolved_dcp.profile.clone());
+                    }
+
+                    let Ok(metrics) = analyze_decoded_raw(
+                        decoded,
+                        &exif,
+                        ref_stats,
+                        &focus_params,
+                        gpu_engine.as_mut(),
+                        black_level_fix_enabled,
+                        t_analysis,
+                    ) else {
+                        resident_photo = None;
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    };
+
+                    if metrics.used_gpu {
+                        resident_photo =
+                            Some((path.clone(), exif.clone(), black_level_fix_enabled));
+                    } else {
+                        resident_photo = None;
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+
+                    if should_abort_prefetch(
+                        &req_rx,
+                        &mut pending,
+                        &latest_job_id,
+                        baseline_job_id,
+                        &evt_tx,
+                        &egui_ctx,
+                    ) {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+
+                    let Some(ref mut engine) = gpu_engine else {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    };
+                    let Ok(dev_out) = engine.develop_resident_raw(
+                        exposure_ev,
+                        dst_color_space,
+                        show_clip,
+                        color_mode,
+                    ) else {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    };
+
+                    if should_abort_prefetch(
+                        &req_rx,
+                        &mut pending,
+                        &latest_job_id,
+                        baseline_job_id,
+                        &evt_tx,
+                        &egui_ctx,
+                    ) {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+
+                    let levels = build_raw_pyramid_levels(&dev_out, exif.orientation);
+                    let pyramid_bundle =
+                        build_pyramid_bundle_from_levels(&levels, max_texture_side, 1);
+                    let (raw_loupe, loupe_af_rect_norm) =
+                        build_raw_loupe_image_and_rect(&dev_out, &exif);
+                    let orig_w = dev_out.width.max(1);
+                    let orig_h = dev_out.height.max(1);
+                    let (oriented_w, oriented_h) =
+                        oriented_dims(exif.orientation, orig_w, orig_h);
+                    let _ = evt_tx.send(WorkerEvent::PrefetchReady(Box::new(RawDirectPayload {
+                        job_id,
+                        path,
+                        exif,
+                        pyramid: pyramid_bundle,
+                        raw_loupe,
+                        loupe_af_rect_norm,
+                        develop_ms: dev_out.develop_ms,
+                        exposure_ev,
+                        color_space: dst_color_space,
+                        show_clip,
+                        requested_color_mode: color_mode,
+                        active_color_mode: dev_out.active_mode,
+                        dcp_override: resolved_dcp.dcp_override,
+                        black_level_fix_enabled,
+                        cube_lut_name: cube_name,
+                        dcp_profile_name: resolved_dcp.file_stem,
+                        dcp_error: resolved_dcp.error,
+                        orig_w,
+                        orig_h,
+                        oriented_w,
+                        oriented_h,
+                        analysis: metrics,
+                    })));
+                    egui_ctx.request_repaint();
+                }
             }
         }
     }
@@ -6041,15 +6572,20 @@ fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
     Ok(layout)
 }
 
-fn run_stage2_analysis(
+struct DecodedRawForAnalysis {
+    data: Vec<u16>,
+    width: usize,
+    height: usize,
+    dev_params: RawDevelopParams,
+    black_level: u16,
+    black_level_fix: Option<BlackLevelFixResult>,
+    black_level_fix_ms: Option<f64>,
+}
+
+fn decode_raw_for_analysis(
     bytes: &[u8],
-    exif: &NikonExifSummary,
-    ref_stats: &ReferenceStats,
-    params: &FocusParams,
-    gpu_engine: Option<&mut FocusGpuEngine>,
     black_level_fix_enabled: bool,
-) -> Result<AnalysisMetrics, String> {
-    let t0 = Instant::now();
+) -> Result<DecodedRawForAnalysis, String> {
     let rawfile = RawSource::new_from_slice(bytes);
     let decoder =
         rawler::get_decoder(&rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
@@ -6108,6 +6644,47 @@ fn run_stage2_analysis(
         white_f32[2] as f64,
         white_f32[3] as f64,
     ];
+    let dev_params = RawDevelopParams {
+        cam_to_xyz_norm,
+        wb_coeffs,
+        black_bayer: black,
+        white_bayer: white,
+        crop_rect: crop_area,
+        layout,
+    };
+    Ok(DecodedRawForAnalysis {
+        data,
+        width,
+        height,
+        dev_params,
+        black_level,
+        black_level_fix,
+        black_level_fix_ms,
+    })
+}
+
+fn analyze_decoded_raw(
+    decoded: DecodedRawForAnalysis,
+    exif: &NikonExifSummary,
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+    gpu_engine: Option<&mut FocusGpuEngine>,
+    black_level_fix_enabled: bool,
+    t0: Instant,
+) -> Result<AnalysisMetrics, String> {
+    let DecodedRawForAnalysis {
+        data,
+        width,
+        height,
+        dev_params,
+        black_level,
+        black_level_fix,
+        black_level_fix_ms,
+    } = decoded;
+    let crop_area = dev_params.crop_rect;
+    let black = dev_params.black_bayer;
+    let white = dev_params.white_bayer;
+    let layout = dev_params.layout;
     let crop_rect = crop_area.unwrap_or((0, 0, width, height));
 
     // Never pass an AF box when FocusMode::Manual
@@ -6157,14 +6734,7 @@ fn run_stage2_analysis(
                 gpu_adapter = Some(engine.adapter_info());
                 gpu_compute_ms = Some(timing.compute_ms);
                 gpu_upload_ms = Some(timing.upload_ms);
-                engine.set_last_develop_params(RawDevelopParams {
-                    cam_to_xyz_norm,
-                    wb_coeffs,
-                    black_bayer: black,
-                    white_bayer: white,
-                    crop_rect: crop_area,
-                    layout,
-                });
+                engine.set_last_develop_params(dev_params);
                 analysis
             }
             Err(_) => focus::analyze_image(
@@ -6255,6 +6825,27 @@ fn run_stage2_analysis(
         heatmap_p50,
         heatmap_top,
     })
+}
+
+fn run_stage2_analysis(
+    bytes: &[u8],
+    exif: &NikonExifSummary,
+    ref_stats: &ReferenceStats,
+    params: &FocusParams,
+    gpu_engine: Option<&mut FocusGpuEngine>,
+    black_level_fix_enabled: bool,
+) -> Result<AnalysisMetrics, String> {
+    let t0 = Instant::now();
+    let decoded = decode_raw_for_analysis(bytes, black_level_fix_enabled)?;
+    analyze_decoded_raw(
+        decoded,
+        exif,
+        ref_stats,
+        params,
+        gpu_engine,
+        black_level_fix_enabled,
+        t0,
+    )
 }
 
 fn quantile_opt(sorted: &[f64], q: f64) -> Option<f64> {
