@@ -3,6 +3,7 @@
 
 pub mod black_level_fix;
 pub mod color;
+pub mod cube_lut;
 pub mod dcp;
 pub mod dcp_library;
 pub mod focus;

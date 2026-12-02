@@ -619,9 +619,18 @@ struct DevelopParams {
     row_offset: u32,
     strip_h: u32,
 
+    use_cube_lut: u32,
+    cube_size: u32,
+    dst_is_srgb: u32,
+    cube_shaper_inv_gamma: f32,
+
     p0: vec4<f32>,
     p1: vec4<f32>,
-    p2: vec4<f32>
+    p2: vec4<f32>,
+
+    s2d0: vec4<f32>,
+    s2d1: vec4<f32>,
+    s2d2: vec4<f32>
 };
 
 @group(0) @binding(0) var<uniform> dev_params: DevelopParams;
@@ -629,6 +638,7 @@ struct DevelopParams {
 @group(0) @binding(2) var<storage, read_write> dev_rgba: array<u32>;
 @group(0) @binding(3) var<storage, read> look_table: array<f32>;
 @group(0) @binding(4) var<storage, read> tone_curve: array<f32>;
+@group(0) @binding(5) var<storage, read> cube_lut: array<vec4<f32>>;
 
 fn read_dev_raw(x: u32, y: u32) -> u32 {
     let idx = y * dev_params.width + x;
@@ -762,6 +772,11 @@ fn sample_look(v_i: u32, h_i: u32, s_i: u32) -> vec3<f32> {
     return vec3<f32>(look_table[base], look_table[base + 1u], look_table[base + 2u]);
 }
 
+fn sample_cube(r: u32, g: u32, b: u32, size: u32) -> vec3<f32> {
+    let idx = (b * size + g) * size + r;
+    return cube_lut[idx].xyz;
+}
+
 fn sample_tc(x: f32) -> f32 {
     let xc = clamp(x, 0.0, 1.0);
     let fidx = xc * 1023.0;
@@ -890,112 +905,179 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b_cam = max(b_bs, 0.0) * dev_params.inv_range_b * dev_params.wb_b * dev_params.exposure_scale;
     let cam_rgb = vec3<f32>(r_cam, g_cam, b_cam);
 
-    var r_lin: f32;
-    var g_lin: f32;
-    var b_lin: f32;
+    var r_u8: u32;
+    var g_u8: u32;
+    var b_u8: u32;
 
-    if (dev_params.use_dcp == 0u) {
-        r_lin = clamp(dot(dev_params.m0.xyz, cam_rgb), 0.0, 1.0);
-        g_lin = clamp(dot(dev_params.m1.xyz, cam_rgb), 0.0, 1.0);
-        b_lin = clamp(dot(dev_params.m2.xyz, cam_rgb), 0.0, 1.0);
-    } else {
-        var prophoto = vec3<f32>(
-            dot(dev_params.m0.xyz, cam_rgb),
-            dot(dev_params.m1.xyz, cam_rgb),
-            dot(dev_params.m2.xyz, cam_rgb)
+    if (dev_params.use_cube_lut != 0u && dev_params.cube_size >= 2u) {
+        let cam_clamped = clamp(cam_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let inv_g = dev_params.cube_shaper_inv_gamma;
+        let u = select(
+            vec3<f32>(0.0),
+            pow(max(cam_clamped, vec3<f32>(1e-10)), vec3<f32>(inv_g)),
+            cam_clamped > vec3<f32>(0.0)
         );
+        let size = dev_params.cube_size;
+        let max_i = size - 1u;
+        let coord = clamp(u, vec3<f32>(0.0), vec3<f32>(1.0)) * f32(max_i);
+        let f_lo = floor(coord);
+        let r0 = min(u32(f_lo.x), max_i);
+        let g0 = min(u32(f_lo.y), max_i);
+        let b0 = min(u32(f_lo.z), max_i);
+        let r1 = min(r0 + 1u, max_i);
+        let g1 = min(g0 + 1u, max_i);
+        let b1 = min(b0 + 1u, max_i);
+        let fr = coord.x - f_lo.x;
+        let fg = coord.y - f_lo.y;
+        let fb = coord.z - f_lo.z;
 
-        if (dev_params.look_h_divs > 0u && dev_params.look_s_divs > 0u && dev_params.look_v_divs > 0u) {
-            var rgb = clamp(prophoto, vec3<f32>(0.0), vec3<f32>(1.0));
-            if (dev_params.look_encoding == 1u) {
-                rgb = vec3<f32>(
-                    srgb_oetf_scalar(rgb.x),
-                    srgb_oetf_scalar(rgb.y),
-                    srgb_oetf_scalar(rgb.z)
-                );
-            }
+        let c000 = sample_cube(r0, g0, b0, size);
+        let c100 = sample_cube(r1, g0, b0, size);
+        let c010 = sample_cube(r0, g1, b0, size);
+        let c110 = sample_cube(r1, g1, b0, size);
+        let c001 = sample_cube(r0, g0, b1, size);
+        let c101 = sample_cube(r1, g0, b1, size);
+        let c011 = sample_cube(r0, g1, b1, size);
+        let c111 = sample_cube(r1, g1, b1, size);
 
-            let hsv = rgb_to_hsv(rgb);
-            let h = hsv.x;
-            let s = hsv.y;
-            let v = hsv.z;
+        let c00 = mix(c000, c100, fr);
+        let c10 = mix(c010, c110, fr);
+        let c01 = mix(c001, c101, fr);
+        let c11 = mix(c011, c111, fr);
+        let c0 = mix(c00, c10, fg);
+        let c1 = mix(c01, c11, fg);
+        let srgb_out = clamp(mix(c0, c1, fb), vec3<f32>(0.0), vec3<f32>(1.0));
 
-            let h_coord = (h / 6.0) * f32(dev_params.look_h_divs);
-            let h_fl = floor(h_coord);
-            let h0_i = u32(h_fl) % dev_params.look_h_divs;
-            let h1_i = (h0_i + 1u) % dev_params.look_h_divs;
-            let fh = h_coord - h_fl;
-
-            var s0_i: u32 = 0u;
-            var s1_i: u32 = 0u;
-            var fs: f32 = 0.0;
-            if (dev_params.look_s_divs > 1u) {
-                let s_coord = clamp(s, 0.0, 1.0) * f32(dev_params.look_s_divs - 1u);
-                let s_fl = floor(s_coord);
-                s0_i = min(u32(s_fl), dev_params.look_s_divs - 1u);
-                s1_i = min(s0_i + 1u, dev_params.look_s_divs - 1u);
-                fs = s_coord - s_fl;
-            }
-
-            var v0_i: u32 = 0u;
-            var v1_i: u32 = 0u;
-            var fv: f32 = 0.0;
-            if (dev_params.look_v_divs > 1u) {
-                let v_coord = clamp(v, 0.0, 1.0) * f32(dev_params.look_v_divs - 1u);
-                let v_fl = floor(v_coord);
-                v0_i = min(u32(v_fl), dev_params.look_v_divs - 1u);
-                v1_i = min(v0_i + 1u, dev_params.look_v_divs - 1u);
-                fv = v_coord - v_fl;
-            }
-
-            let c000 = sample_look(v0_i, h0_i, s0_i);
-            let c001 = sample_look(v0_i, h0_i, s1_i);
-            let c010 = sample_look(v0_i, h1_i, s0_i);
-            let c011 = sample_look(v0_i, h1_i, s1_i);
-            let c100 = sample_look(v1_i, h0_i, s0_i);
-            let c101 = sample_look(v1_i, h0_i, s1_i);
-            let c110 = sample_look(v1_i, h1_i, s0_i);
-            let c111 = sample_look(v1_i, h1_i, s1_i);
-
-            let c00 = mix(c000, c001, fs);
-            let c01 = mix(c010, c011, fs);
-            let c10 = mix(c100, c101, fs);
-            let c11 = mix(c110, c111, fs);
-            let c0 = mix(c00, c01, fh);
-            let c1 = mix(c10, c11, fh);
-            let delta_hsv = mix(c0, c1, fv);
-
-            var h_out = h + delta_hsv.x / 60.0;
-            h_out = h_out - 6.0 * floor(h_out / 6.0);
-            if (h_out >= 6.0 || h_out < 0.0) {
-                h_out = 0.0;
-            }
-            let s_out = clamp(s * delta_hsv.y, 0.0, 1.0);
-            let v_out = clamp(v * delta_hsv.z, 0.0, 1.0);
-
-            var rgb_out = hsv_to_rgb(vec3<f32>(h_out, s_out, v_out));
-            if (dev_params.look_encoding == 1u) {
-                rgb_out = vec3<f32>(
-                    srgb_eotf_scalar(rgb_out.x),
-                    srgb_eotf_scalar(rgb_out.y),
-                    srgb_eotf_scalar(rgb_out.z)
-                );
-            }
-            prophoto = rgb_out;
+        var out_enc = srgb_out;
+        if (dev_params.dst_is_srgb == 0u) {
+            let srgb_lin = vec3<f32>(
+                srgb_eotf_scalar(srgb_out.x),
+                srgb_eotf_scalar(srgb_out.y),
+                srgb_eotf_scalar(srgb_out.z)
+            );
+            let dst_lin = clamp(vec3<f32>(
+                dot(dev_params.s2d0.xyz, srgb_lin),
+                dot(dev_params.s2d1.xyz, srgb_lin),
+                dot(dev_params.s2d2.xyz, srgb_lin)
+            ), vec3<f32>(0.0), vec3<f32>(1.0));
+            out_enc = vec3<f32>(
+                oetf_encode(dst_lin.x, dev_params.oetf_mode),
+                oetf_encode(dst_lin.y, dev_params.oetf_mode),
+                oetf_encode(dst_lin.z, dev_params.oetf_mode)
+            );
         }
 
-        if (dev_params.has_tone_curve != 0u) {
-            prophoto = apply_tone_curve_hue_preserving(prophoto);
+        r_u8 = u32(clamp(round(out_enc.x * 255.0), 0.0, 255.0));
+        g_u8 = u32(clamp(round(out_enc.y * 255.0), 0.0, 255.0));
+        b_u8 = u32(clamp(round(out_enc.z * 255.0), 0.0, 255.0));
+    } else {
+        var r_lin: f32;
+        var g_lin: f32;
+        var b_lin: f32;
+
+        if (dev_params.use_dcp == 0u) {
+            r_lin = clamp(dot(dev_params.m0.xyz, cam_rgb), 0.0, 1.0);
+            g_lin = clamp(dot(dev_params.m1.xyz, cam_rgb), 0.0, 1.0);
+            b_lin = clamp(dot(dev_params.m2.xyz, cam_rgb), 0.0, 1.0);
+        } else {
+            var prophoto = vec3<f32>(
+                dot(dev_params.m0.xyz, cam_rgb),
+                dot(dev_params.m1.xyz, cam_rgb),
+                dot(dev_params.m2.xyz, cam_rgb)
+            );
+
+            if (dev_params.look_h_divs > 0u && dev_params.look_s_divs > 0u && dev_params.look_v_divs > 0u) {
+                var rgb = clamp(prophoto, vec3<f32>(0.0), vec3<f32>(1.0));
+                if (dev_params.look_encoding == 1u) {
+                    rgb = vec3<f32>(
+                        srgb_oetf_scalar(rgb.x),
+                        srgb_oetf_scalar(rgb.y),
+                        srgb_oetf_scalar(rgb.z)
+                    );
+                }
+
+                let hsv = rgb_to_hsv(rgb);
+                let h = hsv.x;
+                let s = hsv.y;
+                let v = hsv.z;
+
+                let h_coord = (h / 6.0) * f32(dev_params.look_h_divs);
+                let h_fl = floor(h_coord);
+                let h0_i = u32(h_fl) % dev_params.look_h_divs;
+                let h1_i = (h0_i + 1u) % dev_params.look_h_divs;
+                let fh = h_coord - h_fl;
+
+                var s0_i: u32 = 0u;
+                var s1_i: u32 = 0u;
+                var fs: f32 = 0.0;
+                if (dev_params.look_s_divs > 1u) {
+                    let s_coord = clamp(s, 0.0, 1.0) * f32(dev_params.look_s_divs - 1u);
+                    let s_fl = floor(s_coord);
+                    s0_i = min(u32(s_fl), dev_params.look_s_divs - 1u);
+                    s1_i = min(s0_i + 1u, dev_params.look_s_divs - 1u);
+                    fs = s_coord - s_fl;
+                }
+
+                var v0_i: u32 = 0u;
+                var v1_i: u32 = 0u;
+                var fv: f32 = 0.0;
+                if (dev_params.look_v_divs > 1u) {
+                    let v_coord = clamp(v, 0.0, 1.0) * f32(dev_params.look_v_divs - 1u);
+                    let v_fl = floor(v_coord);
+                    v0_i = min(u32(v_fl), dev_params.look_v_divs - 1u);
+                    v1_i = min(v0_i + 1u, dev_params.look_v_divs - 1u);
+                    fv = v_coord - v_fl;
+                }
+
+                let c000 = sample_look(v0_i, h0_i, s0_i);
+                let c001 = sample_look(v0_i, h0_i, s1_i);
+                let c010 = sample_look(v0_i, h1_i, s0_i);
+                let c011 = sample_look(v0_i, h1_i, s1_i);
+                let c100 = sample_look(v1_i, h0_i, s0_i);
+                let c101 = sample_look(v1_i, h0_i, s1_i);
+                let c110 = sample_look(v1_i, h1_i, s0_i);
+                let c111 = sample_look(v1_i, h1_i, s1_i);
+
+                let c00 = mix(c000, c001, fs);
+                let c01 = mix(c010, c011, fs);
+                let c10 = mix(c100, c101, fs);
+                let c11 = mix(c110, c111, fs);
+                let c0 = mix(c00, c01, fh);
+                let c1 = mix(c10, c11, fh);
+                let delta_hsv = mix(c0, c1, fv);
+
+                var h_out = h + delta_hsv.x / 60.0;
+                h_out = h_out - 6.0 * floor(h_out / 6.0);
+                if (h_out >= 6.0 || h_out < 0.0) {
+                    h_out = 0.0;
+                }
+                let s_out = clamp(s * delta_hsv.y, 0.0, 1.0);
+                let v_out = clamp(v * delta_hsv.z, 0.0, 1.0);
+
+                var rgb_out = hsv_to_rgb(vec3<f32>(h_out, s_out, v_out));
+                if (dev_params.look_encoding == 1u) {
+                    rgb_out = vec3<f32>(
+                        srgb_eotf_scalar(rgb_out.x),
+                        srgb_eotf_scalar(rgb_out.y),
+                        srgb_eotf_scalar(rgb_out.z)
+                    );
+                }
+                prophoto = rgb_out;
+            }
+
+            if (dev_params.has_tone_curve != 0u) {
+                prophoto = apply_tone_curve_hue_preserving(prophoto);
+            }
+
+            r_lin = clamp(dot(dev_params.p0.xyz, prophoto), 0.0, 1.0);
+            g_lin = clamp(dot(dev_params.p1.xyz, prophoto), 0.0, 1.0);
+            b_lin = clamp(dot(dev_params.p2.xyz, prophoto), 0.0, 1.0);
         }
 
-        r_lin = clamp(dot(dev_params.p0.xyz, prophoto), 0.0, 1.0);
-        g_lin = clamp(dot(dev_params.p1.xyz, prophoto), 0.0, 1.0);
-        b_lin = clamp(dot(dev_params.p2.xyz, prophoto), 0.0, 1.0);
+        r_u8 = u32(clamp(round(oetf_encode(r_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
+        g_u8 = u32(clamp(round(oetf_encode(g_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
+        b_u8 = u32(clamp(round(oetf_encode(b_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
     }
-
-    var r_u8 = u32(clamp(round(oetf_encode(r_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
-    var g_u8 = u32(clamp(round(oetf_encode(g_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
-    var b_u8 = u32(clamp(round(oetf_encode(b_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
 
     if (dev_params.show_clip != 0u && clipped) {
         r_u8 = u32(clamp(round(0.3 * f32(r_u8) + 0.7 * 255.0), 0.0, 255.0));

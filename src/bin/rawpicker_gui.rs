@@ -19,11 +19,14 @@ use zune_jpeg::JpegDecoder;
 
 use rawpicker::black_level_fix::{self, BlackLevelFixResult};
 use rawpicker::color::{self, ColorSpace};
+use rawpicker::cube_lut::{self, CubeLut};
 use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::focus::{
     self, BayerLayout, FocusParams, NoiseFitKind, Order, ReferenceStats, RegionState,
 };
-use rawpicker::focus_gpu::{FocusGpuEngine, RawDevelopOutput, RawDevelopParams};
+use rawpicker::focus_gpu::{
+    DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams,
+};
 use rawpicker::nef_writer::{self, NefExportReport};
 use rawpicker::viewer;
 use rawpicker::meta::{
@@ -100,7 +103,7 @@ enum WorkerCmd {
         exposure_ev: f32,
         dst_color_space: ColorSpace,
         show_clip: bool,
-        use_dcp: bool,
+        color_mode: DevelopColorMode,
         dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
         eager_full_res: bool,
@@ -111,7 +114,7 @@ enum WorkerCmd {
         exposure_ev: f32,
         dst_color_space: ColorSpace,
         show_clip: bool,
-        use_dcp: bool,
+        color_mode: DevelopColorMode,
         dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
         eager_full_res: bool,
@@ -129,7 +132,7 @@ enum WorkerCmd {
         exposure_ev: f32,
         dst_color_space: ColorSpace,
         show_clip: bool,
-        use_dcp: bool,
+        color_mode: DevelopColorMode,
         dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
     },
@@ -206,7 +209,7 @@ struct ExactScaleKey {
     color_space: ColorSpace,
     exposure_ev_bits: u32,
     show_clip: bool,
-    use_dcp: bool,
+    color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
     black_level_fix_enabled: bool,
 }
@@ -268,9 +271,11 @@ struct RawDirectPayload {
     exposure_ev: f32,
     color_space: ColorSpace,
     show_clip: bool,
-    use_dcp: bool,
+    requested_color_mode: DevelopColorMode,
+    active_color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
     black_level_fix_enabled: bool,
+    cube_lut_name: Option<String>,
     dcp_profile_name: Option<String>,
     dcp_error: Option<String>,
     orig_w: usize,
@@ -293,9 +298,11 @@ enum WorkerEvent {
         exposure_ev: f32,
         color_space: ColorSpace,
         show_clip: bool,
-        use_dcp: bool,
+        requested_color_mode: DevelopColorMode,
+        active_color_mode: DevelopColorMode,
         dcp_override: Option<PathBuf>,
         black_level_fix_enabled: bool,
+        cube_lut_name: Option<String>,
         dcp_profile_name: Option<String>,
         dcp_error: Option<String>,
     },
@@ -306,7 +313,7 @@ enum WorkerEvent {
         color_space: ColorSpace,
         exposure_ev: f32,
         show_clip: bool,
-        use_dcp: bool,
+        requested_color_mode: DevelopColorMode,
         dcp_override: Option<PathBuf>,
         black_level_fix_enabled: bool,
         levels: Vec<PyramidLevelData>,
@@ -445,7 +452,8 @@ struct RawPreview {
     exposure_ev: f32,
     color_space: ColorSpace,
     show_clip: bool,
-    use_dcp: bool,
+    requested_color_mode: DevelopColorMode,
+    active_color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
     black_level_fix_enabled: bool,
     reduced_resolution: bool,
@@ -456,6 +464,7 @@ struct CachedPhoto {
     exif: NikonExifSummary,
     jpeg_preview: Option<JpegPreview>,
     raw_preview: Option<RawPreview>,
+    cube_lut_name: Option<String>,
     dcp_profile_name: Option<String>,
     dcp_error: Option<String>,
     loupe_af_rect_norm: Option<egui::Rect>,
@@ -518,6 +527,7 @@ struct RawPickerApp {
     raw_exposure_ev: f32,
     raw_show_clip: bool,
     raw_use_dcp: bool,
+    raw_use_cube_lut: bool,
     dcp_library_available: bool,
     dcp_choice_by_model: HashMap<String, Option<PathBuf>>,
     dcp_list_cache: HashMap<(String, String), Vec<PathBuf>>,
@@ -609,6 +619,7 @@ impl RawPickerApp {
             raw_exposure_ev: 0.0,
             raw_show_clip: false,
             raw_use_dcp: false,
+            raw_use_cube_lut: true,
             dcp_library_available: dcp::library_available(&dcp::dcp_library_root()),
             dcp_choice_by_model: HashMap::new(),
             dcp_list_cache: HashMap::new(),
@@ -847,13 +858,14 @@ impl RawPickerApp {
                         .is_some_and(|jp| jp.color_space == self.display_color_space);
                 let desired_dcp_override =
                     self.current_dcp_override_for_model(item.exif.camera_model.as_deref());
+                let desired_color_mode = self.effective_color_mode();
                 let needs_redevelop = self.display_source == DisplaySource::GpuRaw
                     && item.analysis.as_ref().is_some_and(|a| a.used_gpu)
                     && !item.raw_preview.as_ref().is_some_and(|rp| {
                         (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
                             && rp.color_space == self.display_color_space
                             && rp.show_clip == self.raw_show_clip
-                            && rp.use_dcp == self.raw_use_dcp
+                            && rp.requested_color_mode == desired_color_mode
                             && rp.dcp_override == desired_dcp_override
                             && rp.black_level_fix_enabled == self.black_level_fix_enabled
                     });
@@ -888,7 +900,7 @@ impl RawPickerApp {
                 exposure_ev: self.raw_exposure_ev,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
-                use_dcp: self.raw_use_dcp,
+                color_mode: self.effective_color_mode(),
                 dcp_choices: self.dcp_choice_by_model.clone(),
                 black_level_fix_enabled: self.black_level_fix_enabled,
                 eager_full_res,
@@ -899,6 +911,15 @@ impl RawPickerApp {
             self.loading_preview = false;
             self.loading_analysis = false;
             self.status_error = Some("Background worker channel disconnected.".to_string());
+        }
+    }
+
+    fn effective_color_mode(&self) -> DevelopColorMode {
+        match (self.raw_use_cube_lut, self.raw_use_dcp) {
+            (true, true) => DevelopColorMode::Auto,
+            (true, false) => DevelopColorMode::CubeLut,
+            (false, true) => DevelopColorMode::Dcp,
+            (false, false) => DevelopColorMode::Linear,
         }
     }
 
@@ -953,7 +974,7 @@ impl RawPickerApp {
                 exposure_ev: self.raw_exposure_ev,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
-                use_dcp: self.raw_use_dcp,
+                color_mode: self.effective_color_mode(),
                 dcp_choices: self.dcp_choice_by_model.clone(),
                 black_level_fix_enabled: self.black_level_fix_enabled,
                 eager_full_res: self.eager_full_res(),
@@ -984,7 +1005,7 @@ impl RawPickerApp {
             exposure_ev: self.raw_exposure_ev,
             dst_color_space: self.display_color_space,
             show_clip: self.raw_show_clip,
-            use_dcp: self.raw_use_dcp,
+            color_mode: self.effective_color_mode(),
             dcp_choices: self.dcp_choice_by_model.clone(),
             black_level_fix_enabled: self.black_level_fix_enabled,
             eager_full_res: self.eager_full_res(),
@@ -1020,6 +1041,7 @@ impl RawPickerApp {
         self.exact_state.requested_key = None;
         match self.display_source {
             DisplaySource::GpuRaw => {
+                let desired_color_mode = self.effective_color_mode();
                 let needs_redevelop = self.current_photo().is_some_and(|photo| {
                     let desired_dcp_override =
                         self.current_dcp_override_for_model(photo.exif.camera_model.as_deref());
@@ -1028,7 +1050,7 @@ impl RawPickerApp {
                             (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
                                 && rp.color_space == self.display_color_space
                                 && rp.show_clip == self.raw_show_clip
-                                && rp.use_dcp == self.raw_use_dcp
+                                && rp.requested_color_mode == desired_color_mode
                                 && rp.dcp_override == desired_dcp_override
                                 && rp.black_level_fix_enabled == self.black_level_fix_enabled
                         })
@@ -1230,6 +1252,7 @@ impl RawPickerApp {
                             exif: payload.exif,
                             jpeg_preview: Some(jpeg_preview),
                             raw_preview: None,
+                            cube_lut_name: None,
                             dcp_profile_name: None,
                             dcp_error: None,
                             loupe_af_rect_norm: payload.loupe_af_rect_norm,
@@ -1291,7 +1314,8 @@ impl RawPickerApp {
                         exposure_ev: payload.exposure_ev,
                         color_space: payload.color_space,
                         show_clip: payload.show_clip,
-                        use_dcp: payload.use_dcp,
+                        requested_color_mode: payload.requested_color_mode,
+                        active_color_mode: payload.active_color_mode,
                         dcp_override: payload.dcp_override,
                         black_level_fix_enabled: payload.black_level_fix_enabled,
                         reduced_resolution,
@@ -1318,6 +1342,7 @@ impl RawPickerApp {
                         exif: payload.exif,
                         jpeg_preview: existing_jpeg,
                         raw_preview: Some(raw_preview),
+                        cube_lut_name: payload.cube_lut_name,
                         dcp_profile_name: payload.dcp_profile_name,
                         dcp_error: payload.dcp_error,
                         loupe_af_rect_norm: payload.loupe_af_rect_norm,
@@ -1350,9 +1375,11 @@ impl RawPickerApp {
                     exposure_ev,
                     color_space,
                     show_clip,
-                    use_dcp,
+                    requested_color_mode,
+                    active_color_mode,
                     dcp_override,
                     black_level_fix_enabled,
+                    cube_lut_name,
                     dcp_profile_name,
                     dcp_error,
                 } => {
@@ -1392,11 +1419,13 @@ impl RawPickerApp {
                             exposure_ev,
                             color_space,
                             show_clip,
-                            use_dcp,
+                            requested_color_mode,
+                            active_color_mode,
                             dcp_override,
                             black_level_fix_enabled,
                             reduced_resolution,
                         });
+                        entry.cube_lut_name = cube_lut_name;
                         entry.dcp_profile_name = dcp_profile_name;
                         entry.dcp_error = dcp_error;
                         if entry.loupe_af_rect_norm.is_none() {
@@ -1413,7 +1442,7 @@ impl RawPickerApp {
                     color_space,
                     exposure_ev,
                     show_clip,
-                    use_dcp,
+                    requested_color_mode,
                     dcp_override,
                     black_level_fix_enabled,
                     levels,
@@ -1429,6 +1458,7 @@ impl RawPickerApp {
                         continue;
                     }
                     let dst_cs = self.display_color_space;
+                    let desired_color_mode = self.effective_color_mode();
                     let seq = self.color_tex_seq;
                     self.color_tex_seq = self.color_tex_seq.saturating_add(1);
                     let mut inserted = false;
@@ -1454,7 +1484,8 @@ impl RawPickerApp {
                                         if (rp.exposure_ev - exposure_ev).abs() <= 1e-4
                                             && rp.color_space == color_space
                                             && rp.show_clip == show_clip
-                                            && rp.use_dcp == use_dcp
+                                            && rp.requested_color_mode == requested_color_mode
+                                            && requested_color_mode == desired_color_mode
                                             && rp.dcp_override == dcp_override
                                         {
                                             rp.pyramid.insert_levels(
@@ -2087,6 +2118,27 @@ impl eframe::App for RawPickerApp {
                                 }
                             }
                         }
+                        ui.label("LUT:");
+                        let prev_lut = self.raw_use_cube_lut;
+                        let lut_label = if self.raw_use_cube_lut {
+                            "Auto (NX)"
+                        } else {
+                            "Off"
+                        };
+                        egui::ComboBox::from_id_salt("raw_lut_mode")
+                            .width(96.0)
+                            .selected_text(lut_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.raw_use_cube_lut,
+                                    true,
+                                    "Auto (NX)",
+                                );
+                                ui.selectable_value(&mut self.raw_use_cube_lut, false, "Off");
+                            });
+                        if self.raw_use_cube_lut != prev_lut {
+                            redevelop = true;
+                        }
                         ui.label("EV:");
                         let ev_resp = ui.add(
                             egui::Slider::new(&mut self.raw_exposure_ev, -3.0..=3.0)
@@ -2332,17 +2384,20 @@ impl RawPickerApp {
         let view_line = match self.display_source {
             DisplaySource::EmbeddedJpeg => "View: Embedded JPEG (Picture Control)".to_string(),
             DisplaySource::GpuRaw => match photo.raw_preview {
-                Some(ref rp) => format!(
-                    "View: GPU 14-bit RAW ({}, EV {:+.1}, ~{:.1} ms){}",
-                    if rp.use_dcp && photo.dcp_profile_name.is_some() {
-                        "DCP"
-                    } else {
-                        "Linear"
-                    },
-                    rp.exposure_ev,
-                    rp.develop_ms,
-                    if rp.show_clip { " [Clip]" } else { "" }
-                ),
+                Some(ref rp) => {
+                    let mode_tag = match rp.active_color_mode {
+                        DevelopColorMode::CubeLut => "NX LUT",
+                        DevelopColorMode::Dcp => "DCP",
+                        DevelopColorMode::Linear | DevelopColorMode::Auto => "Linear",
+                    };
+                    format!(
+                        "View: GPU 14-bit RAW ({}, EV {:+.1}, ~{:.1} ms){}",
+                        mode_tag,
+                        rp.exposure_ev,
+                        rp.develop_ms,
+                        if rp.show_clip { " [Clip]" } else { "" }
+                    )
+                }
                 None => {
                     if photo.analysis_error.is_some() {
                         "View: GPU 14-bit RAW (unavailable)".to_string()
@@ -2355,31 +2410,92 @@ impl RawPickerApp {
         ui.small(view_line);
 
         if self.display_source == DisplaySource::GpuRaw {
-            let active_dcp = photo
+            let requested_mode = self.effective_color_mode();
+            let active_mode = photo
                 .raw_preview
                 .as_ref()
-                .map(|rp| rp.use_dcp)
-                .unwrap_or(self.raw_use_dcp);
-            let profile_line = if !active_dcp {
-                "Profile: Linear Matrix".to_string()
-            } else if let Some(ref err) = photo.dcp_error {
-                if let Some(ref dcp_name) = photo.dcp_profile_name {
-                    format!("Profile: {dcp_name} (DCP, fallback: {err})")
-                } else {
-                    format!("Profile: Linear Matrix ({err})")
+                .map(|rp| rp.active_color_mode)
+                .unwrap_or_else(|| match requested_mode {
+                    DevelopColorMode::Auto => {
+                        if photo.cube_lut_name.is_some() {
+                            DevelopColorMode::CubeLut
+                        } else if photo.dcp_profile_name.is_some() {
+                            DevelopColorMode::Dcp
+                        } else {
+                            DevelopColorMode::Linear
+                        }
+                    }
+                    DevelopColorMode::CubeLut => {
+                        if photo.cube_lut_name.is_some() {
+                            DevelopColorMode::CubeLut
+                        } else {
+                            DevelopColorMode::Linear
+                        }
+                    }
+                    DevelopColorMode::Dcp => {
+                        if photo.dcp_profile_name.is_some() {
+                            DevelopColorMode::Dcp
+                        } else {
+                            DevelopColorMode::Linear
+                        }
+                    }
+                    DevelopColorMode::Linear => DevelopColorMode::Linear,
+                });
+            let active_dcp = active_mode == DevelopColorMode::Dcp;
+            let profile_line = match active_mode {
+                DevelopColorMode::CubeLut => {
+                    let name = photo
+                        .cube_lut_name
+                        .as_deref()
+                        .unwrap_or("NX Studio");
+                    format!("Profile: {name} (NX Studio 3D LUT)")
                 }
-            } else if let Some(ref dcp_name) = photo.dcp_profile_name {
-                format!("Profile: {dcp_name} (DCP)")
-            } else {
-                "Profile: Linear Matrix".to_string()
+                DevelopColorMode::Dcp => {
+                    if let Some(ref err) = photo.dcp_error {
+                        if let Some(ref dcp_name) = photo.dcp_profile_name {
+                            format!("Profile: {dcp_name} (DCP, fallback: {err})")
+                        } else {
+                            format!("Profile: Linear Matrix ({err})")
+                        }
+                    } else if let Some(ref dcp_name) = photo.dcp_profile_name {
+                        match photo
+                            .exif
+                            .picture_control_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(pc_name) if !pc_name.eq_ignore_ascii_case(dcp_name) => {
+                                format!("Profile: {dcp_name} (DCP · {pc_name})")
+                            }
+                            _ => format!("Profile: {dcp_name} (DCP)"),
+                        }
+                    } else {
+                        "Profile: Linear Matrix".to_string()
+                    }
+                }
+                DevelopColorMode::Linear | DevelopColorMode::Auto => {
+                    if self.raw_use_dcp {
+                        if let Some(ref err) = photo.dcp_error {
+                            format!("Profile: Linear Matrix ({err})")
+                        } else {
+                            "Profile: Linear Matrix".to_string()
+                        }
+                    } else {
+                        "Profile: Linear Matrix".to_string()
+                    }
+                }
             };
-            if !self.dcp_library_available {
+            if !self.dcp_library_available && active_mode != DevelopColorMode::CubeLut {
                 ui.small("Profile: Linear Matrix");
                 ui.small(
                     egui::RichText::new("No DCP library found — run dcp_import")
                         .color(egui::Color32::from_rgb(200, 170, 90)),
                 );
-            } else if active_dcp && photo.dcp_error.is_some() {
+            } else if (active_dcp || self.raw_use_dcp)
+                && active_mode != DevelopColorMode::CubeLut
+                && photo.dcp_error.is_some()
+            {
                 ui.small(
                     egui::RichText::new(profile_line)
                         .color(egui::Color32::from_rgb(255, 165, 90)),
@@ -2738,6 +2854,7 @@ impl RawPickerApp {
         let photo_oh = photo.oriented_h.max(1);
         let desired_dcp_override =
             self.current_dcp_override_for_model(photo.exif.camera_model.as_deref());
+        let desired_color_mode = self.effective_color_mode();
 
         let (
             display_tex_id,
@@ -2777,7 +2894,7 @@ impl RawPickerApp {
                     let rp_matches = (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
                         && rp.color_space == self.display_color_space
                         && rp.show_clip == self.raw_show_clip
-                        && rp.use_dcp == self.raw_use_dcp
+                        && rp.requested_color_mode == desired_color_mode
                         && rp.dcp_override == desired_dcp_override
                         && rp.black_level_fix_enabled == self.black_level_fix_enabled;
                     let missing = if rp_matches
@@ -2819,7 +2936,7 @@ impl RawPickerApp {
                     exposure_ev: self.raw_exposure_ev,
                     dst_color_space: self.display_color_space,
                     show_clip: self.raw_show_clip,
-                    use_dcp: self.raw_use_dcp,
+                    color_mode: desired_color_mode,
                     dcp_choices: self.dcp_choice_by_model.clone(),
                     black_level_fix_enabled: self.black_level_fix_enabled,
                 });
@@ -2842,7 +2959,7 @@ impl RawPickerApp {
                         color_space: self.display_color_space,
                         exposure_ev_bits: 0,
                         show_clip: false,
-                        use_dcp: false,
+                        color_mode: DevelopColorMode::Linear,
                         dcp_override: None,
                         black_level_fix_enabled: false,
                     },
@@ -2854,7 +2971,7 @@ impl RawPickerApp {
                         color_space: self.display_color_space,
                         exposure_ev_bits: self.raw_exposure_ev.to_bits(),
                         show_clip: self.raw_show_clip,
-                        use_dcp: self.raw_use_dcp,
+                        color_mode: desired_color_mode,
                         dcp_override: desired_dcp_override,
                         black_level_fix_enabled: self.black_level_fix_enabled,
                     },
@@ -4203,10 +4320,37 @@ struct ResidentPyramid {
     color_space: ColorSpace,
     exposure_ev: f32,
     show_clip: bool,
-    use_dcp: bool,
+    requested_color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
     black_level_fix_enabled: bool,
     levels: Vec<viewer::pyramid::PyramidLevel>,
+}
+
+fn resolve_cube_for_exif(
+    exif: &NikonExifSummary,
+    cube_cache: &mut HashMap<PathBuf, CubeLut>,
+) -> Option<CubeLut> {
+    let cube_path = cube_lut::find_picture_control_cube(
+        exif.picture_control_name.as_deref(),
+        exif.picture_control_base.as_deref(),
+    )?;
+    if let Some(cached) = cube_cache.get(&cube_path) {
+        return Some(cached.clone());
+    }
+    let loaded = cube_lut::load_cube_file(&cube_path).ok()?;
+    cube_cache.insert(cube_path, loaded.clone());
+    Some(loaded)
+}
+
+fn cube_display_name(cube: &Option<CubeLut>) -> Option<String> {
+    cube.as_ref().map(|c| {
+        let trimmed = c.title.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            "NX Studio".to_string()
+        }
+    })
 }
 
 fn min_gpu_level_for(levels: &[viewer::pyramid::PyramidLevel], max_texture_side: usize) -> usize {
@@ -4355,7 +4499,7 @@ fn decode_and_send_embedded_jpeg(
         color_space: exif.color_space,
         exposure_ev: 0.0,
         show_clip: false,
-        use_dcp: false,
+        requested_color_mode: DevelopColorMode::Linear,
         dcp_override: None,
         black_level_fix_enabled: false,
         levels,
@@ -4396,7 +4540,7 @@ fn resident_pyramid_matches_request(
     exposure_ev_bits: u32,
     color_space: ColorSpace,
     show_clip: bool,
-    use_dcp: bool,
+    color_mode: DevelopColorMode,
     dcp_override: &Option<PathBuf>,
     black_level_fix_enabled: bool,
 ) -> bool {
@@ -4409,7 +4553,7 @@ fn resident_pyramid_matches_request(
             rp.exposure_ev.to_bits() == exposure_ev_bits
                 && rp.color_space == color_space
                 && rp.show_clip == show_clip
-                && rp.use_dcp == use_dcp
+                && rp.requested_color_mode == color_mode
                 && &rp.dcp_override == dcp_override
                 && rp.black_level_fix_enabled == black_level_fix_enabled
         }
@@ -4431,6 +4575,7 @@ fn worker_loop(
 
     let ref_stats_res = focus::compute_reference_stats(&focus_params);
     let mut gpu_engine = FocusGpuEngine::new().ok();
+    let mut cube_cache: HashMap<PathBuf, CubeLut> = HashMap::new();
     let mut dcp_cache: HashMap<PathBuf, DcpProfile> = HashMap::new();
     let mut resident_photo: Option<(PathBuf, NikonExifSummary, bool)> = None;
     let mut resident_pyramid: Option<ResidentPyramid> = None;
@@ -4450,7 +4595,7 @@ fn worker_loop(
                     exposure_ev: new_ev,
                     dst_color_space: new_cs,
                     show_clip: new_clip,
-                    use_dcp: new_dcp,
+                    color_mode: new_mode,
                     ref dcp_choices,
                     black_level_fix_enabled: new_bl_fix,
                     eager_full_res: new_eager,
@@ -4463,7 +4608,7 @@ fn worker_loop(
                         exposure_ev: cur_ev,
                         dst_color_space: cur_cs,
                         show_clip: cur_clip,
-                        use_dcp: cur_dcp,
+                        color_mode: cur_mode,
                         dcp_choices: cur_choices,
                         black_level_fix_enabled: cur_bl_fix,
                         eager_full_res: cur_eager,
@@ -4474,7 +4619,7 @@ fn worker_loop(
                         *cur_ev = new_ev;
                         *cur_cs = new_cs;
                         *cur_clip = new_clip;
-                        *cur_dcp = new_dcp;
+                        *cur_mode = new_mode;
                         *cur_choices = dcp_choices.clone();
                         *cur_bl_fix = new_bl_fix;
                         *cur_eager = new_eager;
@@ -4516,7 +4661,7 @@ fn worker_loop(
                     exposure_ev: new_ev,
                     dst_color_space: new_cs,
                     show_clip: new_clip,
-                    use_dcp: new_dcp,
+                    color_mode: new_mode,
                     ref dcp_choices,
                     black_level_fix_enabled: new_bl_fix,
                 } => {
@@ -4531,7 +4676,7 @@ fn worker_loop(
                             exposure_ev,
                             dst_color_space,
                             show_clip,
-                            use_dcp,
+                            color_mode,
                             dcp_choices: cur_choices,
                             black_level_fix_enabled,
                         } = c
@@ -4541,7 +4686,7 @@ fn worker_loop(
                                 *exposure_ev = new_ev;
                                 *dst_color_space = new_cs;
                                 *show_clip = new_clip;
-                                *use_dcp = new_dcp;
+                                *color_mode = new_mode;
                                 *cur_choices = dcp_choices.clone();
                                 *black_level_fix_enabled = new_bl_fix;
                                 merged = true;
@@ -4565,7 +4710,7 @@ fn worker_loop(
                     exposure_ev,
                     dst_color_space,
                     show_clip,
-                    use_dcp,
+                    color_mode,
                     dcp_choices,
                     black_level_fix_enabled,
                     eager_full_res,
@@ -4630,10 +4775,13 @@ fn worker_loop(
                             }
                         };
 
+                        let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
+                        let cube_name = cube_display_name(&active_cube);
                         let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
                         let resolved_dcp =
                             resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
                         if let Some(ref mut engine) = gpu_engine {
+                            engine.set_cube_lut(active_cube);
                             engine.set_dcp_profile(resolved_dcp.profile.clone());
                         }
 
@@ -4665,7 +4813,7 @@ fn worker_loop(
                                             exposure_ev,
                                             dst_color_space,
                                             show_clip,
-                                            use_dcp,
+                                            color_mode,
                                         ) {
                                             if latest_job_id.load(Ordering::Relaxed) == job_id {
                                                 let levels =
@@ -4690,7 +4838,7 @@ fn worker_loop(
                                                     color_space: dst_color_space,
                                                     exposure_ev,
                                                     show_clip,
-                                                    use_dcp,
+                                                    requested_color_mode: color_mode,
                                                     dcp_override: resolved_dcp.dcp_override.clone(),
                                                     black_level_fix_enabled,
                                                     levels,
@@ -4707,9 +4855,11 @@ fn worker_loop(
                                                         exposure_ev,
                                                         color_space: dst_color_space,
                                                         show_clip,
-                                                        use_dcp,
+                                                        requested_color_mode: color_mode,
+                                                        active_color_mode: dev_out.active_mode,
                                                         dcp_override: resolved_dcp.dcp_override,
                                                         black_level_fix_enabled,
+                                                        cube_lut_name: cube_name,
                                                         dcp_profile_name: resolved_dcp.file_stem,
                                                         dcp_error: resolved_dcp.error,
                                                         orig_w,
@@ -4815,10 +4965,12 @@ fn worker_loop(
                     };
 
                     if gpu_engine.is_some() {
+                        let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
                         let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
                         let resolved_dcp =
                             resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
                         if let Some(ref mut engine) = gpu_engine {
+                            engine.set_cube_lut(active_cube);
                             engine.set_dcp_profile(resolved_dcp.profile);
                         }
                     }
@@ -4917,7 +5069,7 @@ fn worker_loop(
                     exposure_ev,
                     dst_color_space,
                     show_clip,
-                    use_dcp,
+                    color_mode,
                     dcp_choices,
                     black_level_fix_enabled,
                     eager_full_res,
@@ -4960,16 +5112,19 @@ fn worker_loop(
                         continue;
                     }
 
+                    let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
+                    let cube_name = cube_display_name(&active_cube);
                     let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
                     let resolved_dcp =
                         resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
+                    engine.set_cube_lut(active_cube);
                     engine.set_dcp_profile(resolved_dcp.profile);
 
                     if let Ok(dev_out) = engine.develop_resident_raw(
                         exposure_ev,
                         dst_color_space,
                         show_clip,
-                        use_dcp,
+                        color_mode,
                     ) {
                         if latest_job_id.load(Ordering::Relaxed) == job_id {
                             let levels = build_raw_pyramid_levels(&dev_out, exif.orientation);
@@ -4988,7 +5143,7 @@ fn worker_loop(
                                 color_space: dst_color_space,
                                 exposure_ev,
                                 show_clip,
-                                use_dcp,
+                                requested_color_mode: color_mode,
                                 dcp_override: resolved_dcp.dcp_override.clone(),
                                 black_level_fix_enabled,
                                 levels,
@@ -5003,9 +5158,11 @@ fn worker_loop(
                                 exposure_ev,
                                 color_space: dst_color_space,
                                 show_clip,
-                                use_dcp,
+                                requested_color_mode: color_mode,
+                                active_color_mode: dev_out.active_mode,
                                 dcp_override: resolved_dcp.dcp_override,
                                 black_level_fix_enabled,
+                                cube_lut_name: cube_name,
                                 dcp_profile_name: resolved_dcp.file_stem,
                                 dcp_error: resolved_dcp.error,
                             });
@@ -5021,7 +5178,7 @@ fn worker_loop(
                     exposure_ev,
                     dst_color_space,
                     show_clip,
-                    use_dcp,
+                    color_mode,
                     dcp_choices,
                     black_level_fix_enabled,
                 } => {
@@ -5042,7 +5199,7 @@ fn worker_loop(
                             exposure_ev.to_bits(),
                             dst_color_space,
                             show_clip,
-                            use_dcp,
+                            color_mode,
                             &dcp_ov,
                             black_level_fix_enabled,
                         )
@@ -5061,7 +5218,7 @@ fn worker_loop(
                                         exif,
                                         exposure_ev: 0.0,
                                         show_clip: false,
-                                        use_dcp: false,
+                                        requested_color_mode: DevelopColorMode::Linear,
                                         dcp_override: None,
                                         black_level_fix_enabled: false,
                                         levels,
@@ -5093,18 +5250,21 @@ fn worker_loop(
                                         },
                                     };
                                     if let Some(exif) = resident_exif {
+                                        let active_cube =
+                                            resolve_cube_for_exif(&exif, &mut cube_cache);
                                         let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
                                         let resolved_dcp = resolve_dcp_for_exif(
                                             &exif,
                                             manual_dcp.as_deref(),
                                             &mut dcp_cache,
                                         );
+                                        engine.set_cube_lut(active_cube);
                                         engine.set_dcp_profile(resolved_dcp.profile);
                                         if let Ok(dev_out) = engine.develop_resident_raw(
                                             exposure_ev,
                                             dst_color_space,
                                             show_clip,
-                                            use_dcp,
+                                            color_mode,
                                         ) {
                                             let levels = build_raw_pyramid_levels(
                                                 &dev_out,
@@ -5117,7 +5277,7 @@ fn worker_loop(
                                                 color_space: dst_color_space,
                                                 exposure_ev,
                                                 show_clip,
-                                                use_dcp,
+                                                requested_color_mode: color_mode,
                                                 dcp_override: resolved_dcp.dcp_override,
                                                 black_level_fix_enabled,
                                                 levels,
@@ -5145,7 +5305,7 @@ fn worker_loop(
                             exposure_ev.to_bits(),
                             dst_color_space,
                             show_clip,
-                            use_dcp,
+                            color_mode,
                             &dcp_ov,
                             black_level_fix_enabled,
                         ) {
@@ -5169,7 +5329,7 @@ fn worker_loop(
                                         color_space: rp.color_space,
                                         exposure_ev: rp.exposure_ev,
                                         show_clip: rp.show_clip,
-                                        use_dcp: rp.use_dcp,
+                                        requested_color_mode: rp.requested_color_mode,
                                         dcp_override: rp.dcp_override.clone(),
                                         black_level_fix_enabled: rp.black_level_fix_enabled,
                                         levels: out,
@@ -5197,7 +5357,7 @@ fn worker_loop(
                             key.exposure_ev_bits,
                             key.color_space,
                             key.show_clip,
-                            key.use_dcp,
+                            key.color_mode,
                             &key.dcp_override,
                             key.black_level_fix_enabled,
                         )
@@ -5216,7 +5376,7 @@ fn worker_loop(
                                         exif,
                                         exposure_ev: 0.0,
                                         show_clip: false,
-                                        use_dcp: false,
+                                        requested_color_mode: DevelopColorMode::Linear,
                                         dcp_override: None,
                                         black_level_fix_enabled: false,
                                         levels,
@@ -5246,19 +5406,22 @@ fn worker_loop(
                                         },
                                     };
                                     if let Some(exif) = resident_exif {
+                                        let active_cube =
+                                            resolve_cube_for_exif(&exif, &mut cube_cache);
                                         let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
                                         let resolved_dcp = resolve_dcp_for_exif(
                                             &exif,
                                             manual_dcp.as_deref(),
                                             &mut dcp_cache,
                                         );
+                                        engine.set_cube_lut(active_cube);
                                         engine.set_dcp_profile(resolved_dcp.profile);
                                         let ev = f32::from_bits(key.exposure_ev_bits);
                                         if let Ok(dev_out) = engine.develop_resident_raw(
                                             ev,
                                             key.color_space,
                                             key.show_clip,
-                                            key.use_dcp,
+                                            key.color_mode,
                                         ) {
                                             let levels = build_raw_pyramid_levels(
                                                 &dev_out,
@@ -5271,7 +5434,7 @@ fn worker_loop(
                                                 color_space: key.color_space,
                                                 exposure_ev: ev,
                                                 show_clip: key.show_clip,
-                                                use_dcp: key.use_dcp,
+                                                requested_color_mode: key.color_mode,
                                                 dcp_override: resolved_dcp.dcp_override,
                                                 black_level_fix_enabled: bl_fix,
                                                 levels,
@@ -5294,7 +5457,7 @@ fn worker_loop(
                             key.exposure_ev_bits,
                             key.color_space,
                             key.show_clip,
-                            key.use_dcp,
+                            key.color_mode,
                             &key.dcp_override,
                             key.black_level_fix_enabled,
                         ) {

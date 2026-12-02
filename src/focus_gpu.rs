@@ -22,13 +22,52 @@ pub struct RawDevelopParams {
     pub layout: BayerLayout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevelopColorMode {
+    Auto,
+    CubeLut,
+    Dcp,
+    Linear,
+}
+
+impl DevelopColorMode {
+    pub fn ui_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (NX LUT / DCP)",
+            Self::CubeLut => "NX 3D LUT",
+            Self::Dcp => "DCP",
+            Self::Linear => "Linear",
+        }
+    }
+}
+
 pub struct RawDevelopOutput {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
     pub develop_ms: f64,
+    pub active_mode: DevelopColorMode,
 }
 
+// Byte offsets (16-byte WGSL uniform groups, total = 288 bytes):
+//   0: width, height, out_w, out_h (u32 x 4)
+//  16: crop_x, crop_y, r_pos, g1_pos (u32 x 4)
+//  32: g2_pos, b_pos, oetf_mode, show_clip (u32 x 4)
+//  48: black_r, black_g1, black_g2, black_b (f32 x 4)
+//  64: inv_range_r, inv_range_g, inv_range_b, exposure_scale (f32 x 4)
+//  80: wb_r, wb_g, wb_b, clip_thresh (f32 x 4)
+//  96: m0 (vec4<f32>)
+// 112: m1 (vec4<f32>)
+// 128: m2 (vec4<f32>)
+// 144: use_dcp, look_h_divs, look_s_divs, look_v_divs (u32 x 4)
+// 160: look_encoding, has_tone_curve, row_offset, strip_h (u32 x 4)
+// 176: use_cube_lut, cube_size, dst_is_srgb, cube_shaper_inv_gamma (u32 x 3 + f32)
+// 192: p0 (vec4<f32>)
+// 208: p1 (vec4<f32>)
+// 224: p2 (vec4<f32>)
+// 240: s2d0 (vec4<f32>)
+// 256: s2d1 (vec4<f32>)
+// 272: s2d2 (vec4<f32>)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuDevelopParams {
@@ -76,12 +115,37 @@ struct GpuDevelopParams {
     row_offset: u32,
     strip_h: u32,
 
+    use_cube_lut: u32,
+    cube_size: u32,
+    dst_is_srgb: u32,
+    cube_shaper_inv_gamma: f32,
+
     p0: [f32; 4],
     p1: [f32; 4],
     p2: [f32; 4],
+
+    s2d0: [f32; 4],
+    s2d1: [f32; 4],
+    s2d2: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuDevelopParams>() == 224);
+const _: () = assert!(size_of::<GpuDevelopParams>() == 288);
+
+fn srgb_to_dst_matrix(dst: ColorSpace) -> [[f32; 3]; 3] {
+    match dst {
+        ColorSpace::Srgb => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ColorSpace::DisplayP3 => [
+            [0.8224620, 0.1775380, 0.0],
+            [0.0331942, 0.9668058, 0.0],
+            [0.0170826, 0.0723974, 0.9105199],
+        ],
+        ColorSpace::AdobeRgb => [
+            [0.7151256, 0.2848744, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0411619, 0.9588381],
+        ],
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FocusGpuTiming {
@@ -317,6 +381,9 @@ pub struct FocusGpuEngine {
     buf_tone_curve: wgpu::Buffer,
     tone_curve_is_identity: bool,
     dcp_profile: Option<crate::dcp::DcpProfile>,
+    buf_cube_lut: wgpu::Buffer,
+    cube_lut_cap_floats: usize,
+    cube_lut: Option<crate::cube_lut::CubeLut>,
 
     bgl_preprocess: wgpu::BindGroupLayout,
     bgl_dilate_clip: wgpu::BindGroupLayout,
@@ -582,6 +649,7 @@ impl FocusGpuEngine {
                 bgl_entry(2, ty_rw),
                 bgl_entry(3, ty_ro),
                 bgl_entry(4, ty_ro),
+                bgl_entry(5, ty_ro),
             ],
         );
 
@@ -628,6 +696,16 @@ impl FocusGpuEngine {
             .collect();
         queue.write_buffer(&buf_tone_curve, 0, bytemuck::cast_slice(&identity_tc));
 
+        let cube_lut_cap_floats = 32usize;
+        let buf_cube_lut = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cube_lut_storage"),
+            size: (cube_lut_cap_floats * size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_cube = [0.0f32; 32];
+        queue.write_buffer(&buf_cube_lut, 0, bytemuck::cast_slice(&dummy_cube));
+
         Ok(Self {
             device,
             queue,
@@ -644,6 +722,9 @@ impl FocusGpuEngine {
             buf_tone_curve,
             tone_curve_is_identity: true,
             dcp_profile: None,
+            buf_cube_lut,
+            cube_lut_cap_floats,
+            cube_lut: None,
             bgl_preprocess,
             bgl_dilate_clip,
             bgl_gate_conv_x,
@@ -1058,6 +1139,10 @@ impl FocusGpuEngine {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: self.buf_tone_curve.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.buf_cube_lut.as_entire_binding(),
                 },
             ],
         });
@@ -1492,6 +1577,10 @@ impl FocusGpuEngine {
                                             binding: 4,
                                             resource: self.buf_tone_curve.as_entire_binding(),
                                         },
+                                        wgpu::BindGroupEntry {
+                                            binding: 5,
+                                            resource: self.buf_cube_lut.as_entire_binding(),
+                                        },
                                     ],
                                 });
                         }
@@ -1531,12 +1620,88 @@ impl FocusGpuEngine {
         self.dcp_profile = profile;
     }
 
+    pub fn set_cube_lut(&mut self, lut: Option<crate::cube_lut::CubeLut>) {
+        if self.cube_lut == lut {
+            return;
+        }
+
+        if let Some(ref l) = lut {
+            let needed_floats = l.data_rgba.len();
+            if needed_floats > 0 {
+                let needed_bytes = (needed_floats * size_of::<f32>()) as u64;
+                let fits_limits = needed_bytes <= self.max_buffer_size
+                    && needed_bytes <= self.max_storage_buffer_binding_size;
+                if fits_limits {
+                    if needed_floats > self.cube_lut_cap_floats {
+                        let new_cap = needed_floats.next_power_of_two().max(32);
+                        let new_bytes = (new_cap * size_of::<f32>()) as u64;
+                        let cap_floats = if new_bytes <= self.max_buffer_size
+                            && new_bytes <= self.max_storage_buffer_binding_size
+                        {
+                            new_cap
+                        } else {
+                            needed_floats
+                        };
+                        self.buf_cube_lut = self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("cube_lut_storage"),
+                            size: (cap_floats * size_of::<f32>()) as u64,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        self.cube_lut_cap_floats = cap_floats;
+
+                        if let Some(ref mut scratch) = self.scratch {
+                            scratch.bg_develop_raw =
+                                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("bg_develop_raw"),
+                                    layout: &self.bgl_develop_raw,
+                                    entries: &[
+                                        wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: self.dev_params_buf.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 1,
+                                            resource: scratch.raw_buf.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 2,
+                                            resource: scratch.buf_dev_rgba.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 3,
+                                            resource: self.buf_look_table.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 4,
+                                            resource: self.buf_tone_curve.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 5,
+                                            resource: self.buf_cube_lut.as_entire_binding(),
+                                        },
+                                    ],
+                                });
+                        }
+                    }
+                    self.queue.write_buffer(
+                        &self.buf_cube_lut,
+                        0,
+                        bytemuck::cast_slice(&l.data_rgba),
+                    );
+                }
+            }
+        }
+
+        self.cube_lut = lut;
+    }
+
     pub fn develop_resident_raw(
         &mut self,
         exposure_ev: f32,
         dst_color_space: ColorSpace,
         show_clip: bool,
-        use_dcp: bool,
+        color_mode: DevelopColorMode,
     ) -> Result<RawDevelopOutput, String> {
         let t0 = Instant::now();
         let last = self
@@ -1640,13 +1805,28 @@ impl FocusGpuEngine {
             ColorSpace::Srgb | ColorSpace::DisplayP3 => 0u32,
         };
 
-        let dcp_opt = if use_dcp {
+        let valid_cube = self.cube_lut.as_ref().filter(|l| {
+            l.size >= 2
+                && l.shaper_gamma.is_finite()
+                && l.shaper_gamma > 0.0
+                && l.data_rgba.len() == (l.size as usize).pow(3) * 4
+                && l.data_rgba.len() <= self.cube_lut_cap_floats
+        });
+
+        let use_cube_opt = match color_mode {
+            DevelopColorMode::Auto | DevelopColorMode::CubeLut => valid_cube,
+            DevelopColorMode::Dcp | DevelopColorMode::Linear => None,
+        };
+        let dcp_opt = if use_cube_opt.is_none()
+            && matches!(color_mode, DevelopColorMode::Auto | DevelopColorMode::Dcp)
+        {
             self.dcp_profile.as_ref()
         } else {
             None
         };
 
         let (
+            active_mode,
             exposure_scale,
             m0,
             m1,
@@ -1657,10 +1837,44 @@ impl FocusGpuEngine {
             look_v_divs,
             look_encoding,
             has_tone_curve,
+            use_cube_lut,
+            cube_size,
+            dst_is_srgb,
+            cube_shaper_inv_gamma,
             p0,
             p1,
             p2,
-        ) = if let Some(dcp) = dcp_opt {
+            s2d0,
+            s2d1,
+            s2d2,
+        ) = if let Some(cube) = use_cube_opt {
+            let ev = base_ev.clamp(-10.0, 10.0);
+            let exp_scale = 2.0f32.powf(ev);
+            let s2d = srgb_to_dst_matrix(dst_color_space);
+            (
+                DevelopColorMode::CubeLut,
+                exp_scale,
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                1u32,
+                cube.size,
+                u32::from(dst_color_space == ColorSpace::Srgb),
+                1.0 / cube.shaper_gamma,
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [s2d[0][0], s2d[0][1], s2d[0][2], 0.0],
+                [s2d[1][0], s2d[1][1], s2d[1][2], 0.0],
+                [s2d[2][0], s2d[2][1], s2d[2][2], 0.0],
+            )
+        } else if let Some(dcp) = dcp_opt {
             let resolved = dcp.compute_dcp_matrices(dev_params.wb_coeffs, dst_color_space);
             let offset_ev = if dcp.baseline_exposure_offset.is_finite() {
                 dcp.baseline_exposure_offset
@@ -1684,6 +1898,7 @@ impl FocusGpuEngine {
             let cm = resolved.cam_to_prophoto;
             let pm = resolved.prophoto_to_dst;
             (
+                DevelopColorMode::Dcp,
                 exp_scale,
                 [cm[0][0], cm[0][1], cm[0][2], 0.0],
                 [cm[1][0], cm[1][1], cm[1][2], 0.0],
@@ -1694,15 +1909,23 @@ impl FocusGpuEngine {
                 lv,
                 dcp.look_table_encoding,
                 has_tc,
+                0u32,
+                0u32,
+                0u32,
+                0.0f32,
                 [pm[0][0], pm[0][1], pm[0][2], 0.0],
                 [pm[1][0], pm[1][1], pm[1][2], 0.0],
                 [pm[2][0], pm[2][1], pm[2][2], 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
             )
         } else {
             let ev = base_ev.clamp(-10.0, 10.0);
             let exp_scale = 2.0f32.powf(ev);
             let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, dst_color_space);
             (
+                DevelopColorMode::Linear,
                 exp_scale,
                 [mat[0][0], mat[0][1], mat[0][2], 0.0],
                 [mat[1][0], mat[1][1], mat[1][2], 0.0],
@@ -1713,6 +1936,13 @@ impl FocusGpuEngine {
                 0u32,
                 0u32,
                 0u32,
+                0u32,
+                0u32,
+                0u32,
+                0.0f32,
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
@@ -1757,9 +1987,16 @@ impl FocusGpuEngine {
             has_tone_curve,
             row_offset: 0,
             strip_h: 0,
+            use_cube_lut,
+            cube_size,
+            dst_is_srgb,
+            cube_shaper_inv_gamma,
             p0,
             p1,
             p2,
+            s2d0,
+            s2d1,
+            s2d2,
         };
 
         let total_out_bytes = out_w
@@ -1819,6 +2056,7 @@ impl FocusGpuEngine {
             height: out_h,
             rgba,
             develop_ms,
+            active_mode,
         })
     }
 }
