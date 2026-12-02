@@ -73,8 +73,8 @@ struct GpuDevelopParams {
 
     look_encoding: u32,
     has_tone_curve: u32,
-    _pad_dcp0: u32,
-    _pad_dcp1: u32,
+    row_offset: u32,
+    strip_h: u32,
 
     p0: [f32; 4],
     p1: [f32; 4],
@@ -281,6 +281,7 @@ struct ScratchBuffers {
     height: usize,
     grid_w: usize,
     grid_h: usize,
+    dev_rgba_byte_size: u64,
     raw_buf: wgpu::Buffer,
     cells_out_buf: wgpu::Buffer,
     cells_staging_buf: wgpu::Buffer,
@@ -762,7 +763,15 @@ impl FocusGpuEngine {
             mapped_at_creation: false,
         });
 
-        let dev_rgba_byte_size = hr_byte_size.max(4);
+        let dev_limit_bytes = (self
+            .max_storage_buffer_binding_size
+            .min(self.max_buffer_size)
+            .min(MIN_REQUIRED_BUFFER_BYTES))
+            & !3u64;
+        let full_rgba_bytes = (pixel_count as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "Full RGBA output size overflow".to_string())?;
+        let dev_rgba_byte_size = full_rgba_bytes.min(dev_limit_bytes).max(4);
         let buf_dev_rgba = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("develop_raw_rgba"),
             size: dev_rgba_byte_size,
@@ -1058,6 +1067,7 @@ impl FocusGpuEngine {
             height,
             grid_w,
             grid_h,
+            dev_rgba_byte_size,
             raw_buf,
             cells_out_buf,
             cells_staging_buf,
@@ -1548,20 +1558,27 @@ impl FocusGpuEngine {
             return Err("Resident RAW dimensions do not match GPU scratch buffers".to_string());
         }
 
-        let half_w = width / 2;
-        let half_h = height / 2;
         let (crop_x, crop_y, crop_w, crop_h) = dev_params.crop_rect.unwrap_or((0, 0, width, height));
-        let crop_x_even = crop_x & !1;
-        let crop_y_even = crop_y & !1;
-        let avail_w = width.saturating_sub(crop_x_even);
-        let avail_h = height.saturating_sub(crop_y_even);
-        let out_w = crop_w.min(avail_w) / 2;
-        let out_h = crop_h.min(avail_h) / 2;
-        if out_w == 0 || out_h == 0 || out_w > half_w || out_h > half_h {
+        let avail_w = width.saturating_sub(crop_x);
+        let avail_h = height.saturating_sub(crop_y);
+        let out_w = crop_w.min(avail_w);
+        let out_h = crop_h.min(avail_h);
+        if out_w == 0 || out_h == 0 || out_w > width || out_h > height {
             return Err(format!(
                 "Invalid RAW develop output dimensions {out_w}x{out_h} for {width}x{height}"
             ));
         }
+
+        let dev_limit_bytes = (self
+            .max_storage_buffer_binding_size
+            .min(self.max_buffer_size)
+            .min(MIN_REQUIRED_BUFFER_BYTES))
+            & !3u64;
+        let strip_rows = compute_develop_strip_rows(
+            out_w,
+            out_h,
+            scratch.dev_rgba_byte_size.min(dev_limit_bytes),
+        )?;
 
         let r_idx = dev_params.layout.r.1 * 2 + dev_params.layout.r.0;
         let g1_idx = dev_params.layout.g1.1 * 2 + dev_params.layout.g1.0;
@@ -1704,13 +1721,13 @@ impl FocusGpuEngine {
 
         let encode_pos = |p: (usize, usize)| -> u32 { (p.0 as u32) | ((p.1 as u32) << 1) };
 
-        let gpu_dev_params = GpuDevelopParams {
+        let mut gpu_dev_params = GpuDevelopParams {
             width: width as u32,
             height: height as u32,
             out_w: out_w as u32,
             out_h: out_h as u32,
-            crop_x: crop_x_even as u32,
-            crop_y: crop_y_even as u32,
+            crop_x: crop_x as u32,
+            crop_y: crop_y as u32,
             r_pos: encode_pos(dev_params.layout.r),
             g1_pos: encode_pos(dev_params.layout.g1),
             g2_pos: encode_pos(dev_params.layout.g2),
@@ -1738,44 +1755,63 @@ impl FocusGpuEngine {
             look_v_divs,
             look_encoding,
             has_tone_curve,
-            _pad_dcp0: 0,
-            _pad_dcp1: 0,
+            row_offset: 0,
+            strip_h: 0,
             p0,
             p1,
             p2,
         };
 
-        self.queue
-            .write_buffer(&self.dev_params_buf, 0, bytemuck::bytes_of(&gpu_dev_params));
+        let total_out_bytes = out_w
+            .checked_mul(out_h)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "RAW develop output size overflow".to_string())?;
+        let mut rgba = vec![0u8; total_out_bytes];
+        let mut row_offset = 0usize;
+        while row_offset < out_h {
+            let strip_h = (out_h - row_offset).min(strip_rows);
+            gpu_dev_params.row_offset = row_offset as u32;
+            gpu_dev_params.strip_h = strip_h as u32;
+            self.queue
+                .write_buffer(&self.dev_params_buf, 0, bytemuck::bytes_of(&gpu_dev_params));
 
-        let out_byte_size = (out_w * out_h * 4) as u64;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("develop_raw_encoder"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("pass_develop_raw"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_develop_raw);
-            pass.set_bind_group(0, &scratch.bg_develop_raw, &[]);
-            pass.dispatch_workgroups((out_w as u32).div_ceil(16), (out_h as u32).div_ceil(16), 1);
+            let strip_byte_size = (strip_h * out_w * 4) as u64;
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("develop_raw_encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pass_develop_raw"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_develop_raw);
+                pass.set_bind_group(0, &scratch.bg_develop_raw, &[]);
+                pass.dispatch_workgroups(
+                    (out_w as u32).div_ceil(16),
+                    (strip_h as u32).div_ceil(16),
+                    1,
+                );
+            }
+            encoder.copy_buffer_to_buffer(
+                &scratch.buf_dev_rgba,
+                0,
+                &scratch.buf_dev_readback,
+                0,
+                strip_byte_size,
+            );
+            self.queue.submit(Some(encoder.finish()));
+
+            let dst_start = row_offset * out_w * 4;
+            let dst_len = strip_byte_size as usize;
+            read_mapped_buffer(&self.device, &scratch.buf_dev_readback, |bytes| {
+                let n = dst_len.min(bytes.len());
+                rgba[dst_start..dst_start + n].copy_from_slice(&bytes[..n]);
+            })?;
+
+            row_offset += strip_h;
         }
-        encoder.copy_buffer_to_buffer(
-            &scratch.buf_dev_rgba,
-            0,
-            &scratch.buf_dev_readback,
-            0,
-            out_byte_size,
-        );
-        self.queue.submit(Some(encoder.finish()));
-
-        let rgba = read_mapped_buffer(&self.device, &scratch.buf_dev_readback, |bytes| {
-            let len = (out_byte_size as usize).min(bytes.len());
-            bytes[..len].to_vec()
-        })?;
         let develop_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         Ok(RawDevelopOutput {
@@ -1784,5 +1820,166 @@ impl FocusGpuEngine {
             rgba,
             develop_ms,
         })
+    }
+}
+
+fn compute_develop_strip_rows(
+    out_w: usize,
+    out_h: usize,
+    max_buffer_bytes: u64,
+) -> Result<usize, String> {
+    let row_bytes = (out_w as u64)
+        .checked_mul(4)
+        .ok_or_else(|| "Output row byte size overflow".to_string())?;
+    if row_bytes == 0 || out_h == 0 {
+        return Err("Invalid zero output dimension for RAW develop".to_string());
+    }
+    let max_rows = (max_buffer_bytes / row_bytes) as usize;
+    if max_rows == 0 {
+        return Err(format!(
+            "Output row size {row_bytes} bytes exceeds develop buffer limit {max_buffer_bytes}"
+        ));
+    }
+    Ok(max_rows.min(out_h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reflect_dev_idx_cpu(i: isize, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        if len == 2 {
+            return (i & 1) as usize;
+        }
+        let max_i = (len - 1) as isize;
+        let mut idx = i;
+        if idx < 0 {
+            idx = -idx;
+        }
+        if idx > max_i {
+            idx = 2 * max_i - idx;
+        }
+        idx.clamp(0, max_i) as usize
+    }
+
+    fn mhc_demosaic_site_cpu(
+        raw: &[u16],
+        width: usize,
+        height: usize,
+        layout: BayerLayout,
+        black_bayer: [f32; 4],
+        sx: usize,
+        sy: usize,
+    ) -> [f32; 3] {
+        let r_pos = layout.r.0 | (layout.r.1 << 1);
+        let g1_pos = layout.g1.0 | (layout.g1.1 << 1);
+        let g2_pos = layout.g2.0 | (layout.g2.1 << 1);
+        let b_pos = layout.b.0 | (layout.b.1 << 1);
+
+        let sample_bs = |ix: isize, iy: isize| -> f32 {
+            let ux = reflect_dev_idx_cpu(ix, width);
+            let uy = reflect_dev_idx_cpu(iy, height);
+            let v = raw[uy * width + ux] as f32;
+            let phase = (ux & 1) | ((uy & 1) << 1);
+            let blk = if phase == r_pos {
+                black_bayer[r_pos]
+            } else if phase == g1_pos {
+                black_bayer[g1_pos]
+            } else if phase == g2_pos {
+                black_bayer[g2_pos]
+            } else {
+                black_bayer[b_pos]
+            };
+            (v - blk).max(0.0)
+        };
+
+        let ix = sx as isize;
+        let iy = sy as isize;
+        let phase = (sx & 1) | ((sy & 1) << 1);
+        let c00 = sample_bs(ix, iy);
+        let l1 = sample_bs(ix - 1, iy);
+        let r1 = sample_bs(ix + 1, iy);
+        let u1 = sample_bs(ix, iy - 1);
+        let d1 = sample_bs(ix, iy + 1);
+        let ul = sample_bs(ix - 1, iy - 1);
+        let ur = sample_bs(ix + 1, iy - 1);
+        let dl = sample_bs(ix - 1, iy + 1);
+        let dr = sample_bs(ix + 1, iy + 1);
+        let l2 = sample_bs(ix - 2, iy);
+        let r2 = sample_bs(ix + 2, iy);
+        let u2 = sample_bs(ix, iy - 2);
+        let d2 = sample_bs(ix, iy + 2);
+
+        let axial1_sum = l1 + r1 + u1 + d1;
+        let diag1_sum = ul + ur + dl + dr;
+        let axial2_sum = l2 + r2 + u2 + d2;
+
+        if phase == r_pos {
+            let g = (4.0 * c00 + 2.0 * axial1_sum - axial2_sum) * 0.125;
+            let b = (12.0 * c00 + 4.0 * diag1_sum - 3.0 * axial2_sum) * 0.0625;
+            [c00, g, b]
+        } else if phase == b_pos {
+            let g = (4.0 * c00 + 2.0 * axial1_sum - axial2_sum) * 0.125;
+            let r = (12.0 * c00 + 4.0 * diag1_sum - 3.0 * axial2_sum) * 0.0625;
+            [r, g, c00]
+        } else {
+            let in_r_row = (sy & 1) == layout.r.1;
+            let h = (10.0 * c00 + 8.0 * (l1 + r1) - 2.0 * (diag1_sum + l2 + r2) + (u2 + d2))
+                * 0.0625;
+            let v = (10.0 * c00 + 8.0 * (u1 + d1) - 2.0 * (diag1_sum + u2 + d2) + (l2 + r2))
+                * 0.0625;
+            if in_r_row {
+                [h, c00, v]
+            } else {
+                [v, c00, h]
+            }
+        }
+    }
+
+    #[test]
+    fn test_compute_develop_strip_rows_z8() {
+        let limit = 128 * 1024 * 1024;
+        let strip_rows = compute_develop_strip_rows(8256, 5504, limit).unwrap();
+        assert_eq!(strip_rows, 4064);
+        assert!((strip_rows as u64) * 8256 * 4 <= limit);
+        assert_eq!(compute_develop_strip_rows(4288, 2848, limit).unwrap(), 2848);
+    }
+
+    #[test]
+    fn test_mhc_demosaic_flat_and_border_reflection() {
+        let layout = BayerLayout {
+            r: (0, 0),
+            g1: (1, 0),
+            g2: (0, 1),
+            b: (1, 1),
+        };
+        let black = [100.0, 102.0, 104.0, 106.0];
+        let w = 8;
+        let h = 8;
+        let mut raw = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let p = (x & 1) | ((y & 1) << 1);
+                let val = match p {
+                    0 => 100 + 500,
+                    1 => 102 + 800,
+                    2 => 104 + 800,
+                    _ => 106 + 300,
+                };
+                raw[y * w + x] = val;
+            }
+        }
+        // Check all sites including borders (0,0) and (7,7) and odd crop offsets
+        for sy in 0..h {
+            for sx in 0..w {
+                let rgb = mhc_demosaic_site_cpu(&raw, w, h, layout, black, sx, sy);
+                assert!((rgb[0] - 500.0).abs() < 1e-4);
+                assert!((rgb[1] - 800.0).abs() < 1e-4);
+                assert!((rgb[2] - 300.0).abs() < 1e-4);
+            }
+        }
     }
 }

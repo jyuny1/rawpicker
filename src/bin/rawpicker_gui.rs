@@ -3464,8 +3464,8 @@ fn worker_loop(
                                                 build_raw_display_image(&dev_out, exif.orientation);
                                             let (raw_loupe, loupe_af_rect_norm) =
                                                 build_raw_loupe_image_and_rect(&dev_out, &exif);
-                                            let orig_w = metrics.crop_rect.2.max(1);
-                                            let orig_h = metrics.crop_rect.3.max(1);
+                                            let orig_w = dev_out.width.max(1);
+                                            let orig_h = dev_out.height.max(1);
                                             let (oriented_w, oriented_h) =
                                                 oriented_dims(exif.orientation, orig_w, orig_h);
                                             let _ = evt_tx.send(WorkerEvent::RawDirectReady(
@@ -4141,8 +4141,8 @@ fn build_raw_loupe_image_and_rect(
     if w == 0 || h == 0 {
         return (None, None);
     }
-    let lw = (LOUPE_SIZE / 2).min(w).max(1);
-    let lh = (LOUPE_SIZE / 2).min(h).max(1);
+    let lw = LOUPE_SIZE.min(w).max(1);
+    let lh = LOUPE_SIZE.min(h).max(1);
 
     let (cx, cy, af_box_orig) = if exif.focus_mode != FocusMode::Manual {
         if let Some(ab) = exif.af_box {
@@ -4158,8 +4158,8 @@ fn build_raw_loupe_image_and_rect(
             };
             let acx = ab.x as f32 * sx;
             let acy = ab.y as f32 * sy;
-            let aw = (ab.w as f32 * sx).max(2.0);
-            let ah = (ab.h as f32 * sy).max(2.0);
+            let aw = (ab.w as f32 * sx).max(4.0);
+            let ah = (ab.h as f32 * sy).max(4.0);
             (
                 acx.round().clamp(0.0, (w - 1) as f32) as usize,
                 acy.round().clamp(0.0, (h - 1) as f32) as usize,
@@ -4172,8 +4172,8 @@ fn build_raw_loupe_image_and_rect(
             let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(&region.rect, w as f32, h as f32);
             let acx = (x0 + x1) * 0.5;
             let acy = (y0 + y1) * 0.5;
-            let aw = (x1 - x0).max(2.0);
-            let ah = (y1 - y0).max(2.0);
+            let aw = (x1 - x0).max(4.0);
+            let ah = (y1 - y0).max(4.0);
             (
                 acx.round().clamp(0.0, (w - 1) as f32) as usize,
                 acy.round().clamp(0.0, (h - 1) as f32) as usize,

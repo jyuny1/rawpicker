@@ -616,8 +616,8 @@ struct DevelopParams {
 
     look_encoding: u32,
     has_tone_curve: u32,
-    _pad_dcp0: u32,
-    _pad_dcp1: u32,
+    row_offset: u32,
+    strip_h: u32,
 
     p0: vec4<f32>,
     p1: vec4<f32>,
@@ -635,6 +635,40 @@ fn read_dev_raw(x: u32, y: u32) -> u32 {
     let word = dev_raw_packed[idx >> 1u];
     let shift = (idx & 1u) * 16u;
     return (word >> shift) & 0xFFFFu;
+}
+
+fn reflect_dev_idx(i: i32, len: u32) -> u32 {
+    if (len <= 1u) {
+        return 0u;
+    }
+    if (len == 2u) {
+        return u32(i & 1);
+    }
+    var idx = i;
+    let max_i = i32(len) - 1;
+    if (idx < 0) {
+        idx = -idx;
+    }
+    if (idx > max_i) {
+        idx = 2 * max_i - idx;
+    }
+    return u32(clamp(idx, 0, max_i));
+}
+
+fn sample_dev_bs(ix: i32, iy: i32) -> f32 {
+    let ux = reflect_dev_idx(ix, dev_params.width);
+    let uy = reflect_dev_idx(iy, dev_params.height);
+    let raw = f32(read_dev_raw(ux, uy));
+    let phase = (ux & 1u) | ((uy & 1u) << 1u);
+    var blk: f32 = dev_params.black_b;
+    if (phase == dev_params.r_pos) {
+        blk = dev_params.black_r;
+    } else if (phase == dev_params.g1_pos) {
+        blk = dev_params.black_g1;
+    } else if (phase == dev_params.g2_pos) {
+        blk = dev_params.black_g2;
+    }
+    return max(raw - blk, 0.0);
 }
 
 fn oetf_encode(x: f32, mode: u32) -> f32 {
@@ -773,31 +807,87 @@ fn apply_tone_curve_hue_preserving(rgb_in: vec3<f32>) -> vec3<f32> {
 @compute @workgroup_size(16, 16, 1)
 fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ox = gid.x;
-    let oy = gid.y;
-    if (ox >= dev_params.out_w || oy >= dev_params.out_h || dev_params.width == 0u || dev_params.height == 0u) {
+    let oy_strip = gid.y;
+    if (ox >= dev_params.out_w || oy_strip >= dev_params.strip_h || dev_params.width == 0u || dev_params.height == 0u) {
+        return;
+    }
+    let oy = dev_params.row_offset + oy_strip;
+    if (oy >= dev_params.out_h) {
         return;
     }
 
-    let x0 = (dev_params.crop_x & ~1u) + ox * 2u;
-    let y0 = (dev_params.crop_y & ~1u) + oy * 2u;
-    if (x0 + 1u >= dev_params.width || y0 + 1u >= dev_params.height) {
-        dev_rgba[oy * dev_params.out_w + ox] = 0xFF000000u;
+    let sx = dev_params.crop_x + ox;
+    let sy = dev_params.crop_y + oy;
+    if (sx >= dev_params.width || sy >= dev_params.height) {
+        dev_rgba[oy_strip * dev_params.out_w + ox] = 0xFF000000u;
         return;
     }
 
-    let r_raw = f32(read_dev_raw(x0 + (dev_params.r_pos & 1u), y0 + ((dev_params.r_pos >> 1u) & 1u)));
-    let g1_raw = f32(read_dev_raw(x0 + (dev_params.g1_pos & 1u), y0 + ((dev_params.g1_pos >> 1u) & 1u)));
-    let g2_raw = f32(read_dev_raw(x0 + (dev_params.g2_pos & 1u), y0 + ((dev_params.g2_pos >> 1u) & 1u)));
-    let b_raw = f32(read_dev_raw(x0 + (dev_params.b_pos & 1u), y0 + ((dev_params.b_pos >> 1u) & 1u)));
+    let ix = i32(sx);
+    let iy = i32(sy);
+    let phase = (sx & 1u) | ((sy & 1u) << 1u);
 
-    let clipped = (r_raw >= dev_params.clip_thresh)
-        || (g1_raw >= dev_params.clip_thresh)
-        || (g2_raw >= dev_params.clip_thresh)
-        || (b_raw >= dev_params.clip_thresh);
+    let center_raw = f32(read_dev_raw(sx, sy));
+    let clipped = center_raw >= dev_params.clip_thresh;
 
-    let r_cam = max(r_raw - dev_params.black_r, 0.0) * dev_params.inv_range_r * dev_params.wb_r * dev_params.exposure_scale;
-    let g_cam = 0.5 * (max(g1_raw - dev_params.black_g1, 0.0) + max(g2_raw - dev_params.black_g2, 0.0)) * dev_params.inv_range_g * dev_params.wb_g * dev_params.exposure_scale;
-    let b_cam = max(b_raw - dev_params.black_b, 0.0) * dev_params.inv_range_b * dev_params.wb_b * dev_params.exposure_scale;
+    var center_blk: f32 = dev_params.black_b;
+    if (phase == dev_params.r_pos) {
+        center_blk = dev_params.black_r;
+    } else if (phase == dev_params.g1_pos) {
+        center_blk = dev_params.black_g1;
+    } else if (phase == dev_params.g2_pos) {
+        center_blk = dev_params.black_g2;
+    }
+    let c00 = max(center_raw - center_blk, 0.0);
+
+    let l1 = sample_dev_bs(ix - 1, iy);
+    let r1 = sample_dev_bs(ix + 1, iy);
+    let u1 = sample_dev_bs(ix, iy - 1);
+    let d1 = sample_dev_bs(ix, iy + 1);
+
+    let ul = sample_dev_bs(ix - 1, iy - 1);
+    let ur = sample_dev_bs(ix + 1, iy - 1);
+    let dl = sample_dev_bs(ix - 1, iy + 1);
+    let dr = sample_dev_bs(ix + 1, iy + 1);
+
+    let l2 = sample_dev_bs(ix - 2, iy);
+    let r2 = sample_dev_bs(ix + 2, iy);
+    let u2 = sample_dev_bs(ix, iy - 2);
+    let d2 = sample_dev_bs(ix, iy + 2);
+
+    let axial1_sum = l1 + r1 + u1 + d1;
+    let diag1_sum = ul + ur + dl + dr;
+    let axial2_sum = l2 + r2 + u2 + d2;
+
+    var r_bs: f32;
+    var g_bs: f32;
+    var b_bs: f32;
+
+    if (phase == dev_params.r_pos) {
+        r_bs = c00;
+        g_bs = (4.0 * c00 + 2.0 * axial1_sum - axial2_sum) * 0.125;
+        b_bs = (12.0 * c00 + 4.0 * diag1_sum - 3.0 * axial2_sum) * 0.0625;
+    } else if (phase == dev_params.b_pos) {
+        b_bs = c00;
+        g_bs = (4.0 * c00 + 2.0 * axial1_sum - axial2_sum) * 0.125;
+        r_bs = (12.0 * c00 + 4.0 * diag1_sum - 3.0 * axial2_sum) * 0.0625;
+    } else {
+        g_bs = c00;
+        let in_r_row = (sy & 1u) == ((dev_params.r_pos >> 1u) & 1u);
+        let h_interp = (10.0 * c00 + 8.0 * (l1 + r1) - 2.0 * (diag1_sum + l2 + r2) + (u2 + d2)) * 0.0625;
+        let v_interp = (10.0 * c00 + 8.0 * (u1 + d1) - 2.0 * (diag1_sum + u2 + d2) + (l2 + r2)) * 0.0625;
+        if (in_r_row) {
+            r_bs = h_interp;
+            b_bs = v_interp;
+        } else {
+            r_bs = v_interp;
+            b_bs = h_interp;
+        }
+    }
+
+    let r_cam = max(r_bs, 0.0) * dev_params.inv_range_r * dev_params.wb_r * dev_params.exposure_scale;
+    let g_cam = max(g_bs, 0.0) * dev_params.inv_range_g * dev_params.wb_g * dev_params.exposure_scale;
+    let b_cam = max(b_bs, 0.0) * dev_params.inv_range_b * dev_params.wb_b * dev_params.exposure_scale;
     let cam_rgb = vec3<f32>(r_cam, g_cam, b_cam);
 
     var r_lin: f32;
@@ -913,5 +1003,5 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
         b_u8 = u32(clamp(round(0.3 * f32(b_u8) + 0.7 * 220.0), 0.0, 255.0));
     }
 
-    dev_rgba[oy * dev_params.out_w + ox] = r_u8 | (g_u8 << 8u) | (b_u8 << 16u) | (255u << 24u);
+    dev_rgba[oy_strip * dev_params.out_w + ox] = r_u8 | (g_u8 << 8u) | (b_u8 << 16u) | (255u << 24u);
 }
