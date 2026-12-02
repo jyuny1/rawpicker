@@ -391,8 +391,8 @@ enum WorkerEvent {
     BatchAnalysisProgress {
         gen: u64,
         path: PathBuf,
-        badge: PhotoBadge,
-        exif: NikonExifSummary,
+        badge: Option<PhotoBadge>,
+        exif: Option<NikonExifSummary>,
     },
     BatchAnalysisFinished {
         gen: u64,
@@ -791,6 +791,8 @@ impl RawPickerApp {
                 self.pureraw_export_to_app_confirmed = false;
                 self.cache.clear();
                 self.analyzed_badges.clear();
+                self.batch_analyze_done = 0;
+                self.batch_analyze_total = 0;
                 self.viewport = ViewportState::default();
                 self.last_fit_zoom_phys = None;
                 self.level_req_key = None;
@@ -934,6 +936,9 @@ impl RawPickerApp {
             return;
         };
         let prev_visible = self.visible_indices();
+        if self.view_mode == ViewMode::Grid && !prev_visible.contains(&idx) {
+            return;
+        }
         match next_mark {
             TriageMark::Unmarked => {
                 self.triage_state.marks.remove(&name);
@@ -945,9 +950,15 @@ impl RawPickerApp {
         self.pureraw_export_to_app_confirmed = false;
         self.save_current_triage();
 
-        if advance_if_enabled && self.auto_advance && next_mark != TriageMark::Unmarked {
-            let new_visible = self.visible_indices();
+        let new_visible = self.visible_indices();
+        let still_visible = new_visible.contains(&idx);
+        let should_advance = !still_visible
+            || (advance_if_enabled && self.auto_advance && next_mark != TriageMark::Unmarked);
+        if should_advance {
             if new_visible.is_empty() {
+                if self.view_mode == ViewMode::Grid {
+                    self.selected_idx = None;
+                }
                 return;
             }
             let next_idx = new_visible
@@ -962,8 +973,12 @@ impl RawPickerApp {
                         .filter(|vi| new_visible.contains(vi))
                 })
                 .or_else(|| {
-                    if !new_visible.contains(&idx) {
-                        new_visible.last().copied()
+                    if !still_visible {
+                        new_visible
+                            .iter()
+                            .copied()
+                            .rfind(|&vi| vi < idx)
+                            .or_else(|| new_visible.last().copied())
                     } else {
                         None
                     }
@@ -1019,6 +1034,9 @@ impl RawPickerApp {
         self.triage_filter = filter;
         let visible = self.visible_indices();
         if visible.is_empty() {
+            if self.view_mode == ViewMode::Grid {
+                self.selected_idx = None;
+            }
             return;
         }
         if let Some(sel) = self.selected_idx {
@@ -1036,12 +1054,15 @@ impl RawPickerApp {
             self.select_index(target);
         } else {
             self.selected_idx = Some(target);
+            self.triage_state.last_selected_file =
+                self.files.get(target).and_then(|p| file_basename(p));
             self.scroll_grid_to_selected = true;
         }
     }
 
     fn cancel_batch_analysis(&mut self) {
         self.batch_analyze_cancel.store(true, Ordering::Relaxed);
+        self.batch_analyze_gen = self.batch_analyze_gen.saturating_add(1);
         self.batch_analyze_running = false;
     }
 
@@ -1413,12 +1434,11 @@ impl RawPickerApp {
 
     fn open_selected_in_single_view(&mut self) {
         let visible = self.visible_indices();
-        if let Some(sel) = self.selected_idx {
-            if !visible.is_empty() && !visible.contains(&sel) {
-                self.selected_idx = Some(visible[0]);
-            }
-        } else if let Some(&first) = visible.first() {
-            self.selected_idx = Some(first);
+        let Some(sel) = self.selected_idx else {
+            return;
+        };
+        if !visible.contains(&sel) {
+            return;
         }
         self.view_mode = ViewMode::Single;
         self.last_nav_at = Instant::now();
@@ -2263,10 +2283,14 @@ impl RawPickerApp {
                     }
                     self.batch_analyze_done =
                         (self.batch_analyze_done + 1).min(self.batch_analyze_total);
-                    self.analyzed_badges.insert(path.clone(), badge);
-                    if let Some(idx) = self.files.iter().position(|p| p == &path) {
-                        if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
-                            self.header_tags[idx] = Some(header_tags_from_exif(&exif));
+                    if let Some(badge) = badge {
+                        self.analyzed_badges.insert(path.clone(), badge);
+                    }
+                    if let Some(exif) = exif {
+                        if let Some(idx) = self.files.iter().position(|p| p == &path) {
+                            if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
+                                self.header_tags[idx] = Some(header_tags_from_exif(&exif));
+                            }
                         }
                     }
                 }
@@ -2477,10 +2501,12 @@ impl RawPickerApp {
         let (
             toggle_grid,
             enter,
-            left,
-            right,
-            up,
-            down,
+            arrow_left,
+            arrow_right,
+            arrow_up,
+            arrow_down,
+            a_key,
+            d_key,
             pick_key,
             reject_key,
             clear_key,
@@ -2491,22 +2517,25 @@ impl RawPickerApp {
             toggle_raw,
             toggle_clip,
         ) = ctx.input(|i| {
+            let no_mod = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
             (
-                i.key_pressed(egui::Key::G),
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A),
-                i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D),
-                i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W),
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::P) || i.key_pressed(egui::Key::S),
-                i.key_pressed(egui::Key::X),
-                i.key_pressed(egui::Key::U),
-                i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Z),
-                i.key_pressed(egui::Key::Num0),
-                i.key_pressed(egui::Key::H),
-                i.key_pressed(egui::Key::F),
-                i.key_pressed(egui::Key::R),
-                i.key_pressed(egui::Key::C),
+                no_mod && i.key_pressed(egui::Key::G),
+                no_mod && i.key_pressed(egui::Key::Enter),
+                no_mod && i.key_pressed(egui::Key::ArrowLeft),
+                no_mod && i.key_pressed(egui::Key::ArrowRight),
+                no_mod && i.key_pressed(egui::Key::ArrowUp),
+                no_mod && i.key_pressed(egui::Key::ArrowDown),
+                no_mod && i.key_pressed(egui::Key::A),
+                no_mod && i.key_pressed(egui::Key::D),
+                no_mod && (i.key_pressed(egui::Key::P) || i.key_pressed(egui::Key::S)),
+                no_mod && i.key_pressed(egui::Key::X),
+                no_mod && i.key_pressed(egui::Key::U),
+                no_mod && (i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Z)),
+                no_mod && i.key_pressed(egui::Key::Num0),
+                no_mod && i.key_pressed(egui::Key::H),
+                no_mod && i.key_pressed(egui::Key::F),
+                no_mod && i.key_pressed(egui::Key::R),
+                no_mod && i.key_pressed(egui::Key::C),
             )
         });
 
@@ -2535,16 +2564,16 @@ impl RawPickerApp {
                     return;
                 }
                 let cols = self.grid_cols.max(1) as isize;
-                if left {
+                if arrow_left {
                     self.move_grid_selection(-1);
                 }
-                if right {
+                if arrow_right {
                     self.move_grid_selection(1);
                 }
-                if up {
+                if arrow_up {
                     self.move_grid_selection(-cols);
                 }
-                if down {
+                if arrow_down {
                     self.move_grid_selection(cols);
                 }
             }
@@ -2578,10 +2607,10 @@ impl RawPickerApp {
                 if zoom_out {
                     self.step_zoom_preset(-1);
                 }
-                if left {
+                if arrow_left || a_key {
                     self.step_selection(-1);
                 }
-                if right {
+                if arrow_right || d_key {
                     self.step_selection(1);
                 }
                 if toggle_zoom {
@@ -7596,47 +7625,59 @@ fn worker_loop(
                         }
 
                         let path = &paths[idx];
-                        let Ok(bytes) = fs::read(path) else {
-                            continue;
-                        };
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let Ok(exif) = meta::parse_nikon_metadata(&bytes) else {
-                            continue;
-                        };
-                        let Ok(ref ref_stats) = ref_stats_res else {
-                            continue;
-                        };
-                        let t_analysis = Instant::now();
-                        let Ok(decoded) = decode_raw_for_analysis(&bytes, black_level_fix_enabled)
-                        else {
-                            continue;
-                        };
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let Ok(metrics) = analyze_decoded_raw(
-                            decoded,
-                            &exif,
-                            ref_stats,
-                            &focus_params,
-                            gpu_engine.as_mut(),
-                            black_level_fix_enabled,
-                            t_analysis,
-                        ) else {
-                            resident_photo = None;
-                            continue;
-                        };
-                        if metrics.used_gpu {
-                            resident_photo =
-                                Some((path.clone(), exif.clone(), black_level_fix_enabled));
-                        } else {
-                            resident_photo = None;
+                        let mut analyzed_result: Option<(PhotoBadge, NikonExifSummary)> = None;
+                        let mut parsed_exif: Option<NikonExifSummary> = None;
+
+                        if let Ok(bytes) = fs::read(path) {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Ok(exif) = meta::parse_nikon_metadata(&bytes) {
+                                parsed_exif = Some(exif.clone());
+                                if let Ok(ref ref_stats) = ref_stats_res {
+                                    let t_analysis = Instant::now();
+                                    if let Ok(decoded) =
+                                        decode_raw_for_analysis(&bytes, black_level_fix_enabled)
+                                    {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if let Ok(metrics) = analyze_decoded_raw(
+                                            decoded,
+                                            &exif,
+                                            ref_stats,
+                                            &focus_params,
+                                            gpu_engine.as_mut(),
+                                            black_level_fix_enabled,
+                                            t_analysis,
+                                        ) {
+                                            if metrics.used_gpu {
+                                                resident_photo = Some((
+                                                    path.clone(),
+                                                    exif.clone(),
+                                                    black_level_fix_enabled,
+                                                ));
+                                            } else {
+                                                resident_photo = None;
+                                            }
+                                            let is_manual = exif.focus_mode == FocusMode::Manual;
+                                            let badge = badge_from_metrics(&metrics, is_manual);
+                                            analyzed_result = Some((badge, exif));
+                                        } else {
+                                            resident_photo = None;
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        let is_manual = exif.focus_mode == FocusMode::Manual;
-                        let badge = badge_from_metrics(&metrics, is_manual);
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let (badge, exif) = match analyzed_result {
+                            Some((b, e)) => (Some(b), Some(e)),
+                            None => (None, parsed_exif),
+                        };
                         let _ = evt_tx.send(WorkerEvent::BatchAnalysisProgress {
                             gen,
                             path: path.clone(),
