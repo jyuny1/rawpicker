@@ -23,14 +23,14 @@ pub struct FolderTriageState {
 }
 
 #[cfg(windows)]
-fn data_base_dir() -> Option<PathBuf> {
+pub(crate) fn data_base_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
 #[cfg(target_os = "macos")]
-fn data_base_dir() -> Option<PathBuf> {
+pub(crate) fn data_base_dir() -> Option<PathBuf> {
     resolve_macos_data_base_dir(
         std::env::var_os("XDG_DATA_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -50,7 +50,7 @@ fn resolve_macos_data_base_dir(
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn data_base_dir() -> Option<PathBuf> {
+pub(crate) fn data_base_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg));
     }

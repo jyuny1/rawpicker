@@ -61,6 +61,8 @@ pub struct NikonExifSummary {
     pub color_space: ColorSpace,
     pub picture_control_name: Option<String>,
     pub picture_control_base: Option<String>,
+    pub capture_date: Option<String>,
+    pub capture_datetime_raw: Option<String>,
 }
 
 fn parse_focus_mode_str(raw: &str) -> FocusMode {
@@ -447,6 +449,8 @@ mod tests {
             color_space: ColorSpace::Srgb,
             picture_control_name: None,
             picture_control_base: None,
+            capture_date: None,
+            capture_datetime_raw: None,
         };
         parse_nikon_makernote(&mn_short, &mut summary);
         assert_eq!(summary.picture_control_name, None);

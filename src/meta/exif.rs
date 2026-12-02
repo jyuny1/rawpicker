@@ -10,13 +10,46 @@ use crate::meta::tiff::{TiffReader, TAG_EXIF_IFD, TAG_ORIENTATION};
 
 pub(crate) const TAG_MAKE: u16 = 0x010F;
 pub(crate) const TAG_MODEL: u16 = 0x0110;
+pub(crate) const TAG_DATE_TIME: u16 = 0x0132;
 pub(crate) const TAG_EXPOSURE_TIME: u16 = 0x829A;
 pub(crate) const TAG_F_NUMBER: u16 = 0x829D;
 pub(crate) const TAG_ISO: u16 = 0x8827;
+pub(crate) const TAG_DATE_TIME_ORIGINAL: u16 = 0x9003;
+pub(crate) const TAG_CREATE_DATE: u16 = 0x9004;
 pub(crate) const TAG_FOCAL_LENGTH: u16 = 0x920A;
 pub(crate) const TAG_MAKER_NOTE: u16 = 0x927C;
 pub(crate) const TAG_COLOR_SPACE: u16 = 0xA001;
 pub(crate) const TAG_LENS_MODEL: u16 = 0xA434;
+
+/// Extracts `"YYYY-MM-DD"` from an EXIF ASCII date/time string (`"YYYY:MM:DD HH:MM:SS"` or `"YYYY:MM:DD"`),
+/// preserving the camera local date without timezone conversion.
+pub fn parse_exif_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let date_part = match trimmed.split_once(|c: char| c.is_ascii_whitespace()) {
+        Some((date, _rest)) => date,
+        None => trimmed,
+    };
+    let bytes = date_part.as_bytes();
+    if bytes.len() != 10 || bytes.get(4) != Some(&b':') || bytes.get(7) != Some(&b':') {
+        return None;
+    }
+    let year_str = date_part.get(0..4)?;
+    let month_str = date_part.get(5..7)?;
+    let day_str = date_part.get(8..10)?;
+    if !year_str.bytes().all(|b| b.is_ascii_digit())
+        || !month_str.bytes().all(|b| b.is_ascii_digit())
+        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: u16 = year_str.parse().ok()?;
+    let month: u8 = month_str.parse().ok()?;
+    let day: u8 = day_str.parse().ok()?;
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
 
 /// Parses Nikon NEF TIFF/EXIF/MakerNote metadata without decoding raw sensor data.
 pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String> {
@@ -40,9 +73,14 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
         color_space: ColorSpace::Srgb,
         picture_control_name: None,
         picture_control_base: None,
+        capture_date: None,
+        capture_datetime_raw: None,
     };
 
     let mut exif_ifd_offset: Option<u32> = None;
+    let mut raw_date_time: Option<String> = None;
+    let mut raw_date_time_original: Option<String> = None;
+    let mut raw_create_date: Option<String> = None;
 
     for entry in &ifd0_entries {
         match entry.tag {
@@ -57,6 +95,13 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                 if let Some(model) = reader.entry_ascii(entry) {
                     if !model.is_empty() {
                         summary.camera_model = Some(model);
+                    }
+                }
+            }
+            TAG_DATE_TIME => {
+                if let Some(dt) = reader.entry_ascii(entry) {
+                    if !dt.is_empty() {
+                        raw_date_time = Some(dt);
                     }
                 }
             }
@@ -81,6 +126,20 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
 
         for entry in &exif_entries {
             match entry.tag {
+                TAG_DATE_TIME_ORIGINAL => {
+                    if let Some(dt) = reader.entry_ascii(entry) {
+                        if !dt.is_empty() {
+                            raw_date_time_original = Some(dt);
+                        }
+                    }
+                }
+                TAG_CREATE_DATE => {
+                    if let Some(dt) = reader.entry_ascii(entry) {
+                        if !dt.is_empty() {
+                            raw_create_date = Some(dt);
+                        }
+                    }
+                }
                 TAG_EXPOSURE_TIME => {
                     if let Some((num, den)) = reader.entry_rational(entry) {
                         if den != 0 {
@@ -136,6 +195,22 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
 
         summary.color_space = mn_color_space.or(exif_color_space).unwrap_or(ColorSpace::Srgb);
     }
+
+    let date_candidates = [raw_date_time_original, raw_create_date, raw_date_time];
+    let mut chosen_raw: Option<String> = None;
+    let mut chosen_date: Option<String> = None;
+    for raw in date_candidates.iter().flatten() {
+        if let Some(parsed) = parse_exif_date(raw) {
+            chosen_raw = Some(raw.clone());
+            chosen_date = Some(parsed);
+            break;
+        }
+    }
+    if chosen_raw.is_none() {
+        chosen_raw = date_candidates.into_iter().flatten().next();
+    }
+    summary.capture_date = chosen_date;
+    summary.capture_datetime_raw = chosen_raw;
 
     if let Some(raw) = af_raw {
         summary.focus_result = if raw.contrast_detect {
@@ -206,7 +281,8 @@ mod tests {
     use crate::meta::nikon::{AfAreaMode, AfBox};
     use crate::meta::preview::extract_largest_jpeg;
     use crate::meta::test_util::{
-        build_af_info2_v0400, build_synthetic_nef, build_synthetic_nef_with_model,
+        build_af_info2_v0400, build_ifd, build_synthetic_nef, build_synthetic_nef_with_model,
+        u16_bytes, u32_bytes, RawIfdEntry,
     };
 
     #[test]
@@ -394,6 +470,125 @@ mod tests {
         assert_eq!(meta.focus_result, FocusResult::Focus);
         assert_eq!(meta.af_box, None);
         assert!(meta.af_regions.is_empty());
+    }
+
+    #[test]
+    fn test_parse_exif_date() {
+        assert_eq!(
+            parse_exif_date("2024:05:18 14:32:09"),
+            Some("2024-05-18".to_string())
+        );
+        assert_eq!(
+            parse_exif_date(" 2024:12:31 "),
+            Some("2024-12-31".to_string())
+        );
+        assert_eq!(parse_exif_date("1900:01:01 00:00:00"), Some("1900-01-01".to_string()));
+        assert_eq!(parse_exif_date("2100:12:31 23:59:59"), Some("2100-12-31".to_string()));
+
+        assert_eq!(parse_exif_date("0000:00:00 00:00:00"), None);
+        assert_eq!(parse_exif_date("    :  :     :  :  "), None);
+        assert_eq!(parse_exif_date("1899:12:31 23:59:59"), None);
+        assert_eq!(parse_exif_date("2101:01:01 00:00:00"), None);
+        assert_eq!(parse_exif_date("2024:00:10 12:00:00"), None);
+        assert_eq!(parse_exif_date("2024:13:10 12:00:00"), None);
+        assert_eq!(parse_exif_date("2024:05:00 12:00:00"), None);
+        assert_eq!(parse_exif_date("2024:05:32 12:00:00"), None);
+        assert_eq!(parse_exif_date("2024-05-18 12:00:00"), None);
+        assert_eq!(parse_exif_date("2024:05:180"), None);
+        assert_eq!(parse_exif_date(""), None);
+    }
+
+    #[test]
+    fn test_exif_capture_date_priority_and_fallback() {
+        let ascii_entry = |tag: u16, val: &[u8]| RawIfdEntry {
+            tag,
+            field_type: 2,
+            count: val.len() as u32,
+            inline_or_data: val.to_vec(),
+        };
+        let build_with_dates =
+            |ifd0_dt: Option<&[u8]>, orig_dt: Option<&[u8]>, create_dt: Option<&[u8]>| -> Vec<u8> {
+                let mut nef = Vec::new();
+                nef.extend_from_slice(b"II");
+                nef.extend_from_slice(&u16_bytes(0x002A, true));
+                let ifd0_ptr = nef.len();
+                nef.extend_from_slice(&[0u8; 4]);
+
+                let mut exif_entries = Vec::new();
+                if let Some(v) = orig_dt {
+                    exif_entries.push(ascii_entry(TAG_DATE_TIME_ORIGINAL, v));
+                }
+                if let Some(v) = create_dt {
+                    exif_entries.push(ascii_entry(TAG_CREATE_DATE, v));
+                }
+                let exif_off = build_ifd(&mut nef, &exif_entries, 0, true, 0);
+
+                let mut ifd0_entries = Vec::new();
+                if let Some(v) = ifd0_dt {
+                    ifd0_entries.push(ascii_entry(TAG_DATE_TIME, v));
+                }
+                ifd0_entries.push(RawIfdEntry {
+                    tag: TAG_EXIF_IFD,
+                    field_type: 4,
+                    count: 1,
+                    inline_or_data: u32_bytes(exif_off, true),
+                });
+                let ifd0_off = build_ifd(&mut nef, &ifd0_entries, 0, true, 0);
+                nef[ifd0_ptr..ifd0_ptr + 4].copy_from_slice(&u32_bytes(ifd0_off, true));
+                nef
+            };
+
+        // 1. DateTimeOriginal takes highest priority
+        let nef_all = build_with_dates(
+            Some(b"2024:01:03 10:00:00\0"),
+            Some(b"2024:01:01 08:00:00\0"),
+            Some(b"2024:01:02 09:00:00\0"),
+        );
+        let meta_all = parse_nikon_metadata(&nef_all).expect("valid NEF with all 3 date tags");
+        assert_eq!(meta_all.capture_date.as_deref(), Some("2024-01-01"));
+        assert_eq!(
+            meta_all.capture_datetime_raw.as_deref(),
+            Some("2024:01:01 08:00:00")
+        );
+
+        // 2. Falls back to CreateDate when DateTimeOriginal is absent
+        let nef_create = build_with_dates(
+            Some(b"2024:01:03 10:00:00\0"),
+            None,
+            Some(b"2024:01:02 09:00:00\0"),
+        );
+        let meta_create = parse_nikon_metadata(&nef_create).expect("valid NEF with CreateDate");
+        assert_eq!(meta_create.capture_date.as_deref(), Some("2024-01-02"));
+        assert_eq!(
+            meta_create.capture_datetime_raw.as_deref(),
+            Some("2024:01:02 09:00:00")
+        );
+
+        // 3. Falls back to IFD0 DateTime when EXIF IFD date tags are absent
+        let nef_ifd0 = build_with_dates(Some(b"2024:01:03 10:00:00\0"), None, None);
+        let meta_ifd0 = parse_nikon_metadata(&nef_ifd0).expect("valid NEF with DateTime");
+        assert_eq!(meta_ifd0.capture_date.as_deref(), Some("2024-01-03"));
+        assert_eq!(
+            meta_ifd0.capture_datetime_raw.as_deref(),
+            Some("2024:01:03 10:00:00")
+        );
+
+        // 4. Invalid DateTimeOriginal falls back to valid CreateDate
+        let nef_invalid_orig = build_with_dates(
+            Some(b"2024:01:03 10:00:00\0"),
+            Some(b"0000:00:00 00:00:00\0"),
+            Some(b"2024:01:02 09:00:00\0"),
+        );
+        let meta_invalid_orig =
+            parse_nikon_metadata(&nef_invalid_orig).expect("valid NEF with invalid DateTimeOriginal");
+        assert_eq!(
+            meta_invalid_orig.capture_date.as_deref(),
+            Some("2024-01-02")
+        );
+        assert_eq!(
+            meta_invalid_orig.capture_datetime_raw.as_deref(),
+            Some("2024:01:02 09:00:00")
+        );
     }
 
     #[test]
