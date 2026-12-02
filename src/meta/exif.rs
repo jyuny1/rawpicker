@@ -138,14 +138,19 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
     }
 
     if let Some(raw) = af_raw {
-        if let Some(ab) = raw.exact_box {
-            summary.af_box = Some(ab);
-            summary.focus_result = match raw.contrast_detect_in_focus {
+        summary.focus_result = if raw.contrast_detect {
+            match raw.contrast_detect_in_focus {
                 0 => FocusResult::OutOfFocus,
                 1 => FocusResult::Focus,
                 other => FocusResult::Unknown(other),
-            };
-            summary.af_regions.clear();
+            }
+        } else {
+            FocusResult::NotRecorded
+        };
+
+        summary.af_regions.clear();
+        if let Some(ab) = raw.exact_box {
+            summary.af_box = Some(ab);
             if let Some(rect) = af_box_to_norm(&ab) {
                 summary.af_regions.push(AfRegion {
                     rect,
@@ -156,12 +161,7 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
             }
         } else {
             summary.af_box = None;
-            summary.af_regions.clear();
-            if !raw.contrast_detect {
-                summary.focus_result = FocusResult::NotRecorded;
-            }
             if raw.phase_detect == 1 {
-                summary.focus_result = FocusResult::NotRecorded;
                 if let Some(grid) = summary.camera_model.as_deref().and_then(grid_for_model) {
                     let mut primary_label: Option<&'static str> = None;
                     if raw.primary_point != 0 {
@@ -367,6 +367,33 @@ mod tests {
         assert!(meta_d3000.af_regions.is_empty());
         assert_eq!(meta_d3000.af_box, None);
         assert_eq!(meta_d3000.focus_result, FocusResult::NotRecorded);
+    }
+
+    #[test]
+    fn test_v0100_contrast_detect_without_box() {
+        let thumb_jpeg = vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9];
+        let full_jpeg = vec![0xFF, 0xD8, 0x33, 0x44, 0x55, 0xFF, 0xD9];
+
+        let mut cd_no_box = [0u8; 30];
+        cd_no_box[0..4].copy_from_slice(b"0100");
+        cd_no_box[0x04] = 1; // ContrastDetectAF = 1
+        cd_no_box[0x05] = 1; // Contrast-detect (normal area)
+        cd_no_box[0x06] = 0; // PhaseDetectAF = 0
+        cd_no_box[0x1C] = 1; // ContrastDetectAFInFocus = 1
+
+        let nef = build_synthetic_nef_with_model(
+            false,
+            false,
+            b"AF-S  ",
+            &cd_no_box,
+            &thumb_jpeg,
+            &full_jpeg,
+            Some(b"NIKON D300S\0"),
+        );
+        let meta = parse_nikon_metadata(&nef).expect("valid contrast-detect v0100 NEF");
+        assert_eq!(meta.focus_result, FocusResult::Focus);
+        assert_eq!(meta.af_box, None);
+        assert!(meta.af_regions.is_empty());
     }
 
     #[test]
