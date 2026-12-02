@@ -1,12 +1,16 @@
 //! Nikon Type-3 MakerNote parser and metadata summary types.
 
+pub mod af_grids;
 pub mod afinfo2;
 
+pub use af_grids::{grid_for_model, point51_label, point51_rect, AfGridId};
 pub use afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 
 use crate::color::ColorSpace;
+use crate::meta::frame::af_box_to_norm;
+use crate::meta::model::{AfPrecision, AfRegion, AfRegionRole};
 use crate::meta::tiff::TiffReader;
-use afinfo2::parse_af_info2_v0400;
+use afinfo2::{parse_af_info2_v0100, parse_af_info2_v0400, NikonAfRaw};
 
 pub(crate) const TAG_MN_FOCUS_MODE: u16 = 0x0007;
 pub(crate) const TAG_MN_COLOR_SPACE: u16 = 0x001E;
@@ -25,6 +29,7 @@ pub enum FocusMode {
 pub enum FocusResult {
     Focus,
     OutOfFocus,
+    NotRecorded,
     Unknown(u8),
 }
 
@@ -40,9 +45,12 @@ pub struct AfBox {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NikonExifSummary {
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
     pub focus_mode: FocusMode,
     pub af_area_mode: Option<AfAreaMode>,
     pub af_box: Option<AfBox>,
+    pub af_regions: Vec<AfRegion>,
     pub focus_result: FocusResult,
     pub orientation: u16,
     pub f_number: Option<f64>,
@@ -84,23 +92,30 @@ fn parse_picture_control_field(slice: &[u8]) -> Option<String> {
 pub(crate) fn parse_nikon_makernote(
     maker_bytes: &[u8],
     summary: &mut NikonExifSummary,
-) -> Option<ColorSpace> {
+) -> (Option<ColorSpace>, Option<NikonAfRaw>) {
     // Nikon Type-3 MakerNote:
     // 6 bytes "Nikon\0" + 2-byte version + 2-byte zero pad + embedded TIFF header.
     if maker_bytes.len() < 18 {
-        return None;
+        return (None, None);
     }
     if maker_bytes.get(0..6) != Some(b"Nikon\0".as_slice()) {
-        return None;
+        return (None, None);
     }
     if maker_bytes.get(8..10) != Some([0u8, 0u8].as_slice()) {
-        return None;
+        return (None, None);
     }
-    let tiff_slice = maker_bytes.get(10..)?;
-    let mn_reader = TiffReader::parse(tiff_slice).ok()?;
-    let (entries, _) = mn_reader.read_ifd(mn_reader.ifd0_offset).ok()?;
+    let Some(tiff_slice) = maker_bytes.get(10..) else {
+        return (None, None);
+    };
+    let Ok(mn_reader) = TiffReader::parse(tiff_slice) else {
+        return (None, None);
+    };
+    let Ok((entries, _)) = mn_reader.read_ifd(mn_reader.ifd0_offset) else {
+        return (None, None);
+    };
 
     let mut mn_color_space = None;
+    let mut af_raw = None;
 
     for entry in &entries {
         match entry.tag {
@@ -132,12 +147,36 @@ pub(crate) fn parse_nikon_makernote(
             }
             TAG_MN_AF_INFO_2 => {
                 if let Some(af_bytes) = mn_reader.entry_bytes(entry) {
-                    if let Some((area_mode, af_box, focus_res)) =
-                        parse_af_info2_v0400(af_bytes, mn_reader.endian)
-                    {
-                        summary.af_area_mode = area_mode;
-                        summary.af_box = af_box;
-                        summary.focus_result = focus_res;
+                    match af_bytes.get(0..4) {
+                        Some(b"0400") => {
+                            if let Some((area_mode, af_box, focus_res)) =
+                                parse_af_info2_v0400(af_bytes, mn_reader.endian)
+                            {
+                                summary.af_area_mode = area_mode;
+                                summary.af_box = af_box;
+                                summary.focus_result = focus_res;
+                                summary.af_regions.clear();
+                                if let Some(ab) = af_box {
+                                    if let Some(rect) = af_box_to_norm(&ab) {
+                                        summary.af_regions.push(AfRegion {
+                                            rect,
+                                            role: AfRegionRole::Selected,
+                                            precision: AfPrecision::Exact,
+                                            label: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Some(b"0100") => {
+                            if let Some((area_mode, raw)) =
+                                parse_af_info2_v0100(af_bytes, mn_reader.endian)
+                            {
+                                summary.af_area_mode = area_mode;
+                                af_raw = Some(raw);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -145,7 +184,7 @@ pub(crate) fn parse_nikon_makernote(
         }
     }
 
-    mn_color_space
+    (mn_color_space, af_raw)
 }
 
 pub(crate) fn parse_nikon_makernote_color_space(maker_bytes: &[u8]) -> Option<ColorSpace> {
@@ -392,9 +431,12 @@ mod tests {
             short_base,
         );
         let mut summary = NikonExifSummary {
+            camera_make: None,
+            camera_model: None,
             focus_mode: FocusMode::Unknown(String::new()),
             af_area_mode: None,
             af_box: None,
+            af_regions: Vec::new(),
             focus_result: FocusResult::Unknown(0xFF),
             orientation: 1,
             f_number: None,

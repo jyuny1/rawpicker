@@ -207,6 +207,82 @@ pub fn area_mode_legacy(code: u8, contrast_detect_af: bool) -> AfAreaMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NikonAfRaw {
+    pub(crate) contrast_detect: bool,
+    pub(crate) phase_detect: u8,
+    pub(crate) primary_point: u8,
+    pub(crate) used_points: Vec<u8>,
+    pub(crate) exact_box: Option<AfBox>,
+    pub(crate) contrast_detect_in_focus: u8,
+}
+
+pub(crate) fn parse_af_info2_v0100(
+    af_bytes: &[u8],
+    endian: Endian,
+) -> Option<(Option<AfAreaMode>, NikonAfRaw)> {
+    if af_bytes.len() < 0x1D {
+        return None;
+    }
+    if af_bytes.get(0..4)? != b"0100" {
+        return None;
+    }
+
+    let contrast_detect = *af_bytes.get(0x04)? != 0;
+    let area_code = *af_bytes.get(0x05)?;
+    let af_area_mode = Some(area_mode_legacy(area_code, contrast_detect));
+    let phase_detect = *af_bytes.get(0x06)?;
+    let primary_point = *af_bytes.get(0x07)?;
+
+    let mut used_points = Vec::new();
+    if phase_detect == 1 {
+        let mask = af_bytes.get(0x08..0x0F)?;
+        for (i, &byte) in mask.iter().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            for j in 0..8usize {
+                if (byte & (1 << j)) != 0 {
+                    used_points.push((i * 8 + j + 1) as u8);
+                }
+            }
+        }
+    }
+
+    let af_image_w = u32::from(endian.read_u16(af_bytes.get(0x10..0x12)?)?);
+    let af_image_h = u32::from(endian.read_u16(af_bytes.get(0x12..0x14)?)?);
+    let x = u32::from(endian.read_u16(af_bytes.get(0x14..0x16)?)?);
+    let y = u32::from(endian.read_u16(af_bytes.get(0x16..0x18)?)?);
+    let w = u32::from(endian.read_u16(af_bytes.get(0x18..0x1A)?)?);
+    let h = u32::from(endian.read_u16(af_bytes.get(0x1A..0x1C)?)?);
+    let contrast_detect_in_focus = *af_bytes.get(0x1C)?;
+
+    let exact_box = if contrast_detect && af_image_w > 0 && af_image_h > 0 && w > 0 && h > 0 {
+        Some(AfBox {
+            x,
+            y,
+            w,
+            h,
+            af_image_w,
+            af_image_h,
+        })
+    } else {
+        None
+    };
+
+    Some((
+        af_area_mode,
+        NikonAfRaw {
+            contrast_detect,
+            phase_detect,
+            primary_point,
+            used_points,
+            exact_box,
+            contrast_detect_in_focus,
+        },
+    ))
+}
+
 pub(crate) fn parse_af_info2_v0400(
     af_bytes: &[u8],
     endian: Endian,
@@ -431,5 +507,36 @@ mod tests {
             "Face Priority (41 points)"
         );
         assert_eq!(AfAreaMode::Unknown(250).to_string(), "Unknown (250)");
+    }
+
+    #[test]
+    fn test_parse_af_info2_v0100_blobs() {
+        let dsc_3485: [u8; 30] = [
+            0x30, 0x31, 0x30, 0x30, 0x00, 0x06, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let (mode, raw) = parse_af_info2_v0100(&dsc_3485, Endian::Big).expect("DSC_3485");
+        assert_eq!(mode, Some(AfAreaMode::DynamicPoints(51)));
+        assert!(!raw.contrast_detect);
+        assert_eq!(raw.phase_detect, 1);
+        assert_eq!(raw.primary_point, 1);
+        assert_eq!(raw.used_points, vec![1]);
+        assert_eq!(raw.exact_box, None);
+
+        let dsc_3504: [u8; 30] = [
+            0x30, 0x31, 0x30, 0x30, 0x00, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let (mode2, raw2) = parse_af_info2_v0100(&dsc_3504, Endian::Big).expect("DSC_3504");
+        assert_eq!(mode2, Some(AfAreaMode::DynamicPoints(51)));
+        assert_eq!(raw2.primary_point, 1);
+        assert!(raw2.used_points.is_empty());
+
+        let mut v0101 = dsc_3485;
+        v0101[3] = b'1';
+        assert_eq!(parse_af_info2_v0100(&v0101, Endian::Big), None);
+        assert_eq!(parse_af_info2_v0100(&dsc_3485[..28], Endian::Big), None);
     }
 }

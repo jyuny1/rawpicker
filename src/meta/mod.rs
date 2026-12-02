@@ -9,11 +9,16 @@
 //!   (`b"0400"`, legacy `0100`/`0101`, etc.) rather than by camera model.
 
 pub mod exif;
+pub mod frame;
+pub mod model;
 pub mod nikon;
 pub mod preview;
 pub mod tiff;
 
 pub use exif::parse_nikon_metadata;
+pub use frame::{af_box_to_norm, norm_to_pixels};
+pub use model::{AfPrecision, AfRegion, AfRegionRole, NormRect};
+pub use nikon::af_grids::{grid_for_model, point51_label, point51_rect, AfGridId};
 pub use nikon::afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 pub use nikon::{AfBox, FocusMode, FocusResult, NikonExifSummary};
 pub use preview::{
@@ -24,7 +29,8 @@ pub use preview::{
 #[cfg(test)]
 pub(crate) mod test_util {
     use crate::meta::exif::{
-        TAG_EXPOSURE_TIME, TAG_FOCAL_LENGTH, TAG_F_NUMBER, TAG_ISO, TAG_LENS_MODEL, TAG_MAKER_NOTE,
+        TAG_EXPOSURE_TIME, TAG_FOCAL_LENGTH, TAG_F_NUMBER, TAG_ISO, TAG_LENS_MODEL,
+        TAG_MAKER_NOTE, TAG_MODEL,
     };
     use crate::meta::nikon::{TAG_MN_AF_INFO_2, TAG_MN_FOCUS_MODE};
     use crate::meta::tiff::{
@@ -182,6 +188,18 @@ pub(crate) mod test_util {
         thumb_jpeg: &[u8],
         full_jpeg: &[u8],
     ) -> Vec<u8> {
+        build_synthetic_nef_with_model(le, mn_le, focus_mode, af_info2, thumb_jpeg, full_jpeg, None)
+    }
+
+    pub(crate) fn build_synthetic_nef_with_model(
+        le: bool,
+        mn_le: bool,
+        focus_mode: &[u8],
+        af_info2: &[u8],
+        thumb_jpeg: &[u8],
+        full_jpeg: &[u8],
+        camera_model: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut nef = Vec::new();
         nef.extend_from_slice(if le { b"II" } else { b"MM" });
         nef.extend_from_slice(&u16_bytes(0x002A, le));
@@ -287,32 +305,35 @@ pub(crate) mod test_util {
         let mut subifd_ptrs = u32_bytes(subifd1_off, le);
         subifd_ptrs.extend_from_slice(&u32_bytes(subifd2_off, le));
 
-        let ifd0_off = build_ifd(
-            &mut nef,
-            &[
-                RawIfdEntry {
-                    tag: TAG_ORIENTATION,
-                    field_type: 3,
-                    count: 1,
-                    inline_or_data: u16_bytes(1, le),
-                },
-                RawIfdEntry {
-                    tag: TAG_SUB_IFDS,
-                    field_type: 4,
-                    count: 2,
-                    inline_or_data: subifd_ptrs,
-                },
-                RawIfdEntry {
-                    tag: TAG_EXIF_IFD,
-                    field_type: 4,
-                    count: 1,
-                    inline_or_data: u32_bytes(exif_ifd_off, le),
-                },
-            ],
-            0,
-            le,
-            0,
-        );
+        let mut ifd0_entries = vec![
+            RawIfdEntry {
+                tag: TAG_ORIENTATION,
+                field_type: 3,
+                count: 1,
+                inline_or_data: u16_bytes(1, le),
+            },
+            RawIfdEntry {
+                tag: TAG_SUB_IFDS,
+                field_type: 4,
+                count: 2,
+                inline_or_data: subifd_ptrs,
+            },
+            RawIfdEntry {
+                tag: TAG_EXIF_IFD,
+                field_type: 4,
+                count: 1,
+                inline_or_data: u32_bytes(exif_ifd_off, le),
+            },
+        ];
+        if let Some(model_bytes) = camera_model {
+            ifd0_entries.push(RawIfdEntry {
+                tag: TAG_MODEL,
+                field_type: 2,
+                count: model_bytes.len() as u32,
+                inline_or_data: model_bytes.to_vec(),
+            });
+        }
+        let ifd0_off = build_ifd(&mut nef, &ifd0_entries, 0, le, 0);
 
         nef[ifd0_off_pos..ifd0_off_pos + 4].copy_from_slice(&u32_bytes(ifd0_off, le));
         nef

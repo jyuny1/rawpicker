@@ -25,7 +25,10 @@ use rawpicker::focus::{
 };
 use rawpicker::focus_gpu::{FocusGpuEngine, RawDevelopOutput, RawDevelopParams};
 use rawpicker::nef_writer::{self, NefExportReport};
-use rawpicker::nikon_af::{self, AfAreaMode, FocusMode, FocusResult, NikonExifSummary};
+use rawpicker::meta::{
+    self, frame as meta_frame, AfAreaMode, AfPrecision, AfRegion, AfRegionRole, FocusMode,
+    FocusResult, NikonExifSummary,
+};
 
 const LRU_CAPACITY: usize = 6;
 const LOUPE_SIZE: usize = 512;
@@ -1794,6 +1797,11 @@ impl RawPickerApp {
                     egui::Color32::from_rgb(55, 22, 16),
                     egui::Color32::from_rgb(255, 95, 60),
                 ),
+                FocusResult::NotRecorded => (
+                    "Cam: n/a",
+                    egui::Color32::from_gray(42),
+                    egui::Color32::from_gray(175),
+                ),
                 FocusResult::Unknown(_) => (
                     "Cam: Unknown",
                     egui::Color32::from_rgb(48, 42, 14),
@@ -2077,13 +2085,22 @@ impl RawPickerApp {
             }
         }
 
-        // Nikon Z8 AF overlay (or MF badge)
+        // Nikon AF overlay (or MF badge)
         if photo.exif.focus_mode == FocusMode::Manual {
             draw_mf_badge(&painter, viewport_rect);
         } else if self.show_af_box {
-            if let Some(af_norm) = af_box_rect_norm(photo) {
-                let af_screen = norm_rect_to_screen(af_norm, img_rect);
-                draw_af_box_overlay(&painter, viewport_rect, af_screen, &photo.exif);
+            if photo
+                .exif
+                .af_regions
+                .iter()
+                .any(|r| r.precision == AfPrecision::Exact)
+            {
+                if let Some(af_norm) = af_box_rect_norm(photo) {
+                    let af_screen = norm_rect_to_screen(af_norm, img_rect);
+                    draw_af_box_overlay(&painter, viewport_rect, af_screen, &photo.exif);
+                }
+            } else if !photo.exif.af_regions.is_empty() {
+                draw_af_grid_overlay(&painter, viewport_rect, img_rect, photo);
             }
         }
 
@@ -2339,7 +2356,7 @@ fn focus_result_color(result: FocusResult) -> egui::Color32 {
     match result {
         FocusResult::Focus => egui::Color32::from_rgb(0, 230, 140),
         FocusResult::OutOfFocus => egui::Color32::from_rgb(255, 95, 60),
-        FocusResult::Unknown(_) => egui::Color32::from_rgb(255, 220, 60),
+        FocusResult::NotRecorded | FocusResult::Unknown(_) => egui::Color32::from_rgb(255, 220, 60),
     }
 }
 
@@ -2554,6 +2571,7 @@ fn draw_af_box_overlay(
     let res_text = match exif.focus_result {
         FocusResult::Focus => "Focus",
         FocusResult::OutOfFocus => "OOF",
+        FocusResult::NotRecorded => "n/a",
         FocusResult::Unknown(_) => "?",
     };
     let label = format!("{mode_text} | {res_text}");
@@ -2573,6 +2591,77 @@ fn draw_af_box_overlay(
         color,
         egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
     );
+}
+
+fn draw_af_grid_overlay(
+    painter: &egui::Painter,
+    viewport_rect: egui::Rect,
+    img_rect: egui::Rect,
+    photo: &CachedPhoto,
+) {
+    let color = focus_result_color(photo.exif.focus_result);
+    let orig_w = photo.orig_w.max(1) as f32;
+    let orig_h = photo.orig_h.max(1) as f32;
+    let ow = photo.oriented_w.max(1) as f32;
+    let oh = photo.oriented_h.max(1) as f32;
+
+    for region in photo
+        .exif
+        .af_regions
+        .iter()
+        .filter(|r| r.role != AfRegionRole::Primary)
+    {
+        let norm_rect = af_region_rect_norm(region, photo.exif.orientation, orig_w, orig_h, ow, oh);
+        let screen_rect = norm_rect_to_screen(norm_rect, img_rect);
+        painter.rect_stroke(
+            screen_rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.5_f32, color.gamma_multiply(0.45)),
+            egui::StrokeKind::Middle,
+        );
+    }
+
+    for region in photo
+        .exif
+        .af_regions
+        .iter()
+        .filter(|r| r.role == AfRegionRole::Primary)
+    {
+        let norm_rect = af_region_rect_norm(region, photo.exif.orientation, orig_w, orig_h, ow, oh);
+        let screen_rect = norm_rect_to_screen(norm_rect, img_rect);
+        painter.rect_stroke(
+            screen_rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(2.0_f32, color),
+            egui::StrokeKind::Middle,
+        );
+
+        let pt_label = region.label.as_deref().unwrap_or("AF");
+        let mode_text = format_focus_mode(&photo.exif);
+        let label = format!("{mode_text} | {pt_label} (\u{2248} approx)");
+
+        let place_below = screen_rect.top() - viewport_rect.top() < 28.0;
+        let (pos, anchor) = if place_below {
+            (
+                egui::pos2(screen_rect.left(), screen_rect.bottom() + 6.0),
+                egui::Align2::LEFT_TOP,
+            )
+        } else {
+            (
+                egui::pos2(screen_rect.left(), screen_rect.top() - 6.0),
+                egui::Align2::LEFT_BOTTOM,
+            )
+        };
+        draw_text_pill(
+            painter,
+            pos,
+            anchor,
+            &label,
+            egui::Color32::from_rgba_unmultiplied(12, 14, 18, 205),
+            color,
+            egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
+        );
+    }
 }
 
 fn draw_heatmap_overlay(
@@ -2661,33 +2750,51 @@ fn norm_rect_to_screen(norm_rect: egui::Rect, target_rect: egui::Rect) -> egui::
     egui::Rect::from_min_max(min, max)
 }
 
+fn primary_or_selected_af_region(exif: &NikonExifSummary) -> Option<&AfRegion> {
+    exif.af_regions
+        .iter()
+        .find(|r| r.role == AfRegionRole::Primary)
+        .or_else(|| exif.af_regions.iter().find(|r| r.role == AfRegionRole::Selected))
+        .or_else(|| exif.af_regions.first())
+}
+
+fn af_region_rect_norm(
+    region: &AfRegion,
+    orientation: u16,
+    orig_w: f32,
+    orig_h: f32,
+    oriented_w: f32,
+    oriented_h: f32,
+) -> egui::Rect {
+    let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(&region.rect, orig_w, orig_h);
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let w = (x1 - x0).max(4.0);
+    let h = (y1 - y0).max(4.0);
+    let orig_rect = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(w, h));
+    let oriented = orient_rect(orientation, orig_w, orig_h, orig_rect);
+    egui::Rect::from_min_max(
+        egui::pos2(oriented.min.x / oriented_w, oriented.min.y / oriented_h),
+        egui::pos2(oriented.max.x / oriented_w, oriented.max.y / oriented_h),
+    )
+}
+
 fn af_box_rect_norm(photo: &CachedPhoto) -> Option<egui::Rect> {
     if photo.exif.focus_mode == FocusMode::Manual {
         return None;
     }
-    let ab = photo.exif.af_box?;
+    let region = primary_or_selected_af_region(&photo.exif)?;
     let orig_w = photo.orig_w.max(1) as f32;
     let orig_h = photo.orig_h.max(1) as f32;
-    let sx = if ab.af_image_w > 0 {
-        orig_w / ab.af_image_w as f32
-    } else {
-        1.0
-    };
-    let sy = if ab.af_image_h > 0 {
-        orig_h / ab.af_image_h as f32
-    } else {
-        1.0
-    };
-    let orig_rect = egui::Rect::from_center_size(
-        egui::pos2(ab.x as f32 * sx, ab.y as f32 * sy),
-        egui::vec2((ab.w as f32 * sx).max(4.0), (ab.h as f32 * sy).max(4.0)),
-    );
-    let oriented = orient_rect(photo.exif.orientation, orig_w, orig_h, orig_rect);
     let ow = photo.oriented_w.max(1) as f32;
     let oh = photo.oriented_h.max(1) as f32;
-    Some(egui::Rect::from_min_max(
-        egui::pos2(oriented.min.x / ow, oriented.min.y / oh),
-        egui::pos2(oriented.max.x / ow, oriented.max.y / oh),
+    Some(af_region_rect_norm(
+        region,
+        photo.exif.orientation,
+        orig_w,
+        orig_h,
+        ow,
+        oh,
     ))
 }
 
@@ -3080,7 +3187,7 @@ fn thumb_worker_loop(
 }
 
 fn build_thumbnail_source(path: &Path) -> Option<ThumbSource> {
-    let (jpg_bytes, orientation, color_space) = nikon_af::extract_thumbnail_jpeg_from_file(path)?;
+    let (jpg_bytes, orientation, color_space) = meta::extract_thumbnail_jpeg_from_file(path)?;
     let (mut w, mut h, mut rgb) = decode_jpeg_to_rgb(&jpg_bytes).ok()?;
     if w == 0 || h == 0 {
         return None;
@@ -3136,7 +3243,7 @@ fn decode_and_send_embedded_jpeg(
     egui_ctx: &egui::Context,
 ) -> bool {
     let t_s1 = Instant::now();
-    let Some(jpg_bytes) = nikon_af::extract_largest_jpeg(bytes) else {
+    let Some(jpg_bytes) = meta::extract_largest_jpeg(bytes) else {
         let _ = evt_tx.send(WorkerEvent::PreviewError {
             job_id,
             path: path.to_path_buf(),
@@ -3280,7 +3387,7 @@ fn worker_loop(
                     }
                 };
 
-                let exif = match nikon_af::parse_nikon_metadata(&bytes) {
+                let exif = match meta::parse_nikon_metadata(&bytes) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = evt_tx.send(WorkerEvent::PreviewError {
@@ -3524,7 +3631,7 @@ fn worker_loop(
                         continue;
                     }
                 };
-                let exif = match nikon_af::parse_nikon_metadata(&bytes) {
+                let exif = match meta::parse_nikon_metadata(&bytes) {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = evt_tx.send(WorkerEvent::PreviewError {
@@ -3954,6 +4061,20 @@ fn build_loupe_rgba(
                     egui::vec2(aw, ah),
                 )),
             )
+        } else if let Some(region) = primary_or_selected_af_region(exif) {
+            let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(&region.rect, w as f32, h as f32);
+            let acx = (x0 + x1) * 0.5;
+            let acy = (y0 + y1) * 0.5;
+            let aw = (x1 - x0).max(4.0);
+            let ah = (y1 - y0).max(4.0);
+            (
+                acx.round().clamp(0.0, (w - 1) as f32) as usize,
+                acy.round().clamp(0.0, (h - 1) as f32) as usize,
+                Some(egui::Rect::from_center_size(
+                    egui::pos2(acx, acy),
+                    egui::vec2(aw, ah),
+                )),
+            )
         } else {
             (w / 2, h / 2, None)
         }
@@ -4047,6 +4168,20 @@ fn build_raw_loupe_image_and_rect(
                     egui::vec2(aw, ah),
                 )),
             )
+        } else if let Some(region) = primary_or_selected_af_region(exif) {
+            let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(&region.rect, w as f32, h as f32);
+            let acx = (x0 + x1) * 0.5;
+            let acy = (y0 + y1) * 0.5;
+            let aw = (x1 - x0).max(2.0);
+            let ah = (y1 - y0).max(2.0);
+            (
+                acx.round().clamp(0.0, (w - 1) as f32) as usize,
+                acy.round().clamp(0.0, (h - 1) as f32) as usize,
+                Some(egui::Rect::from_center_size(
+                    egui::pos2(acx, acy),
+                    egui::vec2(aw, ah),
+                )),
+            )
         } else {
             (w / 2, h / 2, None)
         }
@@ -4104,7 +4239,7 @@ fn upload_path_to_gpu_for_develop(
     black_level_fix_enabled: bool,
 ) -> Result<NikonExifSummary, String> {
     let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
-    let exif = nikon_af::parse_nikon_metadata(&bytes)?;
+    let exif = meta::parse_nikon_metadata(&bytes)?;
     let rawfile = RawSource::new_from_slice(&bytes);
     let decoder =
         rawler::get_decoder(&rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
