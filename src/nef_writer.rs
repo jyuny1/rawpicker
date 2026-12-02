@@ -967,17 +967,16 @@ fn parse_nef_lossless_info(orig_nef_bytes: &[u8]) -> Result<ParsedNefInfo, Strin
 
 // ─── Public Export & Verification API ────────────────────────────────────────
 
-/// Decode a Nikon Lossless NEF, run the Z8/Z9 black-level `-1` LSB fix,
-/// re-encode, bit-exact verify in memory, and return the patched NEF bytes.
-///
-/// Returns `Ok((None, fix_result, orig_strip_bytes, orig_strip_bytes))` when
-/// `!fix_result.applied && !force_export_if_clean`.
-pub fn build_fixed_nef_bytes(
-    orig_nef_bytes: &[u8],
-    black_level: u16,
-    force_export_if_clean: bool,
-) -> Result<(Option<Vec<u8>>, BlackLevelFixResult, usize, usize), String> {
-    let info = parse_nef_lossless_info(orig_nef_bytes)?;
+/// Raw sensor dimensions and bit depth of a validated Nikon Lossless NEF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NefRawSpec {
+    pub width: usize,
+    pub height: usize,
+    pub bps: u32,
+}
+
+fn validate_nef_lossless_info(nef_bytes: &[u8]) -> Result<(ParsedNefInfo, usize), String> {
+    let info = parse_nef_lossless_info(nef_bytes)?;
 
     // Safety check 1: Nikon Lossless Compressed only, never JPEG-XS / HE.
     if info.compression != COMPRESSION_NIKON_LOSSLESS {
@@ -1007,12 +1006,12 @@ pub fn build_fixed_nef_bytes(
 
     // Safety check 3: Raw strip must terminate exactly at EOF so patching StripByteCounts
     // cannot shift or invalidate any downstream TIFF/EXIF/MakerNote/JPEG offset.
-    if info.raw_strip_offset.checked_add(info.raw_strip_length) != Some(orig_nef_bytes.len()) {
+    if info.raw_strip_offset.checked_add(info.raw_strip_length) != Some(nef_bytes.len()) {
         return Err(format!(
             "Unsafe NEF layout: raw strip [{}..{}] does not end at EOF ({})",
             info.raw_strip_offset,
             info.raw_strip_offset.saturating_add(info.raw_strip_length),
-            orig_nef_bytes.len()
+            nef_bytes.len()
         ));
     }
 
@@ -1023,6 +1022,116 @@ pub fn build_fixed_nef_bytes(
     if sbc_end > info.raw_strip_offset {
         return Err("Unsafe NEF layout: StripByteCounts lies inside or after raw strip".into());
     }
+
+    Ok((info, sbc_end))
+}
+
+fn encode_and_patch_nef(
+    template_nef_bytes: &[u8],
+    info: &ParsedNefInfo,
+    sbc_end: usize,
+    new_pixels: &[u16],
+) -> Result<(Vec<u8>, usize), String> {
+    let expected_len = info
+        .width
+        .checked_mul(info.height)
+        .ok_or_else(|| format!("NEF dimensions overflow: {}x{}", info.width, info.height))?;
+    if new_pixels.len() != expected_len {
+        return Err(format!(
+            "pixel count mismatch: {} vs {}x{}",
+            new_pixels.len(),
+            info.width,
+            info.height
+        ));
+    }
+
+    let new_strip = nikon_lossless::encode(
+        new_pixels,
+        info.width,
+        info.height,
+        info.bps,
+        info.huff_select,
+        info.initial_predictors,
+        info.split_row,
+    )?;
+
+    let new_strip_len_u32 = u32::try_from(new_strip.len())
+        .map_err(|_| "Re-encoded NEF raw strip exceeds 4 GiB u32 StripByteCounts limit")?;
+
+    // Mandatory in-memory bit-exact verification.
+    let verify = nikon_lossless::decode(
+        &new_strip,
+        info.width,
+        info.height,
+        info.bps,
+        info.huff_select,
+        info.initial_predictors,
+        info.split_row,
+    )?;
+    if verify.pixels != new_pixels {
+        return Err("re-encoded NEF failed bit-exact verification".into());
+    }
+
+    let prefix = template_nef_bytes
+        .get(..info.raw_strip_offset)
+        .ok_or_else(|| "NEF: prefix slice out of bounds".to_string())?;
+    let total_out_len = prefix
+        .len()
+        .checked_add(new_strip.len())
+        .ok_or_else(|| "NEF: output length overflow".to_string())?;
+
+    let mut out = Vec::with_capacity(total_out_len);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&new_strip);
+
+    let count_bytes = if info.little_endian {
+        new_strip_len_u32.to_le_bytes()
+    } else {
+        new_strip_len_u32.to_be_bytes()
+    };
+    let sbc_slot = out
+        .get_mut(info.strip_byte_counts_pos..sbc_end)
+        .ok_or_else(|| "NEF: StripByteCounts patch slice out of bounds".to_string())?;
+    sbc_slot.copy_from_slice(&count_bytes);
+
+    Ok((out, new_strip.len()))
+}
+
+/// Inspect a Nikon Lossless NEF and return its raw dimensions and bit depth,
+/// enforcing all safety checks (compression 34713, non-JPEG-XS, 12/14-bit,
+/// `split_row == 0`, EOF raw strip).
+pub fn inspect_nef_raw_spec(nef_bytes: &[u8]) -> Result<NefRawSpec, String> {
+    let (info, _) = validate_nef_lossless_info(nef_bytes)?;
+    Ok(NefRawSpec {
+        width: info.width,
+        height: info.height,
+        bps: info.bps,
+    })
+}
+
+/// Replace the raw Bayer pixels of a Nikon Lossless template NEF, encode with
+/// `nikon_lossless::encode`, bit-exact verify via re-decode, and patch
+/// `SubIFD1:StripByteCounts` in file endianness.
+pub fn replace_nef_raw_pixels(
+    template_nef_bytes: &[u8],
+    new_pixels: &[u16],
+) -> Result<Vec<u8>, String> {
+    let (info, sbc_end) = validate_nef_lossless_info(template_nef_bytes)?;
+    let (out, _) = encode_and_patch_nef(template_nef_bytes, &info, sbc_end, new_pixels)?;
+    Ok(out)
+}
+
+/// Decode a Nikon Lossless NEF, run the Z8/Z9 black-level `-1` LSB fix,
+/// re-encode, bit-exact verify in memory, and return the patched NEF bytes.
+///
+/// Returns `Ok((None, fix_result, orig_strip_bytes, orig_strip_bytes))` when
+/// `!fix_result.applied && !force_export_if_clean`.
+pub fn build_fixed_nef_bytes(
+    orig_nef_bytes: &[u8],
+    black_level: u16,
+    force_export_if_clean: bool,
+) -> Result<(Option<Vec<u8>>, BlackLevelFixResult, usize, usize), String> {
+    let (info, sbc_end) = validate_nef_lossless_info(orig_nef_bytes)?;
 
     let orig_strip = orig_nef_bytes
         .get(info.raw_strip_offset..orig_nef_bytes.len())
@@ -1051,56 +1160,9 @@ pub fn build_fixed_nef_bytes(
         ));
     }
 
-    let new_strip = nikon_lossless::encode(
-        &pixels,
-        info.width,
-        info.height,
-        info.bps,
-        info.huff_select,
-        info.initial_predictors,
-        info.split_row,
-    )?;
+    let (out, new_strip_len) = encode_and_patch_nef(orig_nef_bytes, &info, sbc_end, &pixels)?;
 
-    let new_strip_len_u32 = u32::try_from(new_strip.len())
-        .map_err(|_| "Re-encoded NEF raw strip exceeds 4 GiB u32 StripByteCounts limit")?;
-
-    // Mandatory in-memory bit-exact verification.
-    let verify = nikon_lossless::decode(
-        &new_strip,
-        info.width,
-        info.height,
-        info.bps,
-        info.huff_select,
-        info.initial_predictors,
-        info.split_row,
-    )?;
-    if verify.pixels != pixels {
-        return Err("re-encoded NEF failed bit-exact verification".into());
-    }
-
-    let prefix = orig_nef_bytes
-        .get(..info.raw_strip_offset)
-        .ok_or_else(|| "NEF: prefix slice out of bounds".to_string())?;
-    let total_out_len = prefix
-        .len()
-        .checked_add(new_strip.len())
-        .ok_or_else(|| "NEF: output length overflow".to_string())?;
-
-    let mut out = Vec::with_capacity(total_out_len);
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(&new_strip);
-
-    let count_bytes = if info.little_endian {
-        new_strip_len_u32.to_le_bytes()
-    } else {
-        new_strip_len_u32.to_be_bytes()
-    };
-    let sbc_slot = out
-        .get_mut(info.strip_byte_counts_pos..sbc_end)
-        .ok_or_else(|| "NEF: StripByteCounts patch slice out of bounds".to_string())?;
-    sbc_slot.copy_from_slice(&count_bytes);
-
-    Ok((Some(out), fix_result, info.raw_strip_length, new_strip.len()))
+    Ok((Some(out), fix_result, info.raw_strip_length, new_strip_len))
 }
 
 fn paths_refer_to_same_file(src_path: &Path, out_path: &Path) -> bool {
@@ -1582,5 +1644,72 @@ mod tests {
             err.contains("unsupported BitsPerSample 10"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn inspect_and_replace_nef_raw_pixels_roundtrip() {
+        let width = 32usize;
+        let height = 24usize;
+        let bps = 14u32;
+        let huff_select = 5usize;
+        let initial_predictors = [[1008, 1008], [1008, 1008]];
+        let orig_pixels = vec![1008u16; width * height];
+
+        let (template_nef, sbc_pos) = build_synthetic_lossless_nef(
+            width,
+            height,
+            bps,
+            COMPRESSION_NIKON_LOSSLESS,
+            huff_select,
+            initial_predictors,
+            &orig_pixels,
+            0,
+        );
+
+        let spec = inspect_nef_raw_spec(&template_nef).unwrap();
+        assert_eq!(
+            spec,
+            NefRawSpec {
+                width,
+                height,
+                bps
+            }
+        );
+
+        let wrong_len_err = replace_nef_raw_pixels(&template_nef, &[1008u16; 10]).unwrap_err();
+        assert!(
+            wrong_len_err.contains("pixel count mismatch"),
+            "unexpected error: {wrong_len_err}"
+        );
+
+        let mut replacement = vec![0u16; width * height];
+        for (i, px) in replacement.iter_mut().enumerate() {
+            *px = 1008 + ((i * 53) % 8000) as u16;
+        }
+        let out_nef = replace_nef_raw_pixels(&template_nef, &replacement).unwrap();
+        let parsed = parse_nef_lossless_info(&out_nef).unwrap();
+        assert_eq!(
+            parsed.raw_strip_offset + parsed.raw_strip_length,
+            out_nef.len()
+        );
+        let patched_sbc = u32::from_le_bytes([
+            out_nef[sbc_pos],
+            out_nef[sbc_pos + 1],
+            out_nef[sbc_pos + 2],
+            out_nef[sbc_pos + 3],
+        ]) as usize;
+        assert_eq!(patched_sbc, parsed.raw_strip_length);
+
+        let decoded = nikon_lossless::decode(
+            &out_nef[parsed.raw_strip_offset..],
+            parsed.width,
+            parsed.height,
+            parsed.bps,
+            parsed.huff_select,
+            parsed.initial_predictors,
+            parsed.split_row,
+        )
+        .unwrap();
+        assert_eq!(decoded.pixels, replacement);
     }
 }
