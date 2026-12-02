@@ -819,6 +819,30 @@ fn apply_tone_curve_hue_preserving(rgb_in: vec3<f32>) -> vec3<f32> {
     }
 }
 
+fn gamut_compress_channel(ach: f32, c: f32, th: f32) -> f32 {
+    let d = (ach - c) / ach;
+    if (d > th) {
+        let pwr = 1.2;
+        let s = 1.0 - th;
+        let x = d - th;
+        let dc = th + x / pow(1.0 + pow(x / s, pwr), 1.0 / pwr);
+        return ach * (1.0 - dc);
+    }
+    return c;
+}
+
+fn gamut_compress_dst(rgb: vec3<f32>) -> vec3<f32> {
+    let ach = max(rgb.x, max(rgb.y, rgb.z));
+    if (ach <= 1e-6) {
+        return max(rgb, vec3<f32>(0.0));
+    }
+    return vec3<f32>(
+        gamut_compress_channel(ach, rgb.x, 0.85),
+        gamut_compress_channel(ach, rgb.y, 0.93),
+        gamut_compress_channel(ach, rgb.z, 0.93)
+    );
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ox = gid.x;
@@ -976,9 +1000,15 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
         var b_lin: f32;
 
         if (dev_params.use_dcp == 0u) {
-            r_lin = clamp(dot(dev_params.m0.xyz, cam_rgb), 0.0, 1.0);
-            g_lin = clamp(dot(dev_params.m1.xyz, cam_rgb), 0.0, 1.0);
-            b_lin = clamp(dot(dev_params.m2.xyz, cam_rgb), 0.0, 1.0);
+            let dst_raw = vec3<f32>(
+                dot(dev_params.m0.xyz, cam_rgb),
+                dot(dev_params.m1.xyz, cam_rgb),
+                dot(dev_params.m2.xyz, cam_rgb)
+            );
+            let dst_comp = clamp(gamut_compress_dst(dst_raw), vec3<f32>(0.0), vec3<f32>(1.0));
+            r_lin = dst_comp.x;
+            g_lin = dst_comp.y;
+            b_lin = dst_comp.z;
         } else {
             var prophoto = vec3<f32>(
                 dot(dev_params.m0.xyz, cam_rgb),
@@ -1069,9 +1099,15 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
                 prophoto = apply_tone_curve_hue_preserving(prophoto);
             }
 
-            r_lin = clamp(dot(dev_params.p0.xyz, prophoto), 0.0, 1.0);
-            g_lin = clamp(dot(dev_params.p1.xyz, prophoto), 0.0, 1.0);
-            b_lin = clamp(dot(dev_params.p2.xyz, prophoto), 0.0, 1.0);
+            let dst_raw = vec3<f32>(
+                dot(dev_params.p0.xyz, prophoto),
+                dot(dev_params.p1.xyz, prophoto),
+                dot(dev_params.p2.xyz, prophoto)
+            );
+            let dst_comp = clamp(gamut_compress_dst(dst_raw), vec3<f32>(0.0), vec3<f32>(1.0));
+            r_lin = dst_comp.x;
+            g_lin = dst_comp.y;
+            b_lin = dst_comp.z;
         }
 
         r_u8 = u32(clamp(round(oetf_encode(r_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));

@@ -2220,4 +2220,127 @@ mod tests {
             }
         }
     }
+
+    fn gamut_compress_channel_cpu(ach: f32, c: f32, th: f32) -> f32 {
+        let d = (ach - c) / ach;
+        if d > th {
+            let pwr = 1.2_f32;
+            let s = 1.0 - th;
+            let x = d - th;
+            let dc = th + x / (1.0 + (x / s).powf(pwr)).powf(1.0 / pwr);
+            ach * (1.0 - dc)
+        } else {
+            c
+        }
+    }
+
+    fn gamut_compress_dst_cpu(rgb: [f32; 3]) -> [f32; 3] {
+        let ach = rgb[0].max(rgb[1].max(rgb[2]));
+        if ach <= 1e-6 {
+            return [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+        }
+        [
+            gamut_compress_channel_cpu(ach, rgb[0], 0.85),
+            gamut_compress_channel_cpu(ach, rgb[1], 0.93),
+            gamut_compress_channel_cpu(ach, rgb[2], 0.93),
+        ]
+    }
+
+    #[test]
+    fn test_gamut_compress_neutral_and_in_gamut_unchanged() {
+        let grays = [[0.01, 0.01, 0.01], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]];
+        for g in grays {
+            let out = gamut_compress_dst_cpu(g);
+            assert_eq!(out, g);
+        }
+
+        // In-gamut saturated colors where d <= th for each channel
+        let in_gamut = [
+            [0.2, 0.5, 0.8],   // d_r = 0.75 <= 0.85, d_g = 0.375 <= 0.93
+            [0.15, 0.07, 1.0], // exact thresholds d_r = 0.85, d_g = 0.93
+            [0.9, 0.3, 0.08],  // d_g = 0.667, d_b = 0.911 <= 0.93
+        ];
+        for c in in_gamut {
+            let out = gamut_compress_dst_cpu(c);
+            for i in 0..3 {
+                assert!((out[i] - c[i]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn test_gamut_compress_negative_r_blue_highlight() {
+        let out = gamut_compress_dst_cpu([-0.12, 0.19, 1.09]);
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out[0] > 0.0, "expected compressed r > 0.0, got {}", out[0]);
+        assert!(
+            (out[1] - 0.19).abs() < 1e-6,
+            "expected g preserved, got {}",
+            out[1]
+        );
+        assert_eq!(out[2], 1.09);
+    }
+
+    #[test]
+    fn test_gamut_compress_zero_and_negative_inputs() {
+        for inp in [
+            [0.0, 0.0, 0.0],
+            [-0.1, -0.2, -0.3],
+            [1e-7, -0.5, 0.0],
+        ] {
+            let out = gamut_compress_dst_cpu(inp);
+            for v in out {
+                assert!(v.is_finite());
+                assert!(v >= 0.0);
+            }
+        }
+        assert_eq!(gamut_compress_dst_cpu([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+        assert_eq!(gamut_compress_dst_cpu([-0.1, -0.2, -0.3]), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_gamut_compress_continuity_and_monotonicity() {
+        let eps = 1e-4_f32;
+        for (channel_idx, th) in [(0usize, 0.85_f32), (1usize, 0.93_f32), (2usize, 0.93_f32)] {
+            let ach = 1.0_f32;
+            let c_th = ach * (1.0 - th);
+
+            let make_rgb = |c: f32| -> [f32; 3] {
+                let mut rgb = [ach; 3];
+                rgb[channel_idx] = c;
+                rgb
+            };
+
+            let out_at = gamut_compress_dst_cpu(make_rgb(c_th))[channel_idx];
+            let out_above = gamut_compress_dst_cpu(make_rgb(c_th + eps))[channel_idx];
+            let out_below = gamut_compress_dst_cpu(make_rgb(c_th - eps))[channel_idx];
+
+            // C0 and C1 slope continuity at d = th
+            assert!((out_above - out_at).abs() < 2.0 * eps);
+            assert!((out_at - out_below).abs() < 2.0 * eps);
+            let slope_below = (out_at - out_below) / eps;
+            assert!(
+                (slope_below - 1.0).abs() < 1e-2,
+                "expected C1 slope ~1.0 at threshold, got {}",
+                slope_below
+            );
+
+            // Strict monotonicity as input decreases below ach * (1.0 - th)
+            let mut prev = out_at;
+            for step in 1..=20 {
+                let c = c_th - (step as f32) * 0.05;
+                let curr = gamut_compress_dst_cpu(make_rgb(c))[channel_idx];
+                assert!(curr.is_finite());
+                assert!(curr > 0.0);
+                assert!(
+                    curr < prev,
+                    "expected strict monotonicity at step {}: curr={} >= prev={}",
+                    step,
+                    curr,
+                    prev
+                );
+                prev = curr;
+            }
+        }
+    }
 }
