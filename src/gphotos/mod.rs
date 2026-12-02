@@ -4,6 +4,7 @@ pub mod api;
 pub mod ledger;
 pub mod oauth;
 pub mod plan;
+pub mod worker;
 
 pub use api::{
     AlbumInfo, ApiError, BatchCreateItemResult, GPhotosClient, NewUploadItem,
@@ -18,7 +19,10 @@ pub use oauth::{
 };
 pub use plan::{
     build_backup_plan, filter_files_by_scope, BackupPlan, BackupPlanRequest, BackupScope,
-    PlannedFile, PlannedFileStatus,
+    PlanProgressCallback, PlannedFile, PlannedFileStatus,
+};
+pub use worker::{
+    execute_backup_plan, import_client_secret_file, BackupRunSummary, GPhotosWorkerEvent,
 };
 
 use sha2::{Digest, Sha256};

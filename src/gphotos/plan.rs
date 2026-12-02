@@ -79,13 +79,16 @@ pub fn estimate_api_requests(to_upload: usize, is_new_album: bool) -> usize {
     let batch_calls = if to_upload == 0 {
         0
     } else {
-        (to_upload + MAX_BATCH_CREATE_ITEMS - 1) / MAX_BATCH_CREATE_ITEMS
+        to_upload.div_ceil(MAX_BATCH_CREATE_ITEMS)
     };
     let create_album_call = usize::from(is_new_album);
     to_upload
         .saturating_add(batch_calls)
         .saturating_add(create_album_call)
 }
+
+/// Progress callback for [`build_backup_plan`]: `(files_hashed, total_files, current_path)`.
+pub type PlanProgressCallback<'a> = &'a mut dyn FnMut(usize, usize, &Path);
 
 /// Input parameters for building a Google Photos backup plan.
 #[derive(Debug, Clone, Copy)]
@@ -103,7 +106,7 @@ pub struct BackupPlanRequest<'a> {
 pub fn build_backup_plan(
     req: &BackupPlanRequest<'_>,
     cancel: &AtomicBool,
-    mut progress: Option<&mut dyn FnMut(usize, usize, &Path)>,
+    mut progress: Option<PlanProgressCallback<'_>>,
 ) -> Result<BackupPlan, String> {
     if req.album_name.trim().is_empty() {
         return Err("Target album name must not be empty".to_string());

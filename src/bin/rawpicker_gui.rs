@@ -29,6 +29,12 @@ use rawpicker::focus::{
 use rawpicker::focus_gpu::{
     DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams,
 };
+use rawpicker::gphotos::{
+    build_backup_plan, execute_backup_plan, import_client_secret_file, load_client_config,
+    load_saved_account_status, run_installed_app_oauth, AccountStatus, BackupPlan,
+    BackupPlanRequest, BackupRunSummary, BackupScope, GPhotosClient, GPhotosWorkerEvent, Ledger,
+    DAILY_QUOTA_REQUESTS,
+};
 use rawpicker::nef_writer::{self, NefExportReport};
 use rawpicker::pureraw::{self, PureRawPreset};
 use rawpicker::triage::{
@@ -422,6 +428,122 @@ enum ExportEvent {
     Finished(Result<NefExportReport, String>),
 }
 
+/// UI state for the "Backup to Google Photos" window.
+struct GPhotosDialogState {
+    open: bool,
+    album_name: String,
+    scope: BackupScope,
+    account_status: Option<AccountStatus>,
+    client_secret_present: bool,
+    busy_label: Option<String>,
+    progress: Option<(usize, usize, String)>,
+    plan: Option<BackupPlan>,
+    last_summary: Option<BackupRunSummary>,
+    error_message: Option<String>,
+    info_message: Option<String>,
+    cancel_flag: Arc<AtomicBool>,
+    rx: Option<mpsc::Receiver<GPhotosWorkerEvent>>,
+    /// `true` while a background account-status load or client JSON import is running.
+    account_loading: bool,
+}
+
+impl Default for GPhotosDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            album_name: String::new(),
+            scope: BackupScope::AllInFolder,
+            account_status: None,
+            client_secret_present: false,
+            busy_label: None,
+            progress: None,
+            plan: None,
+            last_summary: None,
+            error_message: None,
+            info_message: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            account_loading: false,
+        }
+    }
+}
+
+/// Sends `evt` to the GUI and always wakes the egui event loop.
+fn send_gphotos_event(
+    tx: &mpsc::Sender<GPhotosWorkerEvent>,
+    ctx: &egui::Context,
+    evt: GPhotosWorkerEvent,
+) {
+    if tx.send(evt).is_err() {
+        // The receiver was dropped (the app is closing or a newer task replaced it).
+    }
+    ctx.request_repaint();
+}
+
+fn gphotos_sign_in_blocking(cancel: &AtomicBool) -> Result<AccountStatus, String> {
+    let config = load_client_config(None)?;
+    let client = GPhotosClient::new();
+    run_installed_app_oauth(client.agent(), &config, cancel)?;
+    load_saved_account_status()
+}
+
+struct GPhotosPreflightInput {
+    account_sub: String,
+    album_name: String,
+    files: Vec<PathBuf>,
+    triage: FolderTriageState,
+    scope: BackupScope,
+}
+
+fn gphotos_preflight_blocking(
+    input: &GPhotosPreflightInput,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<GPhotosWorkerEvent>,
+    ctx: &egui::Context,
+) -> Result<BackupPlan, String> {
+    let (ledger, _report) = Ledger::load()?;
+    let req = BackupPlanRequest {
+        account_sub: &input.account_sub,
+        album_name: &input.album_name,
+        files: &input.files,
+        triage: &input.triage,
+        scope: input.scope,
+        ledger: &ledger,
+    };
+    let mut on_progress = |hashed: usize, total: usize, _path: &Path| {
+        send_gphotos_event(
+            tx,
+            ctx,
+            GPhotosWorkerEvent::PreflightProgress { hashed, total },
+        );
+    };
+    build_backup_plan(&req, cancel, Some(&mut on_progress))
+}
+
+fn format_gphotos_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.1} MB", b / MB)
+    }
+}
+
+fn format_with_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 struct PyramidTextures {
     levels: [Option<egui::TextureHandle>; viewer::pyramid::PYRAMID_LEVELS],
     sizes: [[usize; 2]; viewer::pyramid::PYRAMID_LEVELS],
@@ -647,6 +769,8 @@ struct RawPickerApp {
     export_status: Option<ExportStatus>,
     export_evt_tx: mpsc::Sender<ExportEvent>,
     export_evt_rx: mpsc::Receiver<ExportEvent>,
+
+    gphotos: GPhotosDialogState,
 }
 
 impl RawPickerApp {
@@ -766,6 +890,7 @@ impl RawPickerApp {
             export_status: None,
             export_evt_tx,
             export_evt_rx,
+            gphotos: GPhotosDialogState::default(),
         };
 
         if let Some(folder) = initial_folder {
@@ -791,6 +916,7 @@ impl RawPickerApp {
                 self.triage_state = restored_triage;
                 self.triage_filter = TriageFilter::All;
                 self.pureraw_export_to_app_confirmed = false;
+                self.gphotos.plan = None;
                 self.cache.clear();
                 self.analyzed_badges.clear();
                 self.batch_analyze_done = 0;
@@ -2550,7 +2676,8 @@ impl RawPickerApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        // Single-key shortcuts must not fire while typing or while the Google Photos window is open.
+        if self.gphotos.open || ctx.wants_keyboard_input() {
             return;
         }
 
@@ -2763,6 +2890,523 @@ impl RawPickerApp {
     }
 }
 
+impl RawPickerApp {
+    fn gphotos_busy(&self) -> bool {
+        self.gphotos.busy_label.is_some() || self.gphotos.account_loading
+    }
+
+    fn gphotos_account_sub(&self) -> Option<String> {
+        self.gphotos
+            .account_status
+            .as_ref()
+            .filter(|s| s.signed_in)
+            .and_then(|s| s.account_sub.clone())
+    }
+
+    fn open_gphotos_dialog(&mut self, ctx: &egui::Context) {
+        self.gphotos.open = true;
+        self.gphotos.error_message = None;
+        if self.gphotos.album_name.trim().is_empty() {
+            if let Some(name) = self
+                .folder
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+            {
+                self.gphotos.album_name = name;
+            }
+        }
+        self.start_gphotos_account_refresh(ctx);
+    }
+
+    fn drain_gphotos_events(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.gphotos.rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => events.push(evt),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for evt in events {
+            match evt {
+                GPhotosWorkerEvent::AccountUpdated(res) => {
+                    self.gphotos.account_loading = false;
+                    self.gphotos.busy_label = None;
+                    self.gphotos.progress = None;
+                    match res {
+                        Ok(status) => {
+                            let old_sub = self
+                                .gphotos
+                                .account_status
+                                .as_ref()
+                                .and_then(|s| s.account_sub.clone());
+                            if old_sub != status.account_sub {
+                                self.gphotos.plan = None;
+                            }
+                            self.gphotos.client_secret_present = status.has_client_config;
+                            self.gphotos.account_status = Some(status);
+                        }
+                        Err(err) => self.gphotos.error_message = Some(err),
+                    }
+                }
+                GPhotosWorkerEvent::PreflightProgress { hashed, total } => {
+                    self.gphotos.busy_label = Some("Hashing files (SHA-256)...".to_string());
+                    self.gphotos.progress = Some((hashed, total, String::new()));
+                }
+                GPhotosWorkerEvent::PreflightFinished(res) => {
+                    self.gphotos.busy_label = None;
+                    self.gphotos.progress = None;
+                    match res {
+                        Ok(plan) => self.gphotos.plan = Some(plan),
+                        Err(err) => self.gphotos.error_message = Some(err),
+                    }
+                }
+                GPhotosWorkerEvent::UploadProgress {
+                    completed,
+                    total,
+                    current_file,
+                    phase,
+                } => {
+                    self.gphotos.busy_label = Some(phase);
+                    self.gphotos.progress = Some((completed, total, current_file));
+                }
+                GPhotosWorkerEvent::UploadFinished(res) => {
+                    self.gphotos.busy_label = None;
+                    self.gphotos.progress = None;
+                    match res {
+                        Ok(summary) => {
+                            // The ledger changed, so any earlier plan is stale.
+                            self.gphotos.plan = None;
+                            self.gphotos.last_summary = Some(summary);
+                        }
+                        Err(err) => self.gphotos.error_message = Some(err),
+                    }
+                }
+            }
+        }
+
+        if disconnected {
+            self.gphotos.rx = None;
+            if self.gphotos_busy() {
+                self.gphotos.account_loading = false;
+                self.gphotos.busy_label = None;
+                self.gphotos.progress = None;
+                self.gphotos.error_message =
+                    Some("Google Photos background task ended unexpectedly.".to_string());
+            }
+        }
+    }
+
+    fn begin_gphotos_task(&mut self) -> mpsc::Sender<GPhotosWorkerEvent> {
+        let (tx, rx) = mpsc::channel::<GPhotosWorkerEvent>();
+        self.gphotos.rx = Some(rx);
+        self.gphotos.error_message = None;
+        self.gphotos.info_message = None;
+        self.gphotos.cancel_flag.store(false, Ordering::Relaxed);
+        tx
+    }
+
+    fn start_gphotos_account_refresh(&mut self, ctx: &egui::Context) {
+        if self.gphotos_busy() {
+            return;
+        }
+        let tx = self.begin_gphotos_task();
+        self.gphotos.account_loading = true;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = load_saved_account_status();
+            send_gphotos_event(&tx, &ctx, GPhotosWorkerEvent::AccountUpdated(res));
+        });
+    }
+
+    fn start_gphotos_import_client_json(&mut self, ctx: &egui::Context) {
+        if self.gphotos_busy() {
+            return;
+        }
+        let Some(src) = rfd::FileDialog::new()
+            .add_filter("OAuth client JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let tx = self.begin_gphotos_task();
+        self.gphotos.account_loading = true;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = import_client_secret_file(&src).and_then(|_| load_saved_account_status());
+            send_gphotos_event(&tx, &ctx, GPhotosWorkerEvent::AccountUpdated(res));
+        });
+    }
+
+    fn start_gphotos_sign_in(&mut self, ctx: &egui::Context) {
+        if self.gphotos_busy() {
+            return;
+        }
+        let tx = self.begin_gphotos_task();
+        self.gphotos.busy_label = Some("Waiting for Google sign-in in your browser...".to_string());
+        let cancel = Arc::clone(&self.gphotos.cancel_flag);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = gphotos_sign_in_blocking(&cancel);
+            send_gphotos_event(&tx, &ctx, GPhotosWorkerEvent::AccountUpdated(res));
+        });
+    }
+
+    fn start_gphotos_preflight(&mut self, ctx: &egui::Context) {
+        if self.gphotos_busy() {
+            return;
+        }
+        let Some(account_sub) = self.gphotos_account_sub() else {
+            return;
+        };
+        let album_name = self.gphotos.album_name.trim().to_string();
+        if album_name.is_empty() || self.files.is_empty() {
+            return;
+        }
+        let input = GPhotosPreflightInput {
+            account_sub,
+            album_name,
+            files: self.files.clone(),
+            triage: self.triage_state.clone(),
+            scope: self.gphotos.scope,
+        };
+        let tx = self.begin_gphotos_task();
+        self.gphotos.plan = None;
+        self.gphotos.last_summary = None;
+        self.gphotos.busy_label = Some("Hashing files (SHA-256)...".to_string());
+        self.gphotos.progress = Some((0, 0, String::new()));
+        let cancel = Arc::clone(&self.gphotos.cancel_flag);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = gphotos_preflight_blocking(&input, &cancel, &tx, &ctx);
+            send_gphotos_event(&tx, &ctx, GPhotosWorkerEvent::PreflightFinished(res));
+        });
+    }
+
+    fn start_gphotos_backup(&mut self, ctx: &egui::Context) {
+        if self.gphotos_busy() {
+            return;
+        }
+        let Some(account_sub) = self.gphotos_account_sub() else {
+            return;
+        };
+        let Some(plan) = self.gphotos.plan.clone() else {
+            return;
+        };
+        let tx = self.begin_gphotos_task();
+        self.gphotos.last_summary = None;
+        self.gphotos.busy_label = Some("Starting upload...".to_string());
+        self.gphotos.progress = Some((0, plan.to_upload + plan.pending_recovery, String::new()));
+        let cancel = Arc::clone(&self.gphotos.cancel_flag);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = execute_backup_plan(
+                &plan,
+                &account_sub,
+                &cancel,
+                |completed, total, file, phase| {
+                    send_gphotos_event(
+                        &tx,
+                        &ctx,
+                        GPhotosWorkerEvent::UploadProgress {
+                            completed,
+                            total,
+                            current_file: file,
+                            phase,
+                        },
+                    );
+                },
+            );
+            send_gphotos_event(&tx, &ctx, GPhotosWorkerEvent::UploadFinished(res));
+        });
+    }
+
+    fn render_gphotos_window(&mut self, ctx: &egui::Context) {
+        if !self.gphotos.open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Backup to Google Photos")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.render_gphotos_contents(ui, ctx);
+                });
+            });
+        self.gphotos.open = open;
+    }
+
+    fn render_gphotos_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let amber = egui::Color32::from_rgb(245, 175, 45);
+        let red = egui::Color32::from_rgb(255, 110, 90);
+        let green = egui::Color32::from_rgb(0, 230, 140);
+
+        let busy = self.gphotos.busy_label.is_some();
+        let idle = !self.gphotos_busy();
+        let signed_in = self
+            .gphotos
+            .account_status
+            .as_ref()
+            .is_some_and(|s| s.signed_in);
+
+        let mut import_clicked = false;
+        let mut sign_in_clicked = false;
+        let mut scan_clicked = false;
+        let mut start_clicked = false;
+        let mut cancel_clicked = false;
+        let mut selection_changed = false;
+
+        // Account section
+        ui.strong("Account");
+        match self.gphotos.account_status.as_ref() {
+            Some(status) if status.signed_in => {
+                let who = status
+                    .account_email
+                    .clone()
+                    .unwrap_or_else(|| "Google account (email unavailable)".to_string());
+                ui.label(format!("Signed in as {who}"));
+            }
+            Some(_) => {
+                ui.colored_label(amber, "Not signed in.");
+            }
+            None => {
+                ui.weak("Loading account status...");
+            }
+        }
+        if self.gphotos.account_status.is_some() && !self.gphotos.client_secret_present {
+            ui.colored_label(
+                amber,
+                "OAuth client JSON not imported. Import the Desktop client JSON from Google Cloud.",
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(idle, egui::Button::new("Import Client JSON..."))
+                .clicked()
+            {
+                import_clicked = true;
+            }
+            let sign_in_label = if signed_in {
+                "Re-authenticate"
+            } else {
+                "Sign in with Google"
+            };
+            if ui
+                .add_enabled(
+                    idle && self.gphotos.client_secret_present,
+                    egui::Button::new(sign_in_label),
+                )
+                .clicked()
+            {
+                sign_in_clicked = true;
+            }
+        });
+
+        ui.separator();
+
+        // Target album section
+        ui.strong("Target album");
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Album name:");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.gphotos.album_name).desired_width(280.0),
+                );
+                if resp.changed() {
+                    selection_changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Scope:");
+                let scopes = [
+                    (BackupScope::AllInFolder, "All in folder"),
+                    (BackupScope::PickedOnly, "Picked only"),
+                    (BackupScope::ExcludeRejected, "Exclude Rejected"),
+                ];
+                for (scope, label) in scopes {
+                    if ui
+                        .radio_value(&mut self.gphotos.scope, scope, label)
+                        .changed()
+                    {
+                        selection_changed = true;
+                    }
+                }
+            });
+        });
+        if selection_changed {
+            self.gphotos.plan = None;
+        }
+
+        ui.separator();
+
+        // Pre-flight section
+        ui.strong("Pre-flight");
+        let can_scan = idle
+            && signed_in
+            && !self.files.is_empty()
+            && !self.gphotos.album_name.trim().is_empty();
+        let mut scan_btn = ui.add_enabled(can_scan, egui::Button::new("Scan & Check SHA-256"));
+        if !signed_in {
+            scan_btn = scan_btn.on_disabled_hover_text("Sign in with Google first.");
+        }
+        if scan_btn.clicked() {
+            scan_clicked = true;
+        }
+
+        if let Some(plan) = self.gphotos.plan.as_ref() {
+            egui::Grid::new("gphotos_plan_grid")
+                .num_columns(2)
+                .spacing([16.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Total selected:");
+                    ui.label(plan.total_selected.to_string());
+                    ui.end_row();
+                    ui.label("Already in album (SHA-256 matched, skipped):");
+                    ui.label(plan.already_in_album.to_string());
+                    ui.end_row();
+                    ui.label("Pending recovery:");
+                    ui.label(plan.pending_recovery.to_string());
+                    ui.end_row();
+                    ui.label("New to upload:");
+                    ui.label(plan.to_upload.to_string());
+                    ui.end_row();
+                    ui.label("Total upload size:");
+                    ui.label(format_gphotos_size(plan.total_upload_bytes));
+                    ui.end_row();
+                    ui.label("Estimated API requests:");
+                    ui.label(format!(
+                        "{} / {} daily",
+                        format_with_thousands(plan.estimated_api_requests),
+                        format_with_thousands(DAILY_QUOTA_REQUESTS)
+                    ));
+                    ui.end_row();
+                });
+            if plan.album_limit_warning {
+                ui.colored_label(
+                    amber,
+                    "Warning: this backup would exceed the 20,000 item album limit.",
+                );
+            }
+            if plan.estimated_api_requests > DAILY_QUOTA_REQUESTS {
+                ui.colored_label(
+                    amber,
+                    "Warning: estimated requests exceed the daily API quota.",
+                );
+            }
+        }
+
+        ui.separator();
+
+        // Action section
+        let pending_total = self
+            .gphotos
+            .plan
+            .as_ref()
+            .map(|p| p.to_upload + p.pending_recovery)
+            .unwrap_or(0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    signed_in && idle && pending_total > 0,
+                    egui::Button::new(format!("Start Backup ({pending_total})")),
+                )
+                .clicked()
+            {
+                start_clicked = true;
+            }
+            if busy && ui.button("Cancel").clicked() {
+                cancel_clicked = true;
+            }
+        });
+
+        if let Some(label) = self.gphotos.busy_label.as_ref() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(label);
+            });
+            if let Some((done, total, file)) = self.gphotos.progress.as_ref() {
+                if *total > 0 {
+                    let frac = (*done as f32 / *total as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(frac).text(format!("{done} / {total}")));
+                }
+                if !file.is_empty() {
+                    ui.small(file);
+                }
+            }
+        } else if self.gphotos.account_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Updating account...");
+            });
+        }
+
+        if let Some(err) = self.gphotos.error_message.as_ref() {
+            ui.colored_label(red, err);
+        }
+        if let Some(info) = self.gphotos.info_message.as_ref() {
+            ui.colored_label(green, info);
+        }
+        if let Some(summary) = self.gphotos.last_summary.as_ref() {
+            let color = if summary.failed > 0 || summary.cancelled {
+                amber
+            } else {
+                green
+            };
+            let headline = if summary.cancelled {
+                format!(
+                    "Backup cancelled: {} uploaded, {} failed, {} skipped (album \"{}\").",
+                    summary.uploaded, summary.failed, summary.skipped_already_in_album, summary.album_name
+                )
+            } else {
+                format!(
+                    "Backup finished: {} uploaded, {} failed, {} skipped (album \"{}\").",
+                    summary.uploaded, summary.failed, summary.skipped_already_in_album, summary.album_name
+                )
+            };
+            ui.colored_label(color, headline);
+            if let Some(url) = summary.album_product_url.as_ref() {
+                ui.hyperlink_to("Open album in Google Photos", url);
+            }
+            if !summary.errors.is_empty() {
+                egui::CollapsingHeader::new(format!("{} error(s)", summary.errors.len()))
+                    .id_salt("gphotos_summary_errors")
+                    .show(ui, |ui| {
+                        for line in summary.errors.iter().take(50) {
+                            ui.small(line);
+                        }
+                    });
+            }
+        }
+
+        if import_clicked {
+            self.start_gphotos_import_client_json(ctx);
+        }
+        if sign_in_clicked {
+            self.start_gphotos_sign_in(ctx);
+        }
+        if scan_clicked {
+            self.start_gphotos_preflight(ctx);
+        }
+        if start_clicked {
+            self.start_gphotos_backup(ctx);
+        }
+        if cancel_clicked {
+            self.gphotos.cancel_flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl eframe::App for RawPickerApp {
     fn on_exit(&mut self) {
         self.cancel_batch_analysis();
@@ -2774,6 +3418,7 @@ impl eframe::App for RawPickerApp {
         self.drain_worker_events(ctx);
         self.drain_export_events();
         self.drain_pureraw_events();
+        self.drain_gphotos_events();
         self.handle_keyboard(ctx);
         self.maybe_dispatch_prefetch(ctx);
 
@@ -3123,6 +3768,8 @@ impl eframe::App for RawPickerApp {
                     });
             }
         }
+
+        self.render_gphotos_window(ctx);
     }
 }
 
@@ -3215,6 +3862,7 @@ impl RawPickerApp {
         let mut send_clicked = false;
         let mut ui_clicked = false;
         let mut copy_clicked = false;
+        let mut gphotos_clicked = false;
 
         let preset_combo_id = if vertical {
             "pureraw_preset_combo_inspector"
@@ -3320,6 +3968,15 @@ impl RawPickerApp {
                 {
                     copy_clicked = true;
                 }
+                if ui
+                    .add_enabled(
+                        !self.files.is_empty(),
+                        egui::Button::new("Backup to Google Photos..."),
+                    )
+                    .clicked()
+                {
+                    gphotos_clicked = true;
+                }
             });
         } else {
             ui.horizontal_wrapped(|ui| {
@@ -3415,6 +4072,15 @@ impl RawPickerApp {
                 {
                     copy_clicked = true;
                 }
+                if ui
+                    .add_enabled(
+                        !self.files.is_empty(),
+                        egui::Button::new("Backup to Google Photos..."),
+                    )
+                    .clicked()
+                {
+                    gphotos_clicked = true;
+                }
             });
         }
 
@@ -3444,6 +4110,9 @@ impl RawPickerApp {
         }
         if copy_clicked {
             self.start_copy_picked(ctx);
+        }
+        if gphotos_clicked {
+            self.open_gphotos_dialog(ctx);
         }
     }
 

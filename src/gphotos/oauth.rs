@@ -161,7 +161,7 @@ pub fn parse_client_config_json(json_text: &str) -> Result<InstalledClientConfig
 pub(crate) fn base64url_encode(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
     for chunk in input.chunks(3) {
         let b0 = chunk[0];
         out.push(ALPHABET[(b0 >> 2) as usize] as char);
@@ -191,7 +191,7 @@ pub(crate) fn base64url_encode(input: &[u8]) -> String {
 pub(crate) fn base64url_decode(input: &str) -> Result<Vec<u8>, String> {
     let trimmed = input.trim_end_matches('=');
     let pad_len = input.len() - trimmed.len();
-    if pad_len > 2 || trimmed.contains('=') || (pad_len > 0 && input.len() % 4 != 0) {
+    if pad_len > 2 || trimmed.contains('=') || (pad_len > 0 && !input.len().is_multiple_of(4)) {
         return Err("Invalid base64url padding".to_string());
     }
     if trimmed.len() % 4 == 1 {

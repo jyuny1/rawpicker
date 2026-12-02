@@ -167,8 +167,14 @@ struct GoogleApiErrorDetail {
 }
 
 enum OpError {
-    Ureq(ureq::Error),
+    Ureq(Box<ureq::Error>),
     Fatal(ApiError),
+}
+
+impl OpError {
+    fn from_ureq(err: ureq::Error) -> Self {
+        Self::Ureq(Box::new(err))
+    }
 }
 
 /// Blocking Google Photos Library API client.
@@ -238,7 +244,7 @@ impl GPhotosClient {
                 .set("Authorization", &format!("Bearer {access_token}"))
                 .set("Content-Type", "application/json")
                 .send_string(&payload)
-                .map_err(OpError::Ureq)
+                .map_err(OpError::from_ureq)
         })?;
 
         let body = resp
@@ -274,7 +280,7 @@ impl GPhotosClient {
                 if let Some(tok) = page_token.as_deref() {
                     req = req.query("pageToken", tok);
                 }
-                req.call().map_err(OpError::Ureq)
+                req.call().map_err(OpError::from_ureq)
             })?;
 
             let body = resp.into_string().map_err(|e| {
@@ -319,7 +325,7 @@ impl GPhotosClient {
                 .get(&url)
                 .set("Authorization", &format!("Bearer {access_token}"))
                 .call()
-                .map_err(OpError::Ureq)
+                .map_err(OpError::from_ureq)
         })?;
 
         let body = resp
@@ -376,7 +382,7 @@ impl GPhotosClient {
                 .set("X-Goog-Upload-Protocol", "raw")
                 .set("Content-Length", &file_len.to_string())
                 .send(file)
-                .map_err(OpError::Ureq)
+                .map_err(OpError::from_ureq)
         })?;
 
         let upload_token = resp
@@ -439,7 +445,7 @@ impl GPhotosClient {
                     .set("Authorization", &format!("Bearer {access_token}"))
                     .set("Content-Type", "application/json")
                     .send_string(&body_str)
-                    .map_err(OpError::Ureq)
+                    .map_err(OpError::from_ureq)
             })?;
 
             let resp_text = resp.into_string().map_err(|e| {
@@ -482,14 +488,18 @@ impl GPhotosClient {
                 return Err(ApiError::Cancelled);
             }
 
-            match op() {
+            let err = match op() {
                 Ok(resp) => return Ok(resp),
                 Err(OpError::Fatal(err)) => return Err(err),
-                Err(OpError::Ureq(ureq::Error::Status(401, resp))) => {
+                Err(OpError::Ureq(err)) => *err,
+            };
+
+            match err {
+                ureq::Error::Status(401, resp) => {
                     let msg = extract_api_error_message(401, resp);
                     return Err(ApiError::Unauthorized(msg));
                 }
-                Err(OpError::Ureq(ureq::Error::Status(429, resp))) => {
+                ureq::Error::Status(429, resp) => {
                     let retry_after = resp
                         .header("retry-after")
                         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -506,9 +516,7 @@ impl GPhotosClient {
                     sleep_with_cancel(Duration::from_secs(retry_after), cancel)?;
                     attempt += 1;
                 }
-                Err(OpError::Ureq(ureq::Error::Status(status, resp)))
-                    if (500..=599).contains(&status) =>
-                {
+                ureq::Error::Status(status, resp) if (500..=599).contains(&status) => {
                     let msg = extract_api_error_message(status, resp);
                     if attempt >= MAX_RETRIES {
                         return Err(ApiError::Http {
@@ -520,14 +528,14 @@ impl GPhotosClient {
                     sleep_with_cancel(Duration::from_secs(backoff_secs), cancel)?;
                     attempt += 1;
                 }
-                Err(OpError::Ureq(ureq::Error::Status(status, resp))) => {
+                ureq::Error::Status(status, resp) => {
                     let msg = extract_api_error_message(status, resp);
                     return Err(ApiError::Http {
                         status,
                         message: msg,
                     });
                 }
-                Err(OpError::Ureq(ureq::Error::Transport(t))) => {
+                ureq::Error::Transport(t) => {
                     let msg = t.to_string();
                     if attempt >= MAX_RETRIES {
                         return Err(ApiError::Transport(msg));
