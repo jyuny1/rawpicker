@@ -1086,10 +1086,7 @@ fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> 
     if !is_safe_plain_filename(target_name) {
         return None;
     }
-    let exact = dir.join(target_name);
-    if exact.parent() == Some(dir) && exact.is_file() {
-        return Some(exact);
-    }
+    let mut ci_match: Option<PathBuf> = None;
     let entries = fs::read_dir(dir).ok()?;
     for entry_res in entries {
         let Ok(entry) = entry_res else {
@@ -1099,15 +1096,17 @@ fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> 
         if path.parent() != Some(dir) || !path.is_file() {
             continue;
         }
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
-        {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == target_name {
             return Some(path);
         }
+        if ci_match.is_none() && name.eq_ignore_ascii_case(target_name) {
+            ci_match = Some(path);
+        }
     }
-    None
+    ci_match
 }
 
 fn find_dcp_by_suffix_case_insensitive(files: &[PathBuf], suffix_lower: &str) -> Option<PathBuf> {

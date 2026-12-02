@@ -156,11 +156,12 @@ See [`docs/dcp-library.md`](docs/dcp-library.md) for the full `index.tsv` librar
 
 ## macOS Support & Builds
 
-- **GitHub Actions Builds**
-  - Push and pull request workflows build native Apple Silicon (`aarch64-apple-darwin`) binaries on `macos-15` (`MACOSX_DEPLOYMENT_TARGET=11.0`).
-  - Version tags (`v*`) and manual `workflow_dispatch` runs build Universal2 (`aarch64` + `x86_64`) bundles and CLI archives (`rawpicker-macos-*.tar.gz`, `rawpicker-macos-*.dmg`, and `rawpicker-cli-macos-*.tar.gz`).
+- **GitHub Actions Builds & Releases**
+  - Push and pull request workflows build native Apple Silicon (`aarch64-apple-darwin`) binaries on `macos-15` (`MACOSX_DEPLOYMENT_TARGET=11.0`) alongside Linux and Windows (`x86_64`) builds.
+  - Version tags (`v*`) and manual `workflow_dispatch` runs build Universal2 (`aarch64` + `x86_64`) macOS bundles and CLI archives (`rawpicker-macos-*.tar.gz`, `rawpicker-macos-*.dmg`, and `rawpicker-cli-macos-*.tar.gz`).
+  - Pushing a `v*` tag automatically creates a GitHub Release containing the Windows `x86_64` `.zip` (`rawpicker-windows-x86_64.zip`), macOS Universal2 `.dmg` / `.tar.gz` / CLI `.tar.gz`, and `SHA256SUMS.txt`.
 - **Ad-Hoc Signature & Gatekeeper**
-  - Release `.app` bundles are ad-hoc signed (`codesign --force --sign -`). On first launch, allow the app in **System Settings → Privacy & Security → Open Anyway** or clear the quarantine attribute with `xattr -cr rawpicker.app`.
+  - Release `.app` bundles and standalone macOS CLI binaries are ad-hoc signed (`codesign --force --sign -`). On first launch, allow the app in **System Settings → Privacy & Security → Open Anyway** or clear the quarantine attribute with `xattr -cr rawpicker.app`.
   - Do not add, edit, or delete files inside a signed `rawpicker.app` bundle, as doing so invalidates the code signature. Put custom `.cube` LUTs and `.dcp` profiles in the external profile directory instead.
 - **macOS Paths**
   - Triage store: `~/Library/Application Support/rawpicker/triage/` (honors `XDG_DATA_HOME` if set).

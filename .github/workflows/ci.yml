@@ -56,6 +56,32 @@ jobs:
       - name: Build release binaries
         run: cargo build --locked --release
 
+      - name: Package Windows binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $files = @(
+            "target/release/rawpicker_gui.exe",
+            "target/release/rawpicker.exe",
+            "target/release/focus_map.exe",
+            "target/release/dcp_import.exe",
+            "target/release/clut_tool.exe"
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) {
+              throw "Missing release binary: $f"
+            }
+          }
+          Compress-Archive -Path $files -DestinationPath "dist/rawpicker-windows-x86_64.zip" -Force
+
+      - name: Upload Windows zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: rawpicker-windows-x86_64.zip
+          path: dist/rawpicker-windows-x86_64.zip
+          archive: false
+          if-no-files-found: error
+
   macos:
     name: macOS
     runs-on: macos-15
@@ -152,10 +178,15 @@ jobs:
           </plist>
           EOF
 
-      - name: Ad-hoc sign and verify rawpicker.app
+      - name: Ad-hoc sign and verify rawpicker.app and CLI binaries
         run: |
+          set -euo pipefail
           codesign --force --sign - dist/rawpicker.app
           codesign --verify --strict dist/rawpicker.app
+          for bin in rawpicker focus_map dcp_import clut_tool; do
+            codesign --force --sign - "dist/bin/${bin}"
+            codesign --verify --strict "dist/bin/${bin}"
+          done
 
       - name: Package macOS archives
         env:
@@ -194,3 +225,38 @@ jobs:
           path: dist/rawpicker-cli-macos-${{ steps.mode.outputs.arch_label }}.tar.gz
           archive: false
           if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd release-artifacts && sha256sum * > SHA256SUMS.txt)
+          ls -la release-artifacts
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --generate-notes
+          fi

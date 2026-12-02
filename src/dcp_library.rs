@@ -337,7 +337,11 @@ impl DcpLibraryIndex {
 
         for cand in candidates {
             if let Some(rel) = self.by_ucm_lower.get(&cand.to_ascii_lowercase()) {
-                return Some(root.join(rel));
+                let mut out = root.to_path_buf();
+                for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                    out.push(seg);
+                }
+                return Some(out);
             }
         }
         None
