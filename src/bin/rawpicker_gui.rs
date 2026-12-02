@@ -4897,7 +4897,7 @@ fn enqueue_worker_cmd(
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| cmd_job_id(c) == new_id);
             let mut merged = false;
-            for c in &mut pending {
+            for c in pending.iter_mut() {
                 if let WorkerCmd::RequestPyramidLevels {
                     job_id,
                     path: p,
