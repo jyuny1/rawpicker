@@ -107,6 +107,20 @@ impl AfAreaMode {
             _ => unreachable!(),
         }
     }
+
+    pub fn short_label(&self) -> String {
+        if let Some(label) = self.static_label() {
+            return label.to_string();
+        }
+        match *self {
+            Self::DynamicPoints(_) => "Dynamic Area".to_string(),
+            Self::DynamicPoints3D(_) => "Dynamic Area (3D-tracking)".to_string(),
+            Self::AutoPoints(_) => "Auto".to_string(),
+            Self::SubjectTrackingPoints(_) => "Subject Tracking".to_string(),
+            Self::FacePriorityPoints(_) => "Face Priority".to_string(),
+            _ => unreachable!(),
+        }
+    }
 }
 
 impl fmt::Display for AfAreaMode {
@@ -538,5 +552,29 @@ mod tests {
         v0101[3] = b'1';
         assert_eq!(parse_af_info2_v0100(&v0101, Endian::Big), None);
         assert_eq!(parse_af_info2_v0100(&dsc_3485[..28], Endian::Big), None);
+    }
+
+    #[test]
+    fn test_af_area_mode_short_label() {
+        assert_eq!(
+            AfAreaMode::DynamicPoints(51).short_label(),
+            "Dynamic Area"
+        );
+        assert_eq!(
+            AfAreaMode::DynamicPoints3D(51).short_label(),
+            "Dynamic Area (3D-tracking)"
+        );
+        assert_eq!(AfAreaMode::AutoPoints(41).short_label(), "Auto");
+        assert_eq!(
+            AfAreaMode::SubjectTrackingPoints(41).short_label(),
+            "Subject Tracking"
+        );
+        assert_eq!(
+            AfAreaMode::FacePriorityPoints(41).short_label(),
+            "Face Priority"
+        );
+        let z8_dynamic_s = area_mode_v0400(204);
+        assert_eq!(z8_dynamic_s, AfAreaMode::DynamicS);
+        assert_eq!(z8_dynamic_s.short_label(), z8_dynamic_s.display_label());
     }
 }

@@ -2811,7 +2811,7 @@ fn format_focus_mode(exif: &NikonExifSummary) -> String {
         FocusMode::Unknown(s) => s.as_str(),
     };
     match exif.af_area_mode {
-        Some(area) => format!("{base} | {}", area.display_label()),
+        Some(area) => format!("{base} | {}", area.short_label()),
         None => base.to_string(),
     }
 }
