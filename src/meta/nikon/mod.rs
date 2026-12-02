@@ -2,7 +2,7 @@
 
 pub mod afinfo2;
 
-pub use afinfo2::AfAreaMode;
+pub use afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 
 use crate::color::ColorSpace;
 use crate::meta::tiff::TiffReader;

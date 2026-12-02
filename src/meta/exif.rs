@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn test_manual_focus_big_endian_and_zero_box() {
-        let af_info2 = build_af_info2_v0400(false, 194, 8256, 5504, 100, 200, 0, 0, 0);
+        let af_info2 = build_af_info2_v0400(false, 192, 8256, 5504, 100, 200, 0, 0, 0);
         let thumb_jpeg = vec![0xFF, 0xD8, 0x11, 0x22];
         let full_jpeg = vec![0xFF, 0xD8, 0x33, 0x44, 0x55, 0xFF, 0xD9];
 

@@ -2414,19 +2414,6 @@ fn draw_af_box_overlay(
     let min_dim = rect.width().min(rect.height());
 
     match exif.af_area_mode {
-        Some(AfAreaMode::Single) => {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(2.0, color),
-                egui::StrokeKind::Middle,
-            );
-            let inset = (min_dim * 0.08).clamp(2.0, 5.0);
-            let inner = rect.shrink(inset);
-            if inner.width() > 6.0 && inner.height() > 6.0 {
-                draw_corner_brackets(painter, inner, color, 1.75, 0.2);
-            }
-        }
         Some(AfAreaMode::Pinpoint) => {
             painter.rect_stroke(
                 rect,
@@ -2440,7 +2427,12 @@ fn draw_af_box_overlay(
             painter.line_segment([c - egui::vec2(half, 0.0), c + egui::vec2(half, 0.0)], stroke);
             painter.line_segment([c - egui::vec2(0.0, half), c + egui::vec2(0.0, half)], stroke);
         }
-        Some(AfAreaMode::Tracking3D) => {
+        Some(
+            AfAreaMode::Tracking3D
+            | AfAreaMode::DynamicPoints3D(_)
+            | AfAreaMode::Dynamic3D
+            | AfAreaMode::DynamicWide3D,
+        ) => {
             painter.rect_stroke(
                 rect,
                 egui::CornerRadius::ZERO,
@@ -2461,7 +2453,19 @@ fn draw_af_box_overlay(
             painter.line_segment([egui::pos2(rect.left(), cy), egui::pos2(rect.left() + tick, cy)], stroke);
             painter.line_segment([egui::pos2(rect.right(), cy), egui::pos2(rect.right() - tick, cy)], stroke);
         }
-        Some(mode @ (AfAreaMode::DynamicS | AfAreaMode::DynamicM | AfAreaMode::DynamicL)) => {
+        Some(
+            mode @ (AfAreaMode::DynamicS
+            | AfAreaMode::DynamicM
+            | AfAreaMode::DynamicL
+            | AfAreaMode::Dynamic
+            | AfAreaMode::DynamicClosestSubject
+            | AfAreaMode::GroupDynamic
+            | AfAreaMode::DynamicPoints(_)
+            | AfAreaMode::DynamicWide
+            | AfAreaMode::GroupArea
+            | AfAreaMode::GroupAreaHL
+            | AfAreaMode::GroupAreaVL),
+        ) => {
             painter.rect_stroke(
                 rect,
                 egui::CornerRadius::ZERO,
@@ -2511,12 +2515,38 @@ fn draw_af_box_overlay(
                 }
             }
         }
-        Some(AfAreaMode::WideS | AfAreaMode::WideL | AfAreaMode::WideCustom) => {
+        Some(
+            AfAreaMode::WideS
+            | AfAreaMode::WideL
+            | AfAreaMode::WideCustom
+            | AfAreaMode::WideArea
+            | AfAreaMode::ContrastDetectWide,
+        ) => {
             draw_corner_brackets(painter, rect, color, 2.5, 0.26);
         }
-        Some(AfAreaMode::AutoArea | AfAreaMode::Unknown(_)) | None => {
+        Some(
+            AfAreaMode::AutoArea
+            | AfAreaMode::AutoPoints(_)
+            | AfAreaMode::AutoPeople
+            | AfAreaMode::AutoAnimal
+            | AfAreaMode::Unknown(_),
+        )
+        | None => {
             draw_dashed_rect(painter, rect, color, 1.5);
             draw_corner_brackets(painter, rect, color, 2.25, 0.22);
+        }
+        Some(AfAreaMode::Single) | _ => {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(2.0, color),
+                egui::StrokeKind::Middle,
+            );
+            let inset = (min_dim * 0.08).clamp(2.0, 5.0);
+            let inner = rect.shrink(inset);
+            if inner.width() > 6.0 && inner.height() > 6.0 {
+                draw_corner_brackets(painter, inner, color, 1.75, 0.2);
+            }
         }
     }
 

@@ -9,6 +9,32 @@ use crate::meta::tiff::Endian;
 pub enum AfAreaMode {
     Single,
     Pinpoint,
+    ContrastDetect,
+    ContrastDetectNormal,
+    ContrastDetectWide,
+    ContrastDetectFacePriority,
+    ContrastDetectSubjectTracking,
+    Dynamic,
+    DynamicClosestSubject,
+    GroupDynamic,
+    DynamicPoints(u8),
+    DynamicPoints3D(u8),
+    Dynamic3D,
+    SingleWide,
+    DynamicWide,
+    DynamicWide3D,
+    GroupArea,
+    GroupAreaHL,
+    GroupAreaVL,
+    AutoPoints(u8),
+    SubjectTrackingPoints(u8),
+    FacePriorityPoints(u8),
+    AutoPeople,
+    AutoAnimal,
+    NormalArea,
+    WideArea,
+    FacePriority,
+    SubjectTracking,
     DynamicS,
     DynamicM,
     DynamicL,
@@ -21,44 +47,162 @@ pub enum AfAreaMode {
 }
 
 impl AfAreaMode {
+    #[deprecated(note = "use `area_mode_v0400` or `area_mode_legacy` instead")]
     pub fn from_code(code: u8) -> Self {
-        match code {
-            0 | 193 => Self::Single,
-            194 => Self::Pinpoint,
-            1 | 199 => Self::DynamicS,
-            200 => Self::DynamicM,
-            201 => Self::DynamicL,
-            195 => Self::WideS,
-            196 => Self::WideL,
-            208 => Self::WideCustom,
-            2 | 197 => Self::AutoArea,
-            3 | 207 => Self::Tracking3D,
-            other => Self::Unknown(other),
+        area_mode_v0400(code)
+    }
+
+    fn static_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Single => Some("Single-point AF"),
+            Self::Pinpoint => Some("Pinpoint AF"),
+            Self::ContrastDetect => Some("Contrast-detect"),
+            Self::ContrastDetectNormal => Some("Contrast-detect (normal area)"),
+            Self::ContrastDetectWide => Some("Contrast-detect (wide area)"),
+            Self::ContrastDetectFacePriority => Some("Contrast-detect (face priority)"),
+            Self::ContrastDetectSubjectTracking => Some("Contrast-detect (subject tracking)"),
+            Self::Dynamic => Some("Dynamic Area"),
+            Self::DynamicClosestSubject => Some("Dynamic Area (closest subject)"),
+            Self::GroupDynamic => Some("Group Dynamic"),
+            Self::Dynamic3D => Some("Dynamic Area (3D-tracking)"),
+            Self::SingleWide => Some("Single Area (wide)"),
+            Self::DynamicWide => Some("Dynamic Area (wide)"),
+            Self::DynamicWide3D => Some("Dynamic Area (wide, 3D-tracking)"),
+            Self::GroupArea => Some("Group Area"),
+            Self::GroupAreaHL => Some("Group Area (HL)"),
+            Self::GroupAreaVL => Some("Group Area (VL)"),
+            Self::AutoPeople => Some("Auto (People)"),
+            Self::AutoAnimal => Some("Auto (Animal)"),
+            Self::NormalArea => Some("Normal-area AF"),
+            Self::WideArea => Some("Wide-area AF"),
+            Self::FacePriority => Some("Face-priority AF"),
+            Self::SubjectTracking => Some("Subject-tracking AF"),
+            Self::DynamicS => Some("Dynamic-area AF (S)"),
+            Self::DynamicM => Some("Dynamic-area AF (M)"),
+            Self::DynamicL => Some("Dynamic-area AF (L)"),
+            Self::WideS => Some("Wide-area AF (S)"),
+            Self::WideL => Some("Wide-area AF (L)"),
+            Self::WideCustom => Some("Wide-area AF (C1/C2)"),
+            Self::AutoArea => Some("Auto-area AF"),
+            Self::Tracking3D => Some("3D-tracking"),
+            Self::Unknown(_) => Some("Unknown"),
+            Self::DynamicPoints(_)
+            | Self::DynamicPoints3D(_)
+            | Self::AutoPoints(_)
+            | Self::SubjectTrackingPoints(_)
+            | Self::FacePriorityPoints(_) => None,
         }
     }
 
-    pub fn display_label(&self) -> &'static str {
-        match self {
-            Self::Single => "Single-point AF",
-            Self::Pinpoint => "Pinpoint AF",
-            Self::DynamicS => "Dynamic-area AF (S)",
-            Self::DynamicM => "Dynamic-area AF (M)",
-            Self::DynamicL => "Dynamic-area AF (L)",
-            Self::WideS => "Wide-area AF (S)",
-            Self::WideL => "Wide-area AF (L)",
-            Self::WideCustom => "Wide-area AF (C1/C2)",
-            Self::AutoArea => "Auto-area AF",
-            Self::Tracking3D => "3D-tracking",
-            Self::Unknown(_) => "Unknown",
+    pub fn display_label(&self) -> String {
+        if let Some(label) = self.static_label() {
+            return label.to_string();
+        }
+        match *self {
+            Self::DynamicPoints(n) => format!("Dynamic Area ({n} points)"),
+            Self::DynamicPoints3D(n) => format!("Dynamic Area ({n} points, 3D-tracking)"),
+            Self::AutoPoints(n) => format!("Auto ({n} points)"),
+            Self::SubjectTrackingPoints(n) => format!("Subject Tracking ({n} points)"),
+            Self::FacePriorityPoints(n) => format!("Face Priority ({n} points)"),
+            _ => unreachable!(),
         }
     }
 }
 
 impl fmt::Display for AfAreaMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        match *self {
+            Self::DynamicPoints(n) => write!(f, "Dynamic Area ({n} points)"),
+            Self::DynamicPoints3D(n) => write!(f, "Dynamic Area ({n} points, 3D-tracking)"),
+            Self::AutoPoints(n) => write!(f, "Auto ({n} points)"),
+            Self::SubjectTrackingPoints(n) => write!(f, "Subject Tracking ({n} points)"),
+            Self::FacePriorityPoints(n) => write!(f, "Face Priority ({n} points)"),
             Self::Unknown(code) => write!(f, "Unknown ({code})"),
-            _ => f.write_str(self.display_label()),
+            _ => f.write_str(self.static_label().unwrap_or("Unknown")),
+        }
+    }
+}
+
+/// Decodes `AFAreaMode` for AFInfo2 version `0400` (Z8/Z9 etc.).
+pub fn area_mode_v0400(code: u8) -> AfAreaMode {
+    match code {
+        192 => AfAreaMode::Pinpoint,
+        193 => AfAreaMode::Single,
+        195 => AfAreaMode::WideS,
+        196 => AfAreaMode::WideL,
+        197 => AfAreaMode::AutoArea,
+        204 => AfAreaMode::DynamicS,
+        205 => AfAreaMode::DynamicM,
+        206 => AfAreaMode::DynamicL,
+        207 => AfAreaMode::Tracking3D,
+        208 => AfAreaMode::WideCustom,
+        other => AfAreaMode::Unknown(other),
+    }
+}
+
+/// Decodes `AFAreaMode` for legacy AFInfo2 tables (`0100`/`0101` etc.) based on `ContrastDetectAF`.
+pub fn area_mode_legacy(code: u8, contrast_detect_af: bool) -> AfAreaMode {
+    if contrast_detect_af {
+        match code {
+            0 => AfAreaMode::ContrastDetect,
+            1 => AfAreaMode::ContrastDetectNormal,
+            2 => AfAreaMode::ContrastDetectWide,
+            3 => AfAreaMode::ContrastDetectFacePriority,
+            4 => AfAreaMode::ContrastDetectSubjectTracking,
+            128 => AfAreaMode::Single,
+            129 => AfAreaMode::AutoPoints(41),
+            130 => AfAreaMode::SubjectTrackingPoints(41),
+            131 => AfAreaMode::FacePriorityPoints(41),
+            192 => AfAreaMode::Pinpoint,
+            193 => AfAreaMode::Single,
+            194 => AfAreaMode::Dynamic,
+            195 => AfAreaMode::WideS,
+            196 => AfAreaMode::WideL,
+            197 => AfAreaMode::AutoArea,
+            198 => AfAreaMode::AutoPeople,
+            199 => AfAreaMode::AutoAnimal,
+            200 => AfAreaMode::NormalArea,
+            201 => AfAreaMode::WideArea,
+            202 => AfAreaMode::FacePriority,
+            203 => AfAreaMode::SubjectTracking,
+            204 => AfAreaMode::DynamicS,
+            205 => AfAreaMode::DynamicM,
+            206 => AfAreaMode::DynamicL,
+            207 => AfAreaMode::Tracking3D,
+            208 => AfAreaMode::WideCustom,
+            other => AfAreaMode::Unknown(other),
+        }
+    } else {
+        match code {
+            0 => AfAreaMode::Single,
+            1 => AfAreaMode::Dynamic,
+            2 => AfAreaMode::DynamicClosestSubject,
+            3 => AfAreaMode::GroupDynamic,
+            4 => AfAreaMode::DynamicPoints(9),
+            5 => AfAreaMode::DynamicPoints(21),
+            6 => AfAreaMode::DynamicPoints(51),
+            7 => AfAreaMode::DynamicPoints3D(51),
+            8 => AfAreaMode::AutoArea,
+            9 => AfAreaMode::Dynamic3D,
+            10 => AfAreaMode::SingleWide,
+            11 => AfAreaMode::DynamicWide,
+            12 => AfAreaMode::DynamicWide3D,
+            13 => AfAreaMode::GroupArea,
+            14 => AfAreaMode::DynamicPoints(25),
+            15 => AfAreaMode::DynamicPoints(72),
+            16 => AfAreaMode::GroupAreaHL,
+            17 => AfAreaMode::GroupAreaVL,
+            18 => AfAreaMode::DynamicPoints(49),
+            128 => AfAreaMode::Single,
+            129 => AfAreaMode::AutoPoints(41),
+            130 => AfAreaMode::SubjectTrackingPoints(41),
+            131 => AfAreaMode::FacePriorityPoints(41),
+            192 => AfAreaMode::Pinpoint,
+            193 => AfAreaMode::Single,
+            195 => AfAreaMode::WideS,
+            196 => AfAreaMode::WideL,
+            197 => AfAreaMode::AutoArea,
+            other => AfAreaMode::Unknown(other),
         }
     }
 }
@@ -75,7 +219,7 @@ pub(crate) fn parse_af_info2_v0400(
     }
 
     let area_code = *af_bytes.get(0x05)?;
-    let af_area_mode = Some(AfAreaMode::from_code(area_code));
+    let af_area_mode = Some(area_mode_v0400(area_code));
 
     let af_image_w = u32::from(endian.read_u16(af_bytes.get(0x3E..0x40)?)?);
     let af_image_h = u32::from(endian.read_u16(af_bytes.get(0x40..0x42)?)?);
@@ -111,28 +255,181 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn test_af_area_mode_codes_and_labels() {
         let cases = [
-            (0, AfAreaMode::Single, "Single-point AF"),
+            (192, AfAreaMode::Pinpoint, "Pinpoint AF"),
             (193, AfAreaMode::Single, "Single-point AF"),
-            (194, AfAreaMode::Pinpoint, "Pinpoint AF"),
-            (1, AfAreaMode::DynamicS, "Dynamic-area AF (S)"),
-            (199, AfAreaMode::DynamicS, "Dynamic-area AF (S)"),
-            (200, AfAreaMode::DynamicM, "Dynamic-area AF (M)"),
-            (201, AfAreaMode::DynamicL, "Dynamic-area AF (L)"),
             (195, AfAreaMode::WideS, "Wide-area AF (S)"),
             (196, AfAreaMode::WideL, "Wide-area AF (L)"),
-            (208, AfAreaMode::WideCustom, "Wide-area AF (C1/C2)"),
-            (2, AfAreaMode::AutoArea, "Auto-area AF"),
             (197, AfAreaMode::AutoArea, "Auto-area AF"),
-            (3, AfAreaMode::Tracking3D, "3D-tracking"),
+            (204, AfAreaMode::DynamicS, "Dynamic-area AF (S)"),
+            (205, AfAreaMode::DynamicM, "Dynamic-area AF (M)"),
+            (206, AfAreaMode::DynamicL, "Dynamic-area AF (L)"),
             (207, AfAreaMode::Tracking3D, "3D-tracking"),
+            (208, AfAreaMode::WideCustom, "Wide-area AF (C1/C2)"),
+            (0, AfAreaMode::Unknown(0), "Unknown"),
+            (1, AfAreaMode::Unknown(1), "Unknown"),
+            (2, AfAreaMode::Unknown(2), "Unknown"),
+            (3, AfAreaMode::Unknown(3), "Unknown"),
+            (194, AfAreaMode::Unknown(194), "Unknown"),
+            (199, AfAreaMode::Unknown(199), "Unknown"),
+            (200, AfAreaMode::Unknown(200), "Unknown"),
+            (201, AfAreaMode::Unknown(201), "Unknown"),
             (250, AfAreaMode::Unknown(250), "Unknown"),
         ];
         for (code, expected, label) in cases {
-            let mode = AfAreaMode::from_code(code);
+            let mode = area_mode_v0400(code);
+            assert_eq!(mode, expected);
+            assert_eq!(mode.display_label(), label);
+            assert_eq!(AfAreaMode::from_code(code), expected);
+        }
+    }
+
+    #[test]
+    fn test_af_area_mode_legacy_contrast_detect_off() {
+        let cases = [
+            (0, AfAreaMode::Single, "Single-point AF"),
+            (1, AfAreaMode::Dynamic, "Dynamic Area"),
+            (
+                2,
+                AfAreaMode::DynamicClosestSubject,
+                "Dynamic Area (closest subject)",
+            ),
+            (3, AfAreaMode::GroupDynamic, "Group Dynamic"),
+            (4, AfAreaMode::DynamicPoints(9), "Dynamic Area (9 points)"),
+            (5, AfAreaMode::DynamicPoints(21), "Dynamic Area (21 points)"),
+            (6, AfAreaMode::DynamicPoints(51), "Dynamic Area (51 points)"),
+            (
+                7,
+                AfAreaMode::DynamicPoints3D(51),
+                "Dynamic Area (51 points, 3D-tracking)",
+            ),
+            (8, AfAreaMode::AutoArea, "Auto-area AF"),
+            (9, AfAreaMode::Dynamic3D, "Dynamic Area (3D-tracking)"),
+            (10, AfAreaMode::SingleWide, "Single Area (wide)"),
+            (11, AfAreaMode::DynamicWide, "Dynamic Area (wide)"),
+            (
+                12,
+                AfAreaMode::DynamicWide3D,
+                "Dynamic Area (wide, 3D-tracking)",
+            ),
+            (13, AfAreaMode::GroupArea, "Group Area"),
+            (14, AfAreaMode::DynamicPoints(25), "Dynamic Area (25 points)"),
+            (15, AfAreaMode::DynamicPoints(72), "Dynamic Area (72 points)"),
+            (16, AfAreaMode::GroupAreaHL, "Group Area (HL)"),
+            (17, AfAreaMode::GroupAreaVL, "Group Area (VL)"),
+            (18, AfAreaMode::DynamicPoints(49), "Dynamic Area (49 points)"),
+            (128, AfAreaMode::Single, "Single-point AF"),
+            (129, AfAreaMode::AutoPoints(41), "Auto (41 points)"),
+            (
+                130,
+                AfAreaMode::SubjectTrackingPoints(41),
+                "Subject Tracking (41 points)",
+            ),
+            (
+                131,
+                AfAreaMode::FacePriorityPoints(41),
+                "Face Priority (41 points)",
+            ),
+            (192, AfAreaMode::Pinpoint, "Pinpoint AF"),
+            (193, AfAreaMode::Single, "Single-point AF"),
+            (194, AfAreaMode::Unknown(194), "Unknown"),
+            (195, AfAreaMode::WideS, "Wide-area AF (S)"),
+            (196, AfAreaMode::WideL, "Wide-area AF (L)"),
+            (197, AfAreaMode::AutoArea, "Auto-area AF"),
+            (204, AfAreaMode::Unknown(204), "Unknown"),
+            (250, AfAreaMode::Unknown(250), "Unknown"),
+        ];
+        for (code, expected, label) in cases {
+            let mode = area_mode_legacy(code, false);
             assert_eq!(mode, expected);
             assert_eq!(mode.display_label(), label);
         }
+    }
+
+    #[test]
+    fn test_af_area_mode_legacy_contrast_detect_on() {
+        let cases = [
+            (0, AfAreaMode::ContrastDetect, "Contrast-detect"),
+            (
+                1,
+                AfAreaMode::ContrastDetectNormal,
+                "Contrast-detect (normal area)",
+            ),
+            (
+                2,
+                AfAreaMode::ContrastDetectWide,
+                "Contrast-detect (wide area)",
+            ),
+            (
+                3,
+                AfAreaMode::ContrastDetectFacePriority,
+                "Contrast-detect (face priority)",
+            ),
+            (
+                4,
+                AfAreaMode::ContrastDetectSubjectTracking,
+                "Contrast-detect (subject tracking)",
+            ),
+            (6, AfAreaMode::Unknown(6), "Unknown"),
+            (128, AfAreaMode::Single, "Single-point AF"),
+            (129, AfAreaMode::AutoPoints(41), "Auto (41 points)"),
+            (
+                130,
+                AfAreaMode::SubjectTrackingPoints(41),
+                "Subject Tracking (41 points)",
+            ),
+            (
+                131,
+                AfAreaMode::FacePriorityPoints(41),
+                "Face Priority (41 points)",
+            ),
+            (192, AfAreaMode::Pinpoint, "Pinpoint AF"),
+            (193, AfAreaMode::Single, "Single-point AF"),
+            (194, AfAreaMode::Dynamic, "Dynamic Area"),
+            (195, AfAreaMode::WideS, "Wide-area AF (S)"),
+            (196, AfAreaMode::WideL, "Wide-area AF (L)"),
+            (197, AfAreaMode::AutoArea, "Auto-area AF"),
+            (198, AfAreaMode::AutoPeople, "Auto (People)"),
+            (199, AfAreaMode::AutoAnimal, "Auto (Animal)"),
+            (200, AfAreaMode::NormalArea, "Normal-area AF"),
+            (201, AfAreaMode::WideArea, "Wide-area AF"),
+            (202, AfAreaMode::FacePriority, "Face-priority AF"),
+            (203, AfAreaMode::SubjectTracking, "Subject-tracking AF"),
+            (204, AfAreaMode::DynamicS, "Dynamic-area AF (S)"),
+            (205, AfAreaMode::DynamicM, "Dynamic-area AF (M)"),
+            (206, AfAreaMode::DynamicL, "Dynamic-area AF (L)"),
+            (207, AfAreaMode::Tracking3D, "3D-tracking"),
+            (208, AfAreaMode::WideCustom, "Wide-area AF (C1/C2)"),
+            (250, AfAreaMode::Unknown(250), "Unknown"),
+        ];
+        for (code, expected, label) in cases {
+            let mode = area_mode_legacy(code, true);
+            assert_eq!(mode, expected);
+            assert_eq!(mode.display_label(), label);
+        }
+    }
+
+    #[test]
+    fn test_af_area_mode_display_tuple_counts() {
+        assert_eq!(
+            AfAreaMode::DynamicPoints(153).to_string(),
+            "Dynamic Area (153 points)"
+        );
+        assert_eq!(
+            AfAreaMode::DynamicPoints3D(11).to_string(),
+            "Dynamic Area (11 points, 3D-tracking)"
+        );
+        assert_eq!(AfAreaMode::AutoPoints(41).to_string(), "Auto (41 points)");
+        assert_eq!(
+            AfAreaMode::SubjectTrackingPoints(41).to_string(),
+            "Subject Tracking (41 points)"
+        );
+        assert_eq!(
+            AfAreaMode::FacePriorityPoints(41).to_string(),
+            "Face Priority (41 points)"
+        );
+        assert_eq!(AfAreaMode::Unknown(250).to_string(), "Unknown (250)");
     }
 }

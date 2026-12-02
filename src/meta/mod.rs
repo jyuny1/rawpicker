@@ -14,7 +14,7 @@ pub mod preview;
 pub mod tiff;
 
 pub use exif::parse_nikon_metadata;
-pub use nikon::afinfo2::AfAreaMode;
+pub use nikon::afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 pub use nikon::{AfBox, FocusMode, FocusResult, NikonExifSummary};
 pub use preview::{
     extract_largest_jpeg, extract_thumbnail_jpeg_from_bytes, extract_thumbnail_jpeg_from_file,
