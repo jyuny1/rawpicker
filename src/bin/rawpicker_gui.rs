@@ -61,9 +61,9 @@ const GRID_SPACING: f32 = 12.0;
 const GRID_COL_STEP_W: f32 = GRID_CARD_W + GRID_SPACING;
 const CYAN_BORDER: egui::Color32 = egui::Color32::from_rgb(0, 210, 240);
 const PICK_FG: egui::Color32 = egui::Color32::from_rgb(35, 240, 130);
-const PICK_BG: egui::Color32 = egui::Color32::from_rgba_unmultiplied(10, 64, 34, 225);
+const PICK_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(9, 56, 30, 225);
 const REJECT_FG: egui::Color32 = egui::Color32::from_rgb(255, 85, 85);
-const REJECT_BG: egui::Color32 = egui::Color32::from_rgba_unmultiplied(72, 18, 18, 225);
+const REJECT_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(64, 16, 16, 225);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
