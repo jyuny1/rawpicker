@@ -410,7 +410,7 @@ impl RawPickerApp {
             display_source: DisplaySource::GpuRaw,
             raw_exposure_ev: 0.0,
             raw_show_clip: false,
-            raw_use_dcp: true,
+            raw_use_dcp: false,
             dcp_library_available: dcp::library_available(&dcp::dcp_library_root()),
             dcp_choice_by_model: HashMap::new(),
             dcp_list_cache: HashMap::new(),
