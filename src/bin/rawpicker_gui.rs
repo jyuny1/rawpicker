@@ -25,6 +25,7 @@ use rawpicker::focus::{
 };
 use rawpicker::focus_gpu::{FocusGpuEngine, RawDevelopOutput, RawDevelopParams};
 use rawpicker::nef_writer::{self, NefExportReport};
+use rawpicker::viewer;
 use rawpicker::meta::{
     self, frame as meta_frame, AfAreaMode, AfPrecision, AfRegion, AfRegionRole, FocusMode,
     FocusResult, NikonExifSummary,
@@ -289,7 +290,7 @@ struct CachedPhoto {
 
 struct ViewportState {
     fit_mode: bool,
-    zoom: f32,
+    zoom_phys: f32,
     pan_center_norm: egui::Pos2,
 }
 
@@ -297,7 +298,7 @@ impl Default for ViewportState {
     fn default() -> Self {
         Self {
             fit_mode: true,
-            zoom: 1.0,
+            zoom_phys: 1.0,
             pan_center_norm: egui::pos2(0.5, 0.5),
         }
     }
@@ -347,6 +348,9 @@ struct RawPickerApp {
     show_heatmap: bool,
     heatmap_opacity: f32,
     viewport: ViewportState,
+    last_fit_zoom_phys: Option<f32>,
+    scroll_accum: f32,
+    zoom_input_text: String,
 
     export_in_progress: bool,
     export_status: Option<ExportStatus>,
@@ -421,6 +425,9 @@ impl RawPickerApp {
             show_heatmap: false,
             heatmap_opacity: DEFAULT_HEATMAP_OPACITY,
             viewport: ViewportState::default(),
+            last_fit_zoom_phys: None,
+            scroll_accum: 0.0,
+            zoom_input_text: "Fit".to_string(),
             export_in_progress: false,
             export_status: None,
             export_evt_tx,
@@ -444,6 +451,7 @@ impl RawPickerApp {
                 self.files = files;
                 self.cache.clear();
                 self.viewport = ViewportState::default();
+                self.scroll_accum = 0.0;
                 self.view_mode = if select_file.is_some() {
                     ViewMode::Single
                 } else {
@@ -545,6 +553,7 @@ impl RawPickerApp {
         self.scroll_filmstrip_to_selected = true;
         self.status_error = None;
         self.viewport = ViewportState::default();
+        self.scroll_accum = 0.0;
         if !self.export_in_progress {
             self.export_status = None;
         }
@@ -1174,11 +1183,29 @@ impl RawPickerApp {
                 .and_then(af_box_center_norm)
                 .unwrap_or(egui::pos2(0.5, 0.5));
             self.viewport.fit_mode = false;
-            self.viewport.zoom = 1.0;
+            self.viewport.zoom_phys = 1.0;
             self.viewport.pan_center_norm = target_norm;
         } else {
             self.viewport = ViewportState::default();
         }
+    }
+
+    fn effective_zoom_phys(&self) -> f32 {
+        if self.viewport.fit_mode {
+            self.last_fit_zoom_phys.unwrap_or(1.0)
+        } else {
+            self.viewport.zoom_phys
+        }
+    }
+
+    fn step_zoom_preset(&mut self, dir: i32) {
+        let cur = self.effective_zoom_phys();
+        let next = viewer::zoom::next_preset(cur, dir);
+        if self.viewport.fit_mode {
+            self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+        }
+        self.viewport.fit_mode = false;
+        self.viewport.zoom_phys = next;
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -1242,6 +1269,35 @@ impl RawPickerApp {
                 }
             }
             ViewMode::Single => {
+                let (zoom_in, zoom_out) = ctx.input_mut(|i| {
+                    let zi = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::Plus,
+                    )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::Equals,
+                    )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::CTRL,
+                        egui::Key::Plus,
+                    )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::CTRL,
+                        egui::Key::Equals,
+                    ));
+                    let zo = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::Minus,
+                    )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::CTRL,
+                        egui::Key::Minus,
+                    ));
+                    (zi, zo)
+                });
+                if zoom_in {
+                    self.step_zoom_preset(1);
+                }
+                if zoom_out {
+                    self.step_zoom_preset(-1);
+                }
                 if left {
                     self.step_selection(-1);
                 }
@@ -1414,8 +1470,9 @@ impl eframe::App for RawPickerApp {
                 {
                     self.viewport = ViewportState::default();
                 }
-                let is_100 =
-                    has_photo && !self.viewport.fit_mode && (self.viewport.zoom - 1.0).abs() < 0.01;
+                let is_100 = has_photo
+                    && !self.viewport.fit_mode
+                    && (self.viewport.zoom_phys - 1.0).abs() < 0.01;
                 if ui
                     .add_enabled(
                         has_photo,
@@ -1425,6 +1482,65 @@ impl eframe::App for RawPickerApp {
                 {
                     self.toggle_fit_or_100_af();
                 }
+
+                let eff_zoom_phys = self.effective_zoom_phys();
+                let combo_selected = if self.viewport.fit_mode {
+                    viewer::zoom::fit_label(eff_zoom_phys)
+                } else {
+                    viewer::zoom::label(self.viewport.zoom_phys)
+                };
+                ui.add_enabled_ui(has_photo, |ui| {
+                    egui::ComboBox::from_id_salt("zoom_preset_combo")
+                        .width(84.0)
+                        .selected_text(combo_selected)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(self.viewport.fit_mode, "Fit")
+                                .clicked()
+                            {
+                                self.viewport = ViewportState::default();
+                            }
+                            for &preset in &viewer::zoom::PRESETS {
+                                let selected = !self.viewport.fit_mode
+                                    && (self.viewport.zoom_phys - preset).abs() < 1e-4;
+                                if ui
+                                    .selectable_label(selected, viewer::zoom::label(preset))
+                                    .clicked()
+                                {
+                                    if self.viewport.fit_mode {
+                                        self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+                                    }
+                                    self.viewport.fit_mode = false;
+                                    self.viewport.zoom_phys = preset;
+                                }
+                            }
+                        });
+
+                    let edit_id = ui.make_persistent_id("zoom_input_edit");
+                    let has_focus = ui.memory(|m| m.has_focus(edit_id));
+                    if !has_focus {
+                        self.zoom_input_text = viewer::zoom::label(eff_zoom_phys);
+                    }
+                    let te_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.zoom_input_text)
+                            .id(edit_id)
+                            .desired_width(56.0),
+                    );
+                    let cancelled =
+                        te_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if te_resp.lost_focus() && !cancelled {
+                        if let Some(parsed) = viewer::zoom::parse_zoom_input(&self.zoom_input_text) {
+                            if self.viewport.fit_mode {
+                                self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+                            }
+                            self.viewport.fit_mode = false;
+                            self.viewport.zoom_phys = parsed;
+                        }
+                        self.zoom_input_text = viewer::zoom::label(self.effective_zoom_phys());
+                    } else if cancelled {
+                        self.zoom_input_text = viewer::zoom::label(eff_zoom_phys);
+                    }
+                });
 
                 ui.separator();
 
@@ -2094,60 +2210,100 @@ impl RawPickerApp {
             return;
         };
 
+        let ppp = ui.ctx().pixels_per_point();
         let ow = photo.oriented_w.max(1) as f32;
         let oh = photo.oriented_h.max(1) as f32;
-        let fit_zoom = (viewport_rect.width() / ow)
-            .min(viewport_rect.height() / oh)
-            .max(0.01);
+        let fit_zoom_phys = ((viewport_rect.width() * ppp) / ow)
+            .min((viewport_rect.height() * ppp) / oh)
+            .max(0.0001);
+        self.last_fit_zoom_phys = Some(fit_zoom_phys);
 
         // Handle double-click toggle Fit <-> 100% AF
         if response.double_clicked() {
             self.toggle_fit_or_100_af();
         }
 
-        // Handle wheel zoom around cursor
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if response.hovered() && scroll_y.abs() > 0.01 {
-            if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
-                let prev_zoom = if self.viewport.fit_mode {
-                    fit_zoom
-                } else {
-                    self.viewport.zoom
-                };
-                let prev_center = if self.viewport.fit_mode {
-                    egui::pos2(0.5, 0.5)
-                } else {
-                    self.viewport.pan_center_norm
-                };
-                let prev_rect = compute_image_screen_rect(viewport_rect, ow, oh, prev_zoom, prev_center);
-                let u = (hover_pos.x - prev_rect.left()) / prev_rect.width().max(1.0);
-                let v = (hover_pos.y - prev_rect.top()) / prev_rect.height().max(1.0);
-
-                let scale_factor = (1.0 + scroll_y * 0.0025).clamp(0.5, 2.0);
-                let new_zoom = (prev_zoom * scale_factor).clamp(fit_zoom * 0.25, 8.0);
-                let new_w = ow * new_zoom;
-                let new_h = oh * new_zoom;
-                let new_tl_x = hover_pos.x - u * new_w;
-                let new_tl_y = hover_pos.y - v * new_h;
-                let new_cx = ((viewport_rect.center().x - new_tl_x) / new_w).clamp(-0.1, 1.1);
-                let new_cy = ((viewport_rect.center().y - new_tl_y) / new_h).clamp(-0.1, 1.1);
-
-                self.viewport.fit_mode = false;
-                self.viewport.zoom = new_zoom;
-                self.viewport.pan_center_norm = egui::pos2(new_cx, new_cy);
+        // Handle wheel zoom around cursor using raw_scroll_delta + accumulator
+        const WHEEL_STEP_POINTS: f32 = 40.0;
+        let raw_scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+        if response.hovered() && raw_scroll_y.abs() > 0.001 {
+            if self.scroll_accum != 0.0 && raw_scroll_y.signum() != self.scroll_accum.signum() {
+                self.scroll_accum = 0.0;
             }
+            self.scroll_accum += raw_scroll_y;
+            let mut steps = 0i32;
+            while self.scroll_accum.abs() >= WHEEL_STEP_POINTS {
+                if self.scroll_accum > 0.0 {
+                    self.scroll_accum -= WHEEL_STEP_POINTS;
+                    steps += 1;
+                } else {
+                    self.scroll_accum += WHEEL_STEP_POINTS;
+                    steps -= 1;
+                }
+            }
+            if steps != 0 {
+                let prev_zoom_phys = if self.viewport.fit_mode {
+                    fit_zoom_phys
+                } else {
+                    self.viewport.zoom_phys
+                };
+                let mut new_zoom_phys = prev_zoom_phys;
+                let dir = steps.signum();
+                for _ in 0..steps.abs() {
+                    new_zoom_phys = viewer::zoom::next_preset(new_zoom_phys, dir);
+                }
+                if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    let prev_zoom_points = viewer::zoom::phys_to_points(prev_zoom_phys, ppp);
+                    let prev_center = if self.viewport.fit_mode {
+                        egui::pos2(0.5, 0.5)
+                    } else {
+                        self.viewport.pan_center_norm
+                    };
+                    let prev_rect = compute_image_screen_rect(
+                        viewport_rect,
+                        ow,
+                        oh,
+                        prev_zoom_points,
+                        prev_center,
+                        ppp,
+                    );
+                    let u = (hover_pos.x - prev_rect.left()) / prev_rect.width().max(1.0);
+                    let v = (hover_pos.y - prev_rect.top()) / prev_rect.height().max(1.0);
+
+                    let new_zoom_points = viewer::zoom::phys_to_points(new_zoom_phys, ppp);
+                    let new_w = ow * new_zoom_points;
+                    let new_h = oh * new_zoom_points;
+                    let new_tl_x = hover_pos.x - u * new_w;
+                    let new_tl_y = hover_pos.y - v * new_h;
+                    let new_cx = ((viewport_rect.center().x - new_tl_x) / new_w).clamp(-0.1, 1.1);
+                    let new_cy = ((viewport_rect.center().y - new_tl_y) / new_h).clamp(-0.1, 1.1);
+
+                    self.viewport.fit_mode = false;
+                    self.viewport.zoom_phys = new_zoom_phys;
+                    self.viewport.pan_center_norm = egui::pos2(new_cx, new_cy);
+                } else {
+                    if self.viewport.fit_mode {
+                        self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+                    }
+                    self.viewport.fit_mode = false;
+                    self.viewport.zoom_phys = new_zoom_phys;
+                }
+            }
+        } else if !response.hovered() {
+            self.scroll_accum = 0.0;
         }
 
         // Handle left-click drag pan
         if response.dragged_by(egui::PointerButton::Primary) {
             if self.viewport.fit_mode {
                 self.viewport.fit_mode = false;
-                self.viewport.zoom = fit_zoom;
+                self.viewport.zoom_phys = fit_zoom_phys;
                 self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
             }
             let delta = response.drag_delta();
-            let cur_w = (ow * self.viewport.zoom).max(1.0);
-            let cur_h = (oh * self.viewport.zoom).max(1.0);
+            let zoom_points = viewer::zoom::phys_to_points(self.viewport.zoom_phys, ppp);
+            let cur_w = (ow * zoom_points).max(1.0);
+            let cur_h = (oh * zoom_points).max(1.0);
             self.viewport.pan_center_norm.x =
                 (self.viewport.pan_center_norm.x - delta.x / cur_w).clamp(-0.1, 1.1);
             self.viewport.pan_center_norm.y =
@@ -2159,17 +2315,19 @@ impl RawPickerApp {
             return;
         };
 
-        let eff_zoom = if self.viewport.fit_mode {
-            fit_zoom
+        let eff_zoom_phys = if self.viewport.fit_mode {
+            fit_zoom_phys
         } else {
-            self.viewport.zoom
+            self.viewport.zoom_phys
         };
+        let eff_zoom_points = viewer::zoom::phys_to_points(eff_zoom_phys, ppp);
         let eff_center = if self.viewport.fit_mode {
             egui::pos2(0.5, 0.5)
         } else {
             self.viewport.pan_center_norm
         };
-        let img_rect = compute_image_screen_rect(viewport_rect, ow, oh, eff_zoom, eff_center);
+        let img_rect =
+            compute_image_screen_rect(viewport_rect, ow, oh, eff_zoom_points, eff_center, ppp);
 
         let painter = ui.painter_at(viewport_rect);
         let display_tex_id = match self.display_source {
@@ -2237,11 +2395,10 @@ impl RawPickerApp {
         }
 
         // Zoom percentage badge in bottom-right of viewport
-        let zoom_pct = (eff_zoom * 100.0).round() as i32;
         let zoom_text = if self.viewport.fit_mode {
-            format!("Fit ({zoom_pct}%)")
+            viewer::zoom::fit_label(eff_zoom_phys)
         } else {
-            format!("{zoom_pct}%")
+            viewer::zoom::label(eff_zoom_phys)
         };
         draw_text_pill(
             &painter,
@@ -2845,12 +3002,18 @@ fn compute_image_screen_rect(
     viewport_rect: egui::Rect,
     oriented_w: f32,
     oriented_h: f32,
-    zoom: f32,
+    zoom_points: f32,
     center_norm: egui::Pos2,
+    ppp: f32,
 ) -> egui::Rect {
-    let size = egui::vec2(oriented_w * zoom, oriented_h * zoom);
-    let top_left = viewport_rect.center() - egui::vec2(center_norm.x * size.x, center_norm.y * size.y);
-    egui::Rect::from_min_size(top_left, size)
+    let size = egui::vec2(oriented_w * zoom_points, oriented_h * zoom_points);
+    let raw_min =
+        viewport_rect.center() - egui::vec2(center_norm.x * size.x, center_norm.y * size.y);
+    let snapped_min = egui::pos2(
+        viewer::zoom::snap_rect_min(raw_min.x, ppp),
+        viewer::zoom::snap_rect_min(raw_min.y, ppp),
+    );
+    egui::Rect::from_min_size(snapped_min, size)
 }
 
 fn norm_rect_to_screen(norm_rect: egui::Rect, target_rect: egui::Rect) -> egui::Rect {

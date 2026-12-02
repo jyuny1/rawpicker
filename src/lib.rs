@@ -12,3 +12,4 @@ pub mod meta;
 pub mod nef_writer;
 pub mod sharpness;
 pub mod synth;
+pub mod viewer;
