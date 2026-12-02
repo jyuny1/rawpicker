@@ -2792,44 +2792,8 @@ impl eframe::App for RawPickerApp {
 
                 let in_single = self.view_mode == ViewMode::Single;
                 let has_photo = in_single && self.current_photo().is_some();
-                if ui
-                    .add_enabled(
-                        has_photo,
-                        egui::Button::new("Fit [0]").selected(self.viewport.fit_mode),
-                    )
-                    .clicked()
-                {
-                    self.viewport = ViewportState::default();
-                }
-                let is_100 = has_photo
-                    && !self.viewport.fit_mode
-                    && (self.viewport.zoom_phys - 1.0).abs() < 0.01;
-                if ui
-                    .add_enabled(
-                        has_photo,
-                        egui::Button::new("100% AF [Z]").selected(is_100),
-                    )
-                    .clicked()
-                {
-                    self.toggle_fit_or_100_af();
-                }
 
                 let eff_zoom_phys = self.effective_zoom_phys();
-                let zoom_pill_text = if has_photo {
-                    viewer::zoom::label(eff_zoom_phys)
-                } else {
-                    "--".to_string()
-                };
-                draw_pill(
-                    ui,
-                    &zoom_pill_text,
-                    egui::Color32::from_gray(32),
-                    if has_photo {
-                        egui::Color32::from_gray(215)
-                    } else {
-                        egui::Color32::from_gray(115)
-                    },
-                );
                 let combo_selected = if self.viewport.fit_mode {
                     viewer::zoom::fit_label(eff_zoom_phys)
                 } else {
