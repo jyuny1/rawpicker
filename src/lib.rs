@@ -11,6 +11,8 @@ pub mod focus_gpu;
 pub mod focus_synth;
 pub mod meta;
 pub mod nef_writer;
+pub mod pureraw;
 pub mod sharpness;
 pub mod synth;
+pub mod triage;
 pub mod viewer;

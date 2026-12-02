@@ -254,11 +254,20 @@ fn read_header_prefix(file: &mut File, max_bytes: usize) -> std::io::Result<Vec<
     Ok(buf)
 }
 
-/// Fast header-only thumbnail JPEG extractor reading at most 384 KB unless a seek is required.
-pub fn extract_thumbnail_jpeg_from_file(path: &Path) -> Option<(Vec<u8>, u16, ColorSpace)> {
-    let mut file = File::open(path).ok()?;
-    let header_buf = read_header_prefix(&mut file, THUMB_HEADER_READ_BYTES).ok()?;
-    let (orientation, color_space, candidates) = collect_thumbnail_candidates(&header_buf)?;
+/// Thumbnail JPEG bytes together with orientation, color space, and optional EXIF summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThumbnailWithMeta {
+    pub jpeg_bytes: Vec<u8>,
+    pub orientation: u16,
+    pub color_space: ColorSpace,
+    pub exif: Option<crate::meta::NikonExifSummary>,
+}
+
+fn extract_thumbnail_from_open_file(
+    file: &mut File,
+    header_buf: &[u8],
+) -> Option<(Vec<u8>, u16, ColorSpace)> {
+    let (orientation, color_space, candidates) = collect_thumbnail_candidates(header_buf)?;
     let (offset, length) = select_thumbnail_jpeg_candidate(&candidates)?;
     if length == 0 || length > MAX_THUMB_JPEG_BYTES {
         return None;
@@ -282,6 +291,30 @@ pub fn extract_thumbnail_jpeg_from_file(path: &Path) -> Option<(Vec<u8>, u16, Co
     } else {
         None
     }
+}
+
+/// Fast header-only thumbnail JPEG extractor reading at most 384 KB unless a seek is required.
+pub fn extract_thumbnail_jpeg_from_file(path: &Path) -> Option<(Vec<u8>, u16, ColorSpace)> {
+    let mut file = File::open(path).ok()?;
+    let header_buf = read_header_prefix(&mut file, THUMB_HEADER_READ_BYTES).ok()?;
+    extract_thumbnail_from_open_file(&mut file, &header_buf)
+}
+
+/// Extracts the thumbnail JPEG and Nikon EXIF metadata from a single 384 KB header read.
+///
+/// Only seeks past the 384 KB header buffer if the selected thumbnail JPEG lies beyond it.
+pub fn extract_thumbnail_and_metadata_from_file(path: &Path) -> Option<ThumbnailWithMeta> {
+    let mut file = File::open(path).ok()?;
+    let header_buf = read_header_prefix(&mut file, THUMB_HEADER_READ_BYTES).ok()?;
+    let (jpeg_bytes, orientation, color_space) =
+        extract_thumbnail_from_open_file(&mut file, &header_buf)?;
+    let exif = crate::meta::parse_nikon_metadata(&header_buf).ok();
+    Some(ThumbnailWithMeta {
+        jpeg_bytes,
+        orientation,
+        color_space,
+        exif,
+    })
 }
 
 #[cfg(test)]
@@ -414,5 +447,40 @@ mod tests {
         assert_eq!(thumb6.len(), 134 * 1024);
         assert_eq!(orient6, 6);
         assert_eq!(cs6, ColorSpace::Srgb);
+    }
+
+    #[test]
+    fn test_extract_thumbnail_and_metadata_from_file() {
+        let af_info2 = build_af_info2_v0400(true, 207, 8256, 5504, 4142, 2763, 418, 418, 1);
+        let mut preview_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        preview_jpeg.resize(24 * 1024, 0x5A);
+        let mut full_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        full_jpeg.resize(64 * 1024, 0xAA);
+
+        let nef = build_synthetic_nef(
+            true,
+            true,
+            b"AF-C  ",
+            &af_info2,
+            &preview_jpeg,
+            &full_jpeg,
+        );
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = std::env::temp_dir().join(format!("rawpicker_meta_thumb_{unique}.nef"));
+        std::fs::write(&tmp_path, &nef).expect("write temp nef");
+
+        let result =
+            extract_thumbnail_and_metadata_from_file(&tmp_path).expect("thumb + meta extracted");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(result.jpeg_bytes, preview_jpeg);
+        assert_eq!(result.orientation, 1);
+        assert_eq!(result.color_space, ColorSpace::Srgb);
+        let exif = result.exif.expect("exif parsed from header buffer");
+        assert_eq!(exif.iso, Some(640));
+        assert_eq!(exif.focal_length_mm, Some(400.0));
     }
 }
