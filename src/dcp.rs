@@ -1008,6 +1008,106 @@ fn adobe_standard_profile_dirs() -> [PathBuf; 2] {
     ]
 }
 
+fn is_dcp_file_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dcp"))
+}
+
+fn collect_dcps_from_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_dcp_file_name)
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn dedup_and_sort_dcp_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen_names: Vec<String> = Vec::new();
+    let mut deduped: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_dcp_file_name(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if seen_names.iter().any(|existing| existing == &lower) {
+            continue;
+        }
+        seen_names.push(lower);
+        deduped.push(path);
+    }
+
+    deduped.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        an.to_ascii_lowercase()
+            .cmp(&bn.to_ascii_lowercase())
+            .then_with(|| an.cmp(bn))
+            .then_with(|| a.cmp(b))
+    });
+    deduped
+}
+
+fn collect_camera_dcps_in_dirs(
+    camera_dirs: &[PathBuf],
+    adobe_std_dirs: &[PathBuf],
+    adobe_std_name: Option<&str>,
+    custom_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in camera_dirs {
+        collect_dcps_from_dir(dir, &mut found);
+    }
+    if let Some(std_name) = adobe_std_name {
+        for dir in adobe_std_dirs {
+            if let Some(p) = find_file_case_insensitive(dir, std_name) {
+                found.push(p);
+            }
+        }
+    }
+    for dir in custom_dirs {
+        collect_dcps_from_dir(dir, &mut found);
+    }
+    dedup_and_sort_dcp_paths(found)
+}
+
+/// Lists all `.dcp` profiles available for the given camera `make` and `model`,
+/// de-duplicated and sorted by file name.
+pub fn list_camera_dcps(make: &str, model: &str) -> Vec<PathBuf> {
+    let custom_dirs = custom_profile_dirs();
+    if let Some(folder) = camera_profile_folder_name(make, model) {
+        let camera_dirs = adobe_camera_profile_dirs(&folder);
+        let adobe_std_dirs = adobe_standard_profile_dirs();
+        let adobe_std_name = format!("{folder} Adobe Standard.dcp");
+        collect_camera_dcps_in_dirs(
+            &camera_dirs,
+            &adobe_std_dirs,
+            Some(&adobe_std_name),
+            &custom_dirs,
+        )
+    } else {
+        collect_camera_dcps_in_dirs(&[], &[], None, &custom_dirs)
+    }
+}
+
 fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> {
     let exact = dir.join(target_name);
     if exact.is_file() {
@@ -1494,6 +1594,89 @@ mod tests {
         );
 
         assert!(camera_dcp_candidates("NIKON CORPORATION", "   ", None).is_none());
+    }
+
+    #[test]
+    fn test_dedup_and_sort_dcp_paths_pure() {
+        let inputs = vec![
+            PathBuf::from("/a/Nikon D300S Camera Vivid.DCP"),
+            PathBuf::from("/b/readme.txt"),
+            PathBuf::from("/a/Nikon D300S Camera Neutral.dcp"),
+            PathBuf::from("/c/nikon d300s camera neutral.dcp"),
+            PathBuf::from("/a/Nikon D300S Adobe Standard.dcp"),
+        ];
+        let out = dedup_and_sort_dcp_paths(inputs);
+        let names: Vec<&str> = out
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Nikon D300S Adobe Standard.dcp",
+                "Nikon D300S Camera Neutral.dcp",
+                "Nikon D300S Camera Vivid.DCP",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_collect_camera_dcps_in_temp_dirs() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "rawpicker_dcp_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+
+        let cam_dir = root.join("Camera").join("Nikon D300S");
+        let std_dir = root.join("Adobe Standard");
+        let custom_dir = root.join("custom");
+        fs::create_dir_all(&cam_dir).unwrap();
+        fs::create_dir_all(&std_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+
+        fs::write(cam_dir.join("Nikon D300S Camera Neutral v4.dcp"), b"").unwrap();
+        fs::write(cam_dir.join("Nikon D300S Camera Standard.DCP"), b"").unwrap();
+        fs::write(cam_dir.join("ignore.txt"), b"").unwrap();
+        fs::create_dir_all(cam_dir.join("subdir.dcp")).unwrap();
+
+        fs::write(std_dir.join("Nikon D300S Adobe Standard.dcp"), b"").unwrap();
+        fs::write(std_dir.join("Other Camera Adobe Standard.dcp"), b"").unwrap();
+
+        fs::write(custom_dir.join("Custom Look.dcp"), b"").unwrap();
+        fs::write(custom_dir.join("nikon d300s camera standard.dcp"), b"").unwrap();
+
+        let listed = collect_camera_dcps_in_dirs(
+            &[cam_dir],
+            &[std_dir],
+            Some("Nikon D300S Adobe Standard.dcp"),
+            &[custom_dir],
+        );
+        let names: Vec<&str> = listed
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Custom Look.dcp",
+                "Nikon D300S Adobe Standard.dcp",
+                "Nikon D300S Camera Neutral v4.dcp",
+                "Nikon D300S Camera Standard.DCP",
+            ]
+        );
     }
 
     #[test]

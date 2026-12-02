@@ -100,6 +100,7 @@ enum WorkerCmd {
         dst_color_space: ColorSpace,
         show_clip: bool,
         use_dcp: bool,
+        dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
     },
     ReDevelopRaw {
@@ -109,6 +110,7 @@ enum WorkerCmd {
         dst_color_space: ColorSpace,
         show_clip: bool,
         use_dcp: bool,
+        dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
     },
     LoadEmbeddedJpeg {
@@ -194,8 +196,10 @@ struct RawDirectPayload {
     color_space: ColorSpace,
     show_clip: bool,
     use_dcp: bool,
+    dcp_override: Option<PathBuf>,
     black_level_fix_enabled: bool,
     dcp_profile_name: Option<String>,
+    dcp_error: Option<String>,
     orig_w: usize,
     orig_h: usize,
     oriented_w: usize,
@@ -217,8 +221,10 @@ enum WorkerEvent {
         color_space: ColorSpace,
         show_clip: bool,
         use_dcp: bool,
+        dcp_override: Option<PathBuf>,
         black_level_fix_enabled: bool,
         dcp_profile_name: Option<String>,
+        dcp_error: Option<String>,
     },
     AnalysisReady(Box<AnalysisPayload>),
     PreviewError {
@@ -260,6 +266,7 @@ struct RawPreview {
     color_space: ColorSpace,
     show_clip: bool,
     use_dcp: bool,
+    dcp_override: Option<PathBuf>,
     black_level_fix_enabled: bool,
 }
 
@@ -269,6 +276,7 @@ struct CachedPhoto {
     jpeg_preview: Option<JpegPreview>,
     raw_preview: Option<RawPreview>,
     dcp_profile_name: Option<String>,
+    dcp_error: Option<String>,
     loupe_af_rect_norm: Option<egui::Rect>,
     orig_w: usize,
     orig_h: usize,
@@ -329,6 +337,8 @@ struct RawPickerApp {
     raw_exposure_ev: f32,
     raw_show_clip: bool,
     raw_use_dcp: bool,
+    dcp_choice_by_model: HashMap<String, Option<PathBuf>>,
+    dcp_list_cache: HashMap<(String, String), Vec<PathBuf>>,
     black_level_fix_enabled: bool,
     display_color_space: ColorSpace,
     color_tex_seq: u64,
@@ -400,6 +410,8 @@ impl RawPickerApp {
             raw_exposure_ev: 0.0,
             raw_show_clip: false,
             raw_use_dcp: true,
+            dcp_choice_by_model: HashMap::new(),
+            dcp_list_cache: HashMap::new(),
             black_level_fix_enabled: true,
             display_color_space: ColorSpace::Srgb,
             color_tex_seq: 0,
@@ -551,6 +563,8 @@ impl RawPickerApp {
                 let needs_analysis = item.analysis.is_none() && item.analysis_error.is_none();
                 let needs_jpeg =
                     self.display_source == DisplaySource::EmbeddedJpeg && item.jpeg_preview.is_none();
+                let desired_dcp_override =
+                    self.current_dcp_override_for_model(item.exif.camera_model.as_deref());
                 let needs_redevelop = self.display_source == DisplaySource::GpuRaw
                     && item.analysis.as_ref().is_some_and(|a| a.used_gpu)
                     && !item.raw_preview.as_ref().is_some_and(|rp| {
@@ -558,6 +572,7 @@ impl RawPickerApp {
                             && rp.color_space == self.display_color_space
                             && rp.show_clip == self.raw_show_clip
                             && rp.use_dcp == self.raw_use_dcp
+                            && rp.dcp_override == desired_dcp_override
                             && rp.black_level_fix_enabled == self.black_level_fix_enabled
                     });
                 self.cache.push_front(item);
@@ -598,6 +613,7 @@ impl RawPickerApp {
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 use_dcp: self.raw_use_dcp,
+                dcp_choices: self.dcp_choice_by_model.clone(),
                 black_level_fix_enabled: self.black_level_fix_enabled,
             })
             .is_err()
@@ -607,6 +623,13 @@ impl RawPickerApp {
             self.loading_analysis = false;
             self.status_error = Some("Background worker channel disconnected.".to_string());
         }
+    }
+
+    fn current_dcp_override_for_model(&self, camera_model: Option<&str>) -> Option<PathBuf> {
+        camera_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten())
     }
 
     fn on_black_level_fix_toggled(&mut self) {
@@ -651,6 +674,7 @@ impl RawPickerApp {
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 use_dcp: self.raw_use_dcp,
+                dcp_choices: self.dcp_choice_by_model.clone(),
                 black_level_fix_enabled: self.black_level_fix_enabled,
             })
             .is_err()
@@ -677,6 +701,7 @@ impl RawPickerApp {
             dst_color_space: self.display_color_space,
             show_clip: self.raw_show_clip,
             use_dcp: self.raw_use_dcp,
+            dcp_choices: self.dcp_choice_by_model.clone(),
             black_level_fix_enabled: self.black_level_fix_enabled,
         });
     }
@@ -703,12 +728,15 @@ impl RawPickerApp {
         match self.display_source {
             DisplaySource::GpuRaw => {
                 let needs_redevelop = self.current_photo().is_some_and(|photo| {
+                    let desired_dcp_override =
+                        self.current_dcp_override_for_model(photo.exif.camera_model.as_deref());
                     photo.analysis.as_ref().is_some_and(|a| a.used_gpu)
                         && !photo.raw_preview.as_ref().is_some_and(|rp| {
                             (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
                                 && rp.color_space == self.display_color_space
                                 && rp.show_clip == self.raw_show_clip
                                 && rp.use_dcp == self.raw_use_dcp
+                                && rp.dcp_override == desired_dcp_override
                                 && rp.black_level_fix_enabled == self.black_level_fix_enabled
                         })
                 });
@@ -921,6 +949,7 @@ impl RawPickerApp {
                             jpeg_preview: Some(jpeg_preview),
                             raw_preview: None,
                             dcp_profile_name: None,
+                            dcp_error: None,
                             loupe_af_rect_norm: payload.loupe_af_rect_norm,
                             orig_w: payload.orig_w,
                             orig_h: payload.orig_h,
@@ -973,6 +1002,7 @@ impl RawPickerApp {
                         color_space: payload.color_space,
                         show_clip: payload.show_clip,
                         use_dcp: payload.use_dcp,
+                        dcp_override: payload.dcp_override,
                         black_level_fix_enabled: payload.black_level_fix_enabled,
                     };
 
@@ -993,6 +1023,7 @@ impl RawPickerApp {
                         jpeg_preview: existing_jpeg,
                         raw_preview: Some(raw_preview),
                         dcp_profile_name: payload.dcp_profile_name,
+                        dcp_error: payload.dcp_error,
                         loupe_af_rect_norm: payload.loupe_af_rect_norm,
                         orig_w: payload.orig_w,
                         orig_h: payload.orig_h,
@@ -1020,8 +1051,10 @@ impl RawPickerApp {
                     color_space,
                     show_clip,
                     use_dcp,
+                    dcp_override,
                     black_level_fix_enabled,
                     dcp_profile_name,
+                    dcp_error,
                 } => {
                     let is_current_photo = self
                         .selected_idx
@@ -1056,9 +1089,11 @@ impl RawPickerApp {
                             color_space,
                             show_clip,
                             use_dcp,
+                            dcp_override,
                             black_level_fix_enabled,
                         });
                         entry.dcp_profile_name = dcp_profile_name;
+                        entry.dcp_error = dcp_error;
                         if entry.loupe_af_rect_norm.is_none() {
                             entry.loupe_af_rect_norm = loupe_af_rect_norm;
                         }
@@ -1462,6 +1497,67 @@ impl eframe::App for RawPickerApp {
                             self.raw_use_dcp = !self.raw_use_dcp;
                             redevelop = true;
                         }
+                        ui.label("Profile:");
+                        let current_cam = self.current_photo().and_then(|p| {
+                            let model = p.exif.camera_model.as_deref()?.trim();
+                            if model.is_empty() {
+                                return None;
+                            }
+                            let make = p
+                                .exif
+                                .camera_make
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            Some((make, model.to_string()))
+                        });
+                        let available_dcps: Vec<PathBuf> =
+                            if let Some((ref make, ref model)) = current_cam {
+                                self.dcp_list_cache
+                                    .entry((make.clone(), model.clone()))
+                                    .or_insert_with(|| dcp::list_camera_dcps(make, model))
+                                    .clone()
+                            } else {
+                                Vec::new()
+                            };
+                        let model_key = current_cam.as_ref().map(|(_, m)| m.clone());
+                        let prev_choice = model_key
+                            .as_ref()
+                            .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten());
+                        let mut next_choice = prev_choice.clone();
+                        let selected_text = prev_choice
+                            .as_ref()
+                            .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "Auto".to_string());
+                        ui.add_enabled_ui(model_key.is_some(), |ui| {
+                            egui::ComboBox::from_id_salt("dcp_profile_combo")
+                                .width(200.0)
+                                .selected_text(selected_text)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut next_choice, None, "Auto");
+                                    for dcp_path in &available_dcps {
+                                        let label = dcp_path
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("Unknown");
+                                        ui.selectable_value(
+                                            &mut next_choice,
+                                            Some(dcp_path.clone()),
+                                            label,
+                                        );
+                                    }
+                                });
+                        });
+                        if let Some(ref model) = model_key {
+                            if next_choice != prev_choice {
+                                self.dcp_choice_by_model.insert(model.clone(), next_choice);
+                                if self.raw_use_dcp {
+                                    redevelop = true;
+                                }
+                            }
+                        }
                         ui.label("EV:");
                         let ev_resp = ui.add(
                             egui::Slider::new(&mut self.raw_exposure_ev, -3.0..=3.0)
@@ -1737,23 +1833,25 @@ impl RawPickerApp {
                 .unwrap_or(self.raw_use_dcp);
             let profile_line = if !active_dcp {
                 "Profile: Linear Matrix".to_string()
-            } else if let Some(ref dcp_name) = photo.dcp_profile_name {
-                match photo
-                    .exif
-                    .picture_control_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(pc_name) if !pc_name.eq_ignore_ascii_case(dcp_name) => {
-                        format!("Profile: {dcp_name} (DCP · {pc_name})")
-                    }
-                    _ => format!("Profile: {dcp_name} (DCP)"),
+            } else if let Some(ref err) = photo.dcp_error {
+                if let Some(ref dcp_name) = photo.dcp_profile_name {
+                    format!("Profile: {dcp_name} (DCP, fallback: {err})")
+                } else {
+                    format!("Profile: Linear Matrix ({err})")
                 }
+            } else if let Some(ref dcp_name) = photo.dcp_profile_name {
+                format!("Profile: {dcp_name} (DCP)")
             } else {
                 "Profile: Linear Matrix".to_string()
             };
-            ui.small(profile_line);
+            if active_dcp && photo.dcp_error.is_some() {
+                ui.small(
+                    egui::RichText::new(profile_line)
+                        .color(egui::Color32::from_rgb(255, 165, 90)),
+                );
+            } else {
+                ui.small(profile_line);
+            }
         }
 
         ui.add_space(4.0);
@@ -3207,24 +3305,110 @@ fn build_thumbnail_source(path: &Path) -> Option<ThumbSource> {
     })
 }
 
-fn resolve_dcp_for_exif(
+struct ResolvedDcp {
+    profile: Option<DcpProfile>,
+    file_stem: Option<String>,
+    dcp_override: Option<PathBuf>,
+    error: Option<String>,
+}
+
+fn path_file_stem(path: &Path) -> Option<String> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn selected_dcp_for_exif(
+    exif: &NikonExifSummary,
+    dcp_choices: &HashMap<String, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    exif.camera_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .and_then(|m| dcp_choices.get(m).cloned().flatten())
+}
+
+fn load_dcp_cached(
+    path: &Path,
+    dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
+) -> Result<DcpProfile, String> {
+    if let Some(cached) = dcp_cache.get(path) {
+        return Ok(cached.clone());
+    }
+    let loaded = dcp::load_dcp_file(path)?;
+    dcp_cache.insert(path.to_path_buf(), loaded.clone());
+    Ok(loaded)
+}
+
+fn resolve_auto_dcp(
     exif: &NikonExifSummary,
     dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
-) -> Option<DcpProfile> {
-    let model = exif.camera_model.as_deref()?;
+) -> (Option<DcpProfile>, Option<String>, Option<String>) {
+    let Some(model) = exif.camera_model.as_deref() else {
+        return (None, None, None);
+    };
     let make = exif.camera_make.as_deref().unwrap_or("");
-    let dcp_path = dcp::find_camera_dcp(
+    let Some(dcp_path) = dcp::find_camera_dcp(
         make,
         model,
         exif.picture_control_name.as_deref(),
         exif.picture_control_base.as_deref(),
-    )?;
-    if let Some(cached) = dcp_cache.get(&dcp_path) {
-        return Some(cached.clone());
+    ) else {
+        return (None, None, None);
+    };
+    match load_dcp_cached(&dcp_path, dcp_cache) {
+        Ok(loaded) => {
+            let stem =
+                path_file_stem(&dcp_path).or_else(|| dcp_display_name(&Some(loaded.clone())));
+            (Some(loaded), stem, None)
+        }
+        Err(err) => (None, None, Some(err)),
     }
-    let loaded = dcp::load_dcp_file(&dcp_path).ok()?;
-    dcp_cache.insert(dcp_path, loaded.clone());
-    Some(loaded)
+}
+
+fn resolve_dcp_for_exif(
+    exif: &NikonExifSummary,
+    manual_path: Option<&Path>,
+    dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
+) -> ResolvedDcp {
+    if let Some(path) = manual_path {
+        match load_dcp_cached(path, dcp_cache) {
+            Ok(loaded) => {
+                let stem =
+                    path_file_stem(path).or_else(|| dcp_display_name(&Some(loaded.clone())));
+                return ResolvedDcp {
+                    profile: Some(loaded),
+                    file_stem: stem,
+                    dcp_override: Some(path.to_path_buf()),
+                    error: None,
+                };
+            }
+            Err(err) => {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("profile");
+                let (auto_prof, auto_stem, _) = resolve_auto_dcp(exif, dcp_cache);
+                return ResolvedDcp {
+                    profile: auto_prof,
+                    file_stem: auto_stem,
+                    dcp_override: Some(path.to_path_buf()),
+                    error: Some(format!("Failed to load {name}: {err}")),
+                };
+            }
+        }
+    }
+
+    let (auto_prof, auto_stem, auto_err) = resolve_auto_dcp(exif, dcp_cache);
+    ResolvedDcp {
+        profile: auto_prof,
+        file_stem: auto_stem,
+        dcp_override: None,
+        error: auto_err,
+    }
 }
 
 fn dcp_display_name(dcp: &Option<DcpProfile>) -> Option<String> {
@@ -3310,7 +3494,7 @@ fn worker_loop(
     let ref_stats_res = focus::compute_reference_stats(&focus_params);
     let mut gpu_engine = FocusGpuEngine::new().ok();
     let mut dcp_cache: HashMap<PathBuf, DcpProfile> = HashMap::new();
-    let mut resident_photo: Option<(PathBuf, NikonExifSummary, Option<DcpProfile>, bool)> = None;
+    let mut resident_photo: Option<(PathBuf, NikonExifSummary, bool)> = None;
 
     while let Ok(mut cmd) = req_rx.recv() {
         while let Ok(newer) = req_rx.try_recv() {
@@ -3324,6 +3508,7 @@ fn worker_loop(
                         dst_color_space: cur_cs,
                         show_clip: cur_clip,
                         use_dcp: cur_dcp,
+                        dcp_choices: cur_choices,
                         black_level_fix_enabled: cur_bl_fix,
                     },
                     WorkerCmd::ReDevelopRaw {
@@ -3333,6 +3518,7 @@ fn worker_loop(
                         dst_color_space: new_cs,
                         show_clip: new_clip,
                         use_dcp: new_dcp,
+                        dcp_choices: new_choices,
                         black_level_fix_enabled: new_bl_fix,
                     },
                 ) if *cur_id == new_id && *cur_path == new_path => {
@@ -3341,6 +3527,7 @@ fn worker_loop(
                     *cur_cs = new_cs;
                     *cur_clip = new_clip;
                     *cur_dcp = new_dcp;
+                    *cur_choices = new_choices;
                     *cur_bl_fix = new_bl_fix;
                 }
                 (
@@ -3372,6 +3559,7 @@ fn worker_loop(
                 dst_color_space,
                 show_clip,
                 use_dcp,
+                dcp_choices,
                 black_level_fix_enabled,
             } => {
                 if latest_job_id.load(Ordering::Relaxed) != job_id {
@@ -3426,10 +3614,11 @@ fn worker_loop(
                         }
                     };
 
-                    let active_dcp = resolve_dcp_for_exif(&exif, &mut dcp_cache);
-                    let dcp_name = dcp_display_name(&active_dcp);
+                    let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
+                    let resolved_dcp =
+                        resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
                     if let Some(ref mut engine) = gpu_engine {
-                        engine.set_dcp_profile(active_dcp.clone());
+                        engine.set_dcp_profile(resolved_dcp.profile.clone());
                     }
 
                     match run_stage2_analysis(
@@ -3446,7 +3635,6 @@ fn worker_loop(
                                 resident_photo = Some((
                                     path.clone(),
                                     exif.clone(),
-                                    active_dcp,
                                     black_level_fix_enabled,
                                 ));
                             } else {
@@ -3485,8 +3673,10 @@ fn worker_loop(
                                                     color_space: dst_color_space,
                                                     show_clip,
                                                     use_dcp,
+                                                    dcp_override: resolved_dcp.dcp_override,
                                                     black_level_fix_enabled,
-                                                    dcp_profile_name: dcp_name,
+                                                    dcp_profile_name: resolved_dcp.file_stem,
+                                                    dcp_error: resolved_dcp.error,
                                                     orig_w,
                                                     orig_h,
                                                     oriented_w,
@@ -3565,13 +3755,13 @@ fn worker_loop(
                     }
                 };
 
-                let active_dcp = if gpu_engine.is_some() {
-                    resolve_dcp_for_exif(&exif, &mut dcp_cache)
-                } else {
-                    None
-                };
-                if let Some(ref mut engine) = gpu_engine {
-                    engine.set_dcp_profile(active_dcp.clone());
+                if gpu_engine.is_some() {
+                    let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
+                    let resolved_dcp =
+                        resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
+                    if let Some(ref mut engine) = gpu_engine {
+                        engine.set_dcp_profile(resolved_dcp.profile);
+                    }
                 }
 
                 match run_stage2_analysis(
@@ -3585,12 +3775,8 @@ fn worker_loop(
                     Ok(metrics) => {
                         let used_gpu = metrics.used_gpu;
                         if used_gpu {
-                            resident_photo = Some((
-                                path.clone(),
-                                exif.clone(),
-                                active_dcp,
-                                black_level_fix_enabled,
-                            ));
+                            resident_photo =
+                                Some((path.clone(), exif.clone(), black_level_fix_enabled));
                         } else {
                             resident_photo = None;
                         }
@@ -3661,6 +3847,7 @@ fn worker_loop(
                 dst_color_space,
                 show_clip,
                 use_dcp,
+                dcp_choices,
                 black_level_fix_enabled,
             } => {
                 if latest_job_id.load(Ordering::Relaxed) != job_id {
@@ -3670,11 +3857,11 @@ fn worker_loop(
                     continue;
                 };
 
-                let resident_info = match resident_photo {
-                    Some((ref p, ref ex, ref dcp, bl_fix))
+                let resident_exif = match resident_photo {
+                    Some((ref p, ref ex, bl_fix))
                         if p == &path && bl_fix == black_level_fix_enabled =>
                     {
-                        Some((ex.clone(), dcp.clone()))
+                        Some(ex.clone())
                     }
                     _ => match upload_path_to_gpu_for_develop(
                         &path,
@@ -3682,14 +3869,9 @@ fn worker_loop(
                         black_level_fix_enabled,
                     ) {
                         Ok(ex) => {
-                            let dcp = resolve_dcp_for_exif(&ex, &mut dcp_cache);
-                            resident_photo = Some((
-                                path.clone(),
-                                ex.clone(),
-                                dcp.clone(),
-                                black_level_fix_enabled,
-                            ));
-                            Some((ex, dcp))
+                            resident_photo =
+                                Some((path.clone(), ex.clone(), black_level_fix_enabled));
+                            Some(ex)
                         }
                         Err(_) => {
                             resident_photo = None;
@@ -3698,7 +3880,7 @@ fn worker_loop(
                     },
                 };
 
-                let Some((exif, active_dcp)) = resident_info else {
+                let Some(exif) = resident_exif else {
                     continue;
                 };
 
@@ -3706,8 +3888,10 @@ fn worker_loop(
                     continue;
                 }
 
-                engine.set_dcp_profile(active_dcp.clone());
-                let dcp_name = dcp_display_name(&active_dcp);
+                let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
+                let resolved_dcp =
+                    resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
+                engine.set_dcp_profile(resolved_dcp.profile);
 
                 if let Ok(dev_out) =
                     engine.develop_resident_raw(exposure_ev, dst_color_space, show_clip, use_dcp)
@@ -3727,8 +3911,10 @@ fn worker_loop(
                             color_space: dst_color_space,
                             show_clip,
                             use_dcp,
+                            dcp_override: resolved_dcp.dcp_override,
                             black_level_fix_enabled,
-                            dcp_profile_name: dcp_name,
+                            dcp_profile_name: resolved_dcp.file_stem,
+                            dcp_error: resolved_dcp.error,
                         });
                         egui_ctx.request_repaint();
                     }
