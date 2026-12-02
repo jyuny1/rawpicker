@@ -3211,7 +3211,11 @@ fn resolve_dcp_for_exif(
     exif: &NikonExifSummary,
     dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
 ) -> Option<DcpProfile> {
-    let dcp_path = dcp::find_nikon_z8_dcp(
+    let model = exif.camera_model.as_deref()?;
+    let make = exif.camera_make.as_deref().unwrap_or("");
+    let dcp_path = dcp::find_camera_dcp(
+        make,
+        model,
         exif.picture_control_name.as_deref(),
         exif.picture_control_base.as_deref(),
     )?;
