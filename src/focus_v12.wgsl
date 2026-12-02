@@ -843,6 +843,15 @@ fn gamut_compress_dst(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn soft_cap(x: f32, knee: f32, limit: f32) -> f32 {
+    if (x <= knee) {
+        return x;
+    }
+    let span = limit - knee;
+    let d = x - knee;
+    return knee + span * d / (d + span);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ox = gid.x;
@@ -1081,8 +1090,8 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (h_out >= 6.0 || h_out < 0.0) {
                     h_out = 0.0;
                 }
-                let s_out = clamp(s * delta_hsv.y, 0.0, 1.0);
-                let v_out = clamp(v * delta_hsv.z, 0.0, 1.0);
+                let s_out = clamp(s * soft_cap(delta_hsv.y, 1.05, 1.20), 0.0, 1.0);
+                let v_out = clamp(v * soft_cap(delta_hsv.z, 1.02, 1.06), 0.0, 1.0);
 
                 var rgb_out = hsv_to_rgb(vec3<f32>(h_out, s_out, v_out));
                 if (dev_params.look_encoding == 1u) {

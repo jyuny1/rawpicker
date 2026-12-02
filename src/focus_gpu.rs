@@ -2343,4 +2343,70 @@ mod tests {
             }
         }
     }
+
+    fn soft_cap_cpu(x: f32, knee: f32, limit: f32) -> f32 {
+        if x <= knee {
+            return x;
+        }
+        let span = limit - knee;
+        let d = x - knee;
+        knee + span * d / (d + span)
+    }
+
+    #[test]
+    fn test_soft_cap_below_or_equal_knee_unchanged() {
+        for (knee, limit) in [(1.05_f32, 1.20_f32), (1.02_f32, 1.06_f32)] {
+            for x in [0.0_f32, 0.5, 1.0, knee] {
+                assert_eq!(soft_cap_cpu(x, knee, limit), x);
+            }
+        }
+    }
+
+    #[test]
+    fn test_soft_cap_continuity_and_derivative_at_knee() {
+        let eps = 1e-4_f32;
+        for (knee, limit) in [(1.05_f32, 1.20_f32), (1.02_f32, 1.06_f32)] {
+            let y_at = soft_cap_cpu(knee, knee, limit);
+            let y_below = soft_cap_cpu(knee - eps, knee, limit);
+            let y_above = soft_cap_cpu(knee + eps, knee, limit);
+
+            assert!((y_at - knee).abs() < 1e-7);
+            assert!((y_at - y_below).abs() < 2.0 * eps);
+            assert!((y_above - y_at).abs() < 2.0 * eps);
+
+            let left_slope = (y_at - y_below) / eps;
+            let right_slope = (y_above - y_at) / eps;
+            assert!((left_slope - 1.0).abs() < 1e-2);
+            assert!((right_slope - 1.0).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn test_soft_cap_monotonic_and_bounded_for_z8_dcp_spikes() {
+        // Extreme Nikon Z 8 Camera Standard DCP dS values with (1.05, 1.20)
+        let ds_samples = [1.05_f32, 1.20, 1.60, 2.30, 3.10];
+        let mut prev_ds = soft_cap_cpu(0.9_f32, 1.05, 1.20);
+        for &ds in &ds_samples {
+            let capped = soft_cap_cpu(ds, 1.05, 1.20);
+            assert!(capped.is_finite());
+            assert!(capped > prev_ds);
+            assert!(capped < 1.20);
+            prev_ds = capped;
+        }
+        assert!(soft_cap_cpu(2.30, 1.05, 1.20) < 1.20);
+        assert!(soft_cap_cpu(3.10, 1.05, 1.20) < 1.20);
+
+        // Extreme Nikon Z 8 Camera Standard DCP dV values with (1.02, 1.06)
+        let dv_samples = [1.02_f32, 1.10, 1.20, 1.28, 1.47];
+        let mut prev_dv = soft_cap_cpu(0.9_f32, 1.02, 1.06);
+        for &dv in &dv_samples {
+            let capped = soft_cap_cpu(dv, 1.02, 1.06);
+            assert!(capped.is_finite());
+            assert!(capped > prev_dv);
+            assert!(capped < 1.06);
+            prev_dv = capped;
+        }
+        assert!(soft_cap_cpu(1.28, 1.02, 1.06) < 1.06);
+        assert!(soft_cap_cpu(1.47, 1.02, 1.06) < 1.06);
+    }
 }
