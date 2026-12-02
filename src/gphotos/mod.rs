@@ -17,8 +17,8 @@ pub use oauth::{
     AccountStatus, IdTokenClaims, InstalledClientConfig, StoredToken, GPHOTOS_SCOPES,
 };
 pub use plan::{
-    build_backup_plan, filter_files_by_scope, BackupPlan, BackupScope, PlannedFile,
-    PlannedFileStatus,
+    build_backup_plan, filter_files_by_scope, BackupPlan, BackupPlanRequest, BackupScope,
+    PlannedFile, PlannedFileStatus,
 };
 
 use sha2::{Digest, Sha256};
