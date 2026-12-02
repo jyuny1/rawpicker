@@ -393,7 +393,7 @@ impl PyramidTextures {
         dst_cs: ColorSpace,
     ) {
         for lvl in new_levels {
-            if lvl.level < viewer::pyramid::PYRAMID_LEVELS {
+            if lvl.level < viewer::pyramid::PYRAMID_LEVELS && self.levels[lvl.level].is_none() {
                 self.sizes[lvl.level] = lvl.size;
                 let img = build_color_image_from_rgba(lvl.size, &lvl.rgba, src_cs, dst_cs);
                 let tex = ctx.load_texture(
@@ -434,8 +434,6 @@ impl PyramidTextures {
 struct JpegPreview {
     pyramid: PyramidTextures,
     color_space: ColorSpace,
-    loupe_src_rgba: Vec<u8>,
-    loupe_tex_size: [usize; 2],
     loupe_tex: egui::TextureHandle,
     reduced_resolution: bool,
 }
@@ -533,6 +531,7 @@ struct RawPickerApp {
     last_fit_zoom_phys: Option<f32>,
     scroll_accum: f32,
     zoom_input_text: String,
+    zoom_input_dirty: bool,
     max_texture_side: usize,
     level_req_key: Option<(u64, PathBuf, DisplaySource, usize)>,
     exact_state: ExactScaleState,
@@ -550,6 +549,7 @@ impl RawPickerApp {
         initial_file: Option<PathBuf>,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let max_texture_side = cc
             .wgpu_render_state
@@ -622,6 +622,7 @@ impl RawPickerApp {
             last_fit_zoom_phys: None,
             scroll_accum: 0.0,
             zoom_input_text: "Fit".to_string(),
+            zoom_input_dirty: false,
             max_texture_side,
             level_req_key: None,
             exact_state: ExactScaleState::default(),
@@ -648,7 +649,9 @@ impl RawPickerApp {
                 self.files = files;
                 self.cache.clear();
                 self.viewport = ViewportState::default();
+                self.last_fit_zoom_phys = None;
                 self.scroll_accum = 0.0;
+                self.zoom_input_dirty = false;
                 self.level_req_key = None;
                 self.exact_state = ExactScaleState::default();
                 self.view_mode = if select_file.is_some() {
@@ -717,10 +720,27 @@ impl RawPickerApp {
                 rp.pyramid.evict_over(4096);
             }
         }
-        if let Some(ref cached) = self.exact_state.cached {
-            if current_path.as_ref() != Some(&cached.key.path) {
-                self.exact_state.cached = None;
-            }
+        if self
+            .exact_state
+            .active_key
+            .as_ref()
+            .is_some_and(|k| current_path.as_ref() != Some(&k.path))
+        {
+            self.exact_state.active_key = None;
+            self.exact_state.requested_key = None;
+        }
+        if self
+            .exact_state
+            .cached
+            .as_ref()
+            .is_some_and(|c| current_path.as_ref() != Some(&c.key.path))
+        {
+            self.exact_state.cached = None;
+            self.exact_state.active_key = None;
+            self.exact_state.requested_key = None;
+        }
+        if current_path.is_none() {
+            self.level_req_key = None;
         }
     }
 
@@ -777,18 +797,35 @@ impl RawPickerApp {
         if idx >= self.files.len() {
             return;
         }
+        let path = self.files[idx].clone();
+        let already_loading_this = self.selected_idx == Some(idx)
+            && self.in_flight_path.as_ref() == Some(&path)
+            && (self.loading_preview || self.loading_analysis);
+        if already_loading_this {
+            self.scroll_filmstrip_to_selected = true;
+            return;
+        }
+
+        self.active_job_id = self.active_job_id.saturating_add(1);
+        let job_id = self.active_job_id;
+        self.latest_job_id.store(job_id, Ordering::Relaxed);
+        self.in_flight_path = None;
+        self.loading_preview = false;
+        self.loading_analysis = false;
+
         self.selected_idx = Some(idx);
         self.scroll_filmstrip_to_selected = true;
         self.status_error = None;
         self.viewport = ViewportState::default();
+        self.last_fit_zoom_phys = None;
         self.scroll_accum = 0.0;
+        self.zoom_input_dirty = false;
         self.level_req_key = None;
         self.exact_state = ExactScaleState::default();
         if !self.export_in_progress {
             self.export_status = None;
         }
 
-        let path = self.files[idx].clone();
         let eager_full_res = self.eager_full_res();
 
         if let Some(pos) = self.cache.iter().position(|c| c.path == path) {
@@ -838,15 +875,6 @@ impl RawPickerApp {
             self.evict_non_current_oversized();
         }
 
-        if self.in_flight_path.as_ref() == Some(&path)
-            && (self.loading_preview || self.loading_analysis)
-        {
-            return;
-        }
-
-        self.active_job_id = self.active_job_id.saturating_add(1);
-        let job_id = self.active_job_id;
-        self.latest_job_id.store(job_id, Ordering::Relaxed);
         self.in_flight_path = Some(path.clone());
         self.loading_preview = !self.has_cached_preview(&path);
         self.loading_analysis = true;
@@ -1111,23 +1139,6 @@ impl RawPickerApp {
         self.level_req_key = None;
 
         for entry in &mut self.cache {
-            if let Some(ref mut jp) = entry.jpeg_preview {
-                if jp.color_space != dst {
-                    let seq = self.color_tex_seq;
-                    self.color_tex_seq = self.color_tex_seq.saturating_add(1);
-                    let loupe_img = build_color_image_from_rgba(
-                        jp.loupe_tex_size,
-                        &jp.loupe_src_rgba,
-                        entry.exif.color_space,
-                        dst,
-                    );
-                    jp.loupe_tex = ctx.load_texture(
-                        format!("photo_recolor_{seq}_loupe"),
-                        loupe_img,
-                        egui::TextureOptions::LINEAR,
-                    );
-                }
-            }
             if entry
                 .jpeg_preview
                 .as_ref()
@@ -1191,11 +1202,14 @@ impl RawPickerApp {
                     let jpeg_preview = JpegPreview {
                         pyramid,
                         color_space: self.display_color_space,
-                        loupe_src_rgba: payload.loupe_rgba,
-                        loupe_tex_size: payload.loupe_size,
                         loupe_tex,
                         reduced_resolution,
                     };
+
+                    let is_current_photo = self
+                        .selected_idx
+                        .and_then(|i| self.files.get(i))
+                        .is_some_and(|p| p == &payload.path);
 
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         entry.jpeg_preview = Some(jpeg_preview);
@@ -1230,6 +1244,9 @@ impl RawPickerApp {
                     }
 
                     self.evict_non_current_oversized();
+                    if is_current_photo {
+                        self.level_req_key = None;
+                    }
                     if payload.job_id == self.active_job_id {
                         self.loading_preview = false;
                     }
@@ -1280,6 +1297,11 @@ impl RawPickerApp {
                         reduced_resolution,
                     };
 
+                    let is_current_photo = self
+                        .selected_idx
+                        .and_then(|i| self.files.get(i))
+                        .is_some_and(|p| p == &payload.path);
+
                     let existing_jpeg = self
                         .cache
                         .iter()
@@ -1309,6 +1331,9 @@ impl RawPickerApp {
                     });
 
                     self.evict_non_current_oversized();
+                    if is_current_photo {
+                        self.level_req_key = None;
+                    }
                     if payload.job_id == self.active_job_id {
                         self.loading_preview = false;
                         self.loading_analysis = false;
@@ -1377,7 +1402,9 @@ impl RawPickerApp {
                         if entry.loupe_af_rect_norm.is_none() {
                             entry.loupe_af_rect_norm = loupe_af_rect_norm;
                         }
+                        self.level_req_key = None;
                     }
+                    self.evict_non_current_oversized();
                 }
                 WorkerEvent::PyramidLevelsReady {
                     job_id,
@@ -1395,12 +1422,16 @@ impl RawPickerApp {
                         .selected_idx
                         .and_then(|i| self.files.get(i))
                         .is_some_and(|p| p == &path);
-                    if job_id != self.active_job_id || !is_current_photo {
+                    if self.view_mode != ViewMode::Single
+                        || job_id != self.active_job_id
+                        || !is_current_photo
+                    {
                         continue;
                     }
                     let dst_cs = self.display_color_space;
                     let seq = self.color_tex_seq;
                     self.color_tex_seq = self.color_tex_seq.saturating_add(1);
+                    let mut inserted = false;
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
                         match display_source {
                             DisplaySource::EmbeddedJpeg => {
@@ -1413,6 +1444,7 @@ impl RawPickerApp {
                                             entry.exif.color_space,
                                             dst_cs,
                                         );
+                                        inserted = true;
                                     }
                                 }
                             }
@@ -1432,12 +1464,17 @@ impl RawPickerApp {
                                                 color_space,
                                                 color_space,
                                             );
+                                            inserted = true;
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    if !inserted {
+                        self.level_req_key = None;
+                    }
+                    self.evict_non_current_oversized();
                 }
                 WorkerEvent::ExactScaleReady {
                     job_id,
@@ -1449,7 +1486,8 @@ impl RawPickerApp {
                         .selected_idx
                         .and_then(|i| self.files.get(i))
                         .is_some_and(|p| p == &key.path);
-                    if job_id != self.active_job_id
+                    if self.view_mode != ViewMode::Single
+                        || job_id != self.active_job_id
                         || !is_current_photo
                         || self.exact_state.active_key.as_ref() != Some(&key)
                     {
@@ -1873,7 +1911,7 @@ impl eframe::App for RawPickerApp {
 
                     let edit_id = ui.make_persistent_id("zoom_input_edit");
                     let has_focus = ui.memory(|m| m.has_focus(edit_id));
-                    if !has_focus {
+                    if !has_focus && !self.zoom_input_dirty {
                         self.zoom_input_text = viewer::zoom::label(eff_zoom_phys);
                     }
                     let te_resp = ui.add(
@@ -1881,19 +1919,28 @@ impl eframe::App for RawPickerApp {
                             .id(edit_id)
                             .desired_width(56.0),
                     );
+                    if te_resp.gained_focus() {
+                        self.zoom_input_dirty = false;
+                    }
+                    if te_resp.changed() {
+                        self.zoom_input_dirty = true;
+                    }
                     let cancelled =
                         te_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    if te_resp.lost_focus() && !cancelled {
-                        if let Some(parsed) = viewer::zoom::parse_zoom_input(&self.zoom_input_text) {
-                            if self.viewport.fit_mode {
-                                self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+                    if te_resp.lost_focus() {
+                        if !cancelled && self.zoom_input_dirty {
+                            if let Some(parsed) =
+                                viewer::zoom::parse_zoom_input(&self.zoom_input_text)
+                            {
+                                if self.viewport.fit_mode {
+                                    self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+                                }
+                                self.viewport.fit_mode = false;
+                                self.viewport.zoom_phys = parsed;
                             }
-                            self.viewport.fit_mode = false;
-                            self.viewport.zoom_phys = parsed;
                         }
+                        self.zoom_input_dirty = false;
                         self.zoom_input_text = viewer::zoom::label(self.effective_zoom_phys());
-                    } else if cancelled {
-                        self.zoom_input_text = viewer::zoom::label(eff_zoom_phys);
                     }
                 });
 
@@ -2727,7 +2774,14 @@ impl RawPickerApp {
             }
             DisplaySource::GpuRaw => {
                 if let Some(ref rp) = photo.raw_preview {
-                    let missing = if desired_level >= rp.pyramid.min_gpu_level
+                    let rp_matches = (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
+                        && rp.color_space == self.display_color_space
+                        && rp.show_clip == self.raw_show_clip
+                        && rp.use_dcp == self.raw_use_dcp
+                        && rp.dcp_override == desired_dcp_override
+                        && rp.black_level_fix_enabled == self.black_level_fix_enabled;
+                    let missing = if rp_matches
+                        && desired_level >= rp.pyramid.min_gpu_level
                         && rp.pyramid.levels[desired_level].is_none()
                     {
                         Some((DisplaySource::GpuRaw, desired_level))
@@ -2737,7 +2791,7 @@ impl RawPickerApp {
                     (
                         rp.pyramid.best_texture_for_level(desired_level),
                         rp.reduced_resolution,
-                        true,
+                        rp_matches,
                         missing,
                     )
                 } else if let Some(ref jp) = photo.jpeg_preview {
@@ -4325,6 +4379,43 @@ fn decode_and_send_embedded_jpeg(
     true
 }
 
+fn cmd_job_id(cmd: &WorkerCmd) -> u64 {
+    match cmd {
+        WorkerCmd::LoadPhoto { job_id, .. }
+        | WorkerCmd::ReDevelopRaw { job_id, .. }
+        | WorkerCmd::LoadEmbeddedJpeg { job_id, .. }
+        | WorkerCmd::RequestPyramidLevels { job_id, .. }
+        | WorkerCmd::BuildExactScale { job_id, .. } => *job_id,
+    }
+}
+
+fn resident_pyramid_matches_request(
+    rp: &ResidentPyramid,
+    path: &Path,
+    display_source: DisplaySource,
+    exposure_ev_bits: u32,
+    color_space: ColorSpace,
+    show_clip: bool,
+    use_dcp: bool,
+    dcp_override: &Option<PathBuf>,
+    black_level_fix_enabled: bool,
+) -> bool {
+    if rp.path != path || rp.display_source != display_source || rp.levels.is_empty() {
+        return false;
+    }
+    match display_source {
+        DisplaySource::EmbeddedJpeg => true,
+        DisplaySource::GpuRaw => {
+            rp.exposure_ev.to_bits() == exposure_ev_bits
+                && rp.color_space == color_space
+                && rp.show_clip == show_clip
+                && rp.use_dcp == use_dcp
+                && &rp.dcp_override == dcp_override
+                && rp.black_level_fix_enabled == black_level_fix_enabled
+        }
+    }
+}
+
 fn worker_loop(
     req_rx: mpsc::Receiver<WorkerCmd>,
     evt_tx: mpsc::Sender<WorkerEvent>,
@@ -4364,9 +4455,10 @@ fn worker_loop(
                     black_level_fix_enabled: new_bl_fix,
                     eager_full_res: new_eager,
                 } => {
+                    pending.retain(|c| {
+                        matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
+                    });
                     if let Some(WorkerCmd::LoadPhoto {
-                        job_id: cur_id,
-                        path: cur_path,
                         display_source: cur_src,
                         exposure_ev: cur_ev,
                         dst_color_space: cur_cs,
@@ -4375,28 +4467,19 @@ fn worker_loop(
                         dcp_choices: cur_choices,
                         black_level_fix_enabled: cur_bl_fix,
                         eager_full_res: cur_eager,
+                        ..
                     }) = pending.back_mut()
                     {
-                        if *cur_id == new_id && cur_path == path {
-                            *cur_src = DisplaySource::GpuRaw;
-                            *cur_ev = new_ev;
-                            *cur_cs = new_cs;
-                            *cur_clip = new_clip;
-                            *cur_dcp = new_dcp;
-                            *cur_choices = dcp_choices.clone();
-                            *cur_bl_fix = new_bl_fix;
-                            *cur_eager = new_eager;
-                            continue;
-                        }
+                        *cur_src = DisplaySource::GpuRaw;
+                        *cur_ev = new_ev;
+                        *cur_cs = new_cs;
+                        *cur_clip = new_clip;
+                        *cur_dcp = new_dcp;
+                        *cur_choices = dcp_choices.clone();
+                        *cur_bl_fix = new_bl_fix;
+                        *cur_eager = new_eager;
+                        continue;
                     }
-                    pending.retain(|c| {
-                        !matches!(
-                            c,
-                            WorkerCmd::ReDevelopRaw { .. }
-                                | WorkerCmd::BuildExactScale { .. }
-                                | WorkerCmd::RequestPyramidLevels { .. }
-                        )
-                    });
                     pending.push_back(newer);
                 }
                 WorkerCmd::LoadEmbeddedJpeg {
@@ -4404,25 +4487,25 @@ fn worker_loop(
                     ref path,
                     eager_full_res: new_eager,
                 } => {
+                    pending.retain(|c| {
+                        matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
+                    });
                     if let Some(WorkerCmd::LoadPhoto {
-                        job_id: cur_id,
-                        path: cur_path,
                         display_source: cur_src,
                         eager_full_res: cur_eager,
                         ..
                     }) = pending.back_mut()
                     {
-                        if *cur_id == new_id && cur_path == path {
-                            *cur_src = DisplaySource::EmbeddedJpeg;
-                            *cur_eager = new_eager;
-                            continue;
-                        }
+                        *cur_src = DisplaySource::EmbeddedJpeg;
+                        *cur_eager = new_eager;
+                        continue;
                     }
-                    pending.retain(|c| !matches!(c, WorkerCmd::LoadEmbeddedJpeg { .. }));
                     pending.push_back(newer);
                 }
-                WorkerCmd::BuildExactScale { .. } => {
-                    pending.retain(|c| !matches!(c, WorkerCmd::BuildExactScale { .. }));
+                WorkerCmd::BuildExactScale { job_id: new_id, .. } => {
+                    pending.retain(|c| {
+                        cmd_job_id(c) == new_id && !matches!(c, WorkerCmd::BuildExactScale { .. })
+                    });
                     pending.push_back(newer);
                 }
                 WorkerCmd::RequestPyramidLevels {
@@ -4430,8 +4513,14 @@ fn worker_loop(
                     ref path,
                     display_source: new_src,
                     min_level: new_min,
-                    ..
+                    exposure_ev: new_ev,
+                    dst_color_space: new_cs,
+                    show_clip: new_clip,
+                    use_dcp: new_dcp,
+                    ref dcp_choices,
+                    black_level_fix_enabled: new_bl_fix,
                 } => {
+                    pending.retain(|c| cmd_job_id(c) == new_id);
                     let mut merged = false;
                     for c in &mut pending {
                         if let WorkerCmd::RequestPyramidLevels {
@@ -4439,11 +4528,22 @@ fn worker_loop(
                             path: p,
                             display_source,
                             min_level,
-                            ..
+                            exposure_ev,
+                            dst_color_space,
+                            show_clip,
+                            use_dcp,
+                            dcp_choices: cur_choices,
+                            black_level_fix_enabled,
                         } = c
                         {
                             if *job_id == new_id && p == path && *display_source == new_src {
                                 *min_level = (*min_level).min(new_min);
+                                *exposure_ev = new_ev;
+                                *dst_color_space = new_cs;
+                                *show_clip = new_clip;
+                                *use_dcp = new_dcp;
+                                *cur_choices = dcp_choices.clone();
+                                *black_level_fix_enabled = new_bl_fix;
                                 merged = true;
                                 break;
                             }
@@ -4928,22 +5028,25 @@ fn worker_loop(
                     if latest_job_id.load(Ordering::Relaxed) != job_id {
                         continue;
                     }
-                    let has_matching = match display_source {
-                        DisplaySource::EmbeddedJpeg => resident_pyramid.as_ref().is_some_and(|rp| {
-                            rp.path == path && rp.display_source == DisplaySource::EmbeddedJpeg
-                        }),
-                        DisplaySource::GpuRaw => resident_pyramid.as_ref().is_some_and(|rp| {
-                            let dcp_ov = selected_dcp_for_exif(&rp.exif, &dcp_choices);
-                            rp.path == path
-                                && rp.display_source == DisplaySource::GpuRaw
-                                && (rp.exposure_ev - exposure_ev).abs() <= 1e-4
-                                && rp.color_space == dst_color_space
-                                && rp.show_clip == show_clip
-                                && rp.use_dcp == use_dcp
-                                && rp.dcp_override == dcp_ov
-                                && rp.black_level_fix_enabled == black_level_fix_enabled
-                        }),
-                    };
+                    let dcp_lib_avail = dcp::library_available(&dcp::dcp_library_root());
+                    let has_matching = resident_pyramid.as_ref().is_some_and(|rp| {
+                        let dcp_ov = if dcp_lib_avail {
+                            selected_dcp_for_exif(&rp.exif, &dcp_choices)
+                        } else {
+                            None
+                        };
+                        resident_pyramid_matches_request(
+                            rp,
+                            &path,
+                            display_source,
+                            exposure_ev.to_bits(),
+                            dst_color_space,
+                            show_clip,
+                            use_dcp,
+                            &dcp_ov,
+                            black_level_fix_enabled,
+                        )
+                    });
 
                     if !has_matching {
                         match display_source {
@@ -5030,7 +5133,22 @@ fn worker_loop(
                         continue;
                     }
                     if let Some(ref rp) = resident_pyramid {
-                        if rp.path == path && rp.display_source == display_source {
+                        let dcp_ov = if dcp_lib_avail {
+                            selected_dcp_for_exif(&rp.exif, &dcp_choices)
+                        } else {
+                            None
+                        };
+                        if resident_pyramid_matches_request(
+                            rp,
+                            &path,
+                            display_source,
+                            exposure_ev.to_bits(),
+                            dst_color_space,
+                            show_clip,
+                            use_dcp,
+                            &dcp_ov,
+                            black_level_fix_enabled,
+                        ) {
                             let min_gpu = min_gpu_level_for(&rp.levels, max_texture_side);
                             if min_gpu < rp.levels.len() {
                                 let start = min_level.max(min_gpu);
@@ -5071,23 +5189,19 @@ fn worker_loop(
                     if latest_job_id.load(Ordering::Relaxed) != job_id {
                         continue;
                     }
-                    let has_matching = match key.display_source {
-                        DisplaySource::EmbeddedJpeg => resident_pyramid.as_ref().is_some_and(|rp| {
-                            rp.path == key.path
-                                && rp.display_source == DisplaySource::EmbeddedJpeg
-                        }),
-                        DisplaySource::GpuRaw => resident_pyramid.as_ref().is_some_and(|rp| {
-                            let dcp_ov = selected_dcp_for_exif(&rp.exif, &dcp_choices);
-                            rp.path == key.path
-                                && rp.display_source == DisplaySource::GpuRaw
-                                && rp.exposure_ev.to_bits() == key.exposure_ev_bits
-                                && rp.color_space == key.color_space
-                                && rp.show_clip == key.show_clip
-                                && rp.use_dcp == key.use_dcp
-                                && rp.dcp_override == dcp_ov
-                                && rp.black_level_fix_enabled == key.black_level_fix_enabled
-                        }),
-                    };
+                    let has_matching = resident_pyramid.as_ref().is_some_and(|rp| {
+                        resident_pyramid_matches_request(
+                            rp,
+                            &key.path,
+                            key.display_source,
+                            key.exposure_ev_bits,
+                            key.color_space,
+                            key.show_clip,
+                            key.use_dcp,
+                            &key.dcp_override,
+                            key.black_level_fix_enabled,
+                        )
+                    });
 
                     if !has_matching {
                         match key.display_source {
@@ -5173,10 +5287,17 @@ fn worker_loop(
                         continue;
                     }
                     if let Some(ref rp) = resident_pyramid {
-                        if rp.path == key.path
-                            && rp.display_source == key.display_source
-                            && !rp.levels.is_empty()
-                        {
+                        if resident_pyramid_matches_request(
+                            rp,
+                            &key.path,
+                            key.display_source,
+                            key.exposure_ev_bits,
+                            key.color_space,
+                            key.show_clip,
+                            key.use_dcp,
+                            &key.dcp_override,
+                            key.black_level_fix_enabled,
+                        ) {
                             let lvl_idx = source_level.min(rp.levels.len() - 1);
                             let src_lvl = &rp.levels[lvl_idx];
                             let mut exact_rgba = viewer::pyramid::downsample_box_exact_rgba(
