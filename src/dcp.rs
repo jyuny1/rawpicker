@@ -920,7 +920,9 @@ impl DcpProfile {
 /// Resolves the root directory of rawpicker's own DCP profile library.
 ///
 /// Uses `RAWPICKER_PROFILES` if set and non-empty; otherwise defaults to
-/// `E:\rawpicker\profiles` on Windows or `/mnt/e/rawpicker/profiles` on WSL/Unix.
+/// `E:\rawpicker\profiles` on Windows,
+/// `$HOME/Library/Application Support/rawpicker/profiles` on macOS (or `profiles` if `HOME` is unset or empty),
+/// or `/mnt/e/rawpicker/profiles` on Linux/other Unix.
 pub fn dcp_library_root() -> PathBuf {
     if let Some(val) = std::env::var_os("RAWPICKER_PROFILES") {
         if let Some(s) = val.to_str() {
@@ -934,6 +936,17 @@ pub fn dcp_library_root() -> PathBuf {
     }
     if cfg!(windows) {
         PathBuf::from(r"E:\rawpicker\profiles")
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("rawpicker")
+                    .join("profiles")
+            })
+            .unwrap_or_else(|| PathBuf::from("profiles"))
     } else {
         PathBuf::from("/mnt/e/rawpicker/profiles")
     }

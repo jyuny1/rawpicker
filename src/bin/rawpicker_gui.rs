@@ -1127,45 +1127,69 @@ impl RawPickerApp {
         self.pureraw_presets.get(self.pureraw_preset_idx)
     }
 
-    fn start_send_pureraw_batch(&mut self, ctx: &egui::Context) {
-        if self.pureraw_action_in_progress {
-            return;
-        }
-        let picked = self.picked_paths();
-        if picked.is_empty() {
-            return;
-        }
-        let Some(exe) = self.pureraw_exe.clone() else {
-            return;
-        };
-        let Some(preset) = self.selected_pureraw_preset().cloned() else {
-            return;
-        };
-        if preset.smart_object && picked.len() > 1 {
-            return;
-        }
-        if preset.export_to_app && picked.len() > 1 && !self.pureraw_export_to_app_confirmed {
-            self.pureraw_export_to_app_confirmed = true;
-            return;
-        }
-        self.pureraw_export_to_app_confirmed = false;
+    fn prepare_bl_fixed_paths_for_pureraw(
+        items: Vec<(PathBuf, u16)>,
+        out_dir: &Path,
+        tx: &mpsc::Sender<PureRawActionEvent>,
+        ctx: &egui::Context,
+    ) -> Result<(Vec<PathBuf>, usize, usize), String> {
+        let total = items.len();
+        let mut final_paths: Vec<PathBuf> = Vec::with_capacity(total);
+        let mut fixed_count = 0usize;
+        let mut reused_count = 0usize;
 
-        if !self.fix_bl_before_pureraw {
-            match pureraw::launch_pureraw_batch(&exe, &preset, &picked) {
-                Ok(_) => {
-                    self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
-                        "Sent {} picked NEFs to PureRAW 5 ({})",
-                        picked.len(),
-                        preset.name
-                    )));
+        for (i, (src_path, black_level)) in items.into_iter().enumerate() {
+            let name = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo.NEF")
+                .to_string();
+            let _ = tx.send(PureRawActionEvent::Progress(format!(
+                "BL fix {}/{total}: {name}",
+                i + 1
+            )));
+            ctx.request_repaint();
+
+            if !is_z8_or_z9_header(&src_path) {
+                final_paths.push(src_path);
+                reused_count += 1;
+                continue;
+            }
+
+            let stem = src_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("photo");
+            let out_path = out_dir.join(format!("{stem}_fixed.NEF"));
+            match nef_writer::export_fixed_nef_file(&src_path, &out_path, black_level, false) {
+                Ok(report) => {
+                    if report.written && report.fix_result.applied {
+                        final_paths.push(report.out_path);
+                        fixed_count += 1;
+                    } else {
+                        final_paths.push(src_path);
+                        reused_count += 1;
+                    }
                 }
                 Err(err) => {
-                    self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
+                    return Err(format!("BL fix failed on {name}: {err}"));
                 }
             }
-            return;
         }
 
+        Ok((final_paths, fixed_count, reused_count))
+    }
+
+    fn spawn_pureraw_with_bl_fix<F>(
+        &mut self,
+        ctx: &egui::Context,
+        picked: Vec<PathBuf>,
+        launch_label: String,
+        launch_fn: F,
+    ) where
+        F: FnOnce(&[PathBuf], usize, usize) -> Result<String, String> + Send + 'static,
+    {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Choose output folder for BL-fixed NEFs before PureRAW 5");
         if let Some(ref cur) = self.folder {
@@ -1198,71 +1222,22 @@ impl RawPickerApp {
         let tx = self.pureraw_evt_tx.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let mut final_paths: Vec<PathBuf> = Vec::with_capacity(total);
-            let mut fixed_count = 0usize;
-            let mut reused_count = 0usize;
-
-            for (i, (src_path, black_level)) in items.into_iter().enumerate() {
-                let name = src_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("photo.NEF")
-                    .to_string();
-                let _ = tx.send(PureRawActionEvent::Progress(format!(
-                    "BL fix {}/{total}: {name}",
-                    i + 1
-                )));
-                ctx_clone.request_repaint();
-
-                if !is_z8_or_z9_header(&src_path) {
-                    final_paths.push(src_path);
-                    reused_count += 1;
-                    continue;
+            match Self::prepare_bl_fixed_paths_for_pureraw(items, &out_dir, &tx, &ctx_clone) {
+                Ok((final_paths, fixed_count, reused_count)) => {
+                    let _ = tx.send(PureRawActionEvent::Progress(launch_label));
+                    ctx_clone.request_repaint();
+                    let res = launch_fn(&final_paths, fixed_count, reused_count);
+                    let _ = tx.send(PureRawActionEvent::Finished(res));
                 }
-
-                let stem = src_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("photo");
-                let out_path = out_dir.join(format!("{stem}_fixed.NEF"));
-                match nef_writer::export_fixed_nef_file(&src_path, &out_path, black_level, false) {
-                    Ok(report) => {
-                        if report.written && report.fix_result.applied {
-                            final_paths.push(report.out_path);
-                            fixed_count += 1;
-                        } else {
-                            final_paths.push(src_path);
-                            reused_count += 1;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(PureRawActionEvent::Finished(Err(format!(
-                            "BL fix failed on {name}: {err}"
-                        ))));
-                        ctx_clone.request_repaint();
-                        return;
-                    }
+                Err(err) => {
+                    let _ = tx.send(PureRawActionEvent::Finished(Err(err)));
                 }
             }
-
-            let _ = tx.send(PureRawActionEvent::Progress(format!(
-                "Launching PureRAW 5 ({})...",
-                preset.name
-            )));
-            ctx_clone.request_repaint();
-
-            let res = pureraw::launch_pureraw_batch(&exe, &preset, &final_paths).map(|_| {
-                format!(
-                    "Sent {total} NEFs to PureRAW 5 ({fixed_count} BL-fixed, {reused_count} original)"
-                )
-            });
-            let _ = tx.send(PureRawActionEvent::Finished(res));
             ctx_clone.request_repaint();
         });
     }
 
-    fn start_open_pureraw_ui(&mut self) {
+    fn start_send_pureraw_batch(&mut self, ctx: &egui::Context) {
         if self.pureraw_action_in_progress {
             return;
         }
@@ -1270,20 +1245,99 @@ impl RawPickerApp {
         if picked.is_empty() {
             return;
         }
-        let Some(ref exe) = self.pureraw_exe else {
+        let Some(exe) = self.pureraw_exe.clone() else {
             return;
         };
-        match pureraw::launch_pureraw_ui(exe, &picked) {
-            Ok(_) => {
-                self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
-                    "Opened {} picked NEFs in PureRAW 5 UI",
-                    picked.len()
-                )));
-            }
-            Err(err) => {
+        let Some(preset) = self.selected_pureraw_preset().cloned() else {
+            return;
+        };
+        if !pureraw::batch_supported() {
+            if let Err(err) = pureraw::launch_pureraw_batch(&exe, &preset, &picked) {
                 self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
             }
+            return;
         }
+        if preset.smart_object && picked.len() > 1 {
+            return;
+        }
+        if preset.export_to_app && picked.len() > 1 && !self.pureraw_export_to_app_confirmed {
+            self.pureraw_export_to_app_confirmed = true;
+            return;
+        }
+        self.pureraw_export_to_app_confirmed = false;
+
+        if !self.fix_bl_before_pureraw {
+            match pureraw::launch_pureraw_batch(&exe, &preset, &picked) {
+                Ok(_) => {
+                    self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
+                        "Sent {} picked NEFs to PureRAW 5 ({})",
+                        picked.len(),
+                        preset.name
+                    )));
+                }
+                Err(err) => {
+                    self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
+                }
+            }
+            return;
+        }
+
+        let total = picked.len();
+        let launch_label = format!("Launching PureRAW 5 ({})...", preset.name);
+        self.spawn_pureraw_with_bl_fix(
+            ctx,
+            picked,
+            launch_label,
+            move |final_paths, fixed_count, reused_count| {
+                pureraw::launch_pureraw_batch(&exe, &preset, final_paths).map(|_| {
+                    format!(
+                        "Sent {total} NEFs to PureRAW 5 ({fixed_count} BL-fixed, {reused_count} original)"
+                    )
+                })
+            },
+        );
+    }
+
+    fn start_open_pureraw_ui(&mut self, ctx: &egui::Context) {
+        if self.pureraw_action_in_progress {
+            return;
+        }
+        let picked = self.picked_paths();
+        if picked.is_empty() {
+            return;
+        }
+        let Some(exe) = self.pureraw_exe.clone() else {
+            return;
+        };
+
+        if !self.fix_bl_before_pureraw {
+            match pureraw::launch_pureraw_ui(&exe, &picked) {
+                Ok(_) => {
+                    self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
+                        "Opened {} picked NEFs in PureRAW 5 UI",
+                        picked.len()
+                    )));
+                }
+                Err(err) => {
+                    self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
+                }
+            }
+            return;
+        }
+
+        let total = picked.len();
+        self.spawn_pureraw_with_bl_fix(
+            ctx,
+            picked,
+            "Launching PureRAW 5 UI...".to_string(),
+            move |final_paths, fixed_count, reused_count| {
+                pureraw::launch_pureraw_ui(&exe, final_paths).map(|_| {
+                    format!(
+                        "Opened {total} NEFs in PureRAW 5 UI ({fixed_count} BL-fixed, {reused_count} original)"
+                    )
+                })
+            },
+        );
     }
 
     fn start_copy_picked(&mut self, ctx: &egui::Context) {
@@ -3148,6 +3202,9 @@ impl RawPickerApp {
     fn render_pureraw_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, vertical: bool) {
         let picked_count = self.picked_paths().len();
         let exe_available = self.pureraw_exe.is_some();
+        let batch_supported = pureraw::batch_supported();
+        const BATCH_UNSUPPORTED_TOOLTIP: &str =
+            "Headless PureRAW 5 batch CLI is not yet verified on macOS. Use 'Open in PureRAW UI' instead (supports Fix BL before PureRAW).";
         let prev_preset_idx = self.pureraw_preset_idx;
         let selected_label = self
             .pureraw_presets
@@ -3169,15 +3226,22 @@ impl RawPickerApp {
         if vertical {
             ui.horizontal(|ui| {
                 ui.label("Preset:");
-                egui::ComboBox::from_id_salt(preset_combo_id)
-                    .width(combo_w)
-                    .selected_text(&selected_label)
-                    .show_ui(ui, |ui| {
-                        for (i, preset) in self.pureraw_presets.iter().enumerate() {
-                            let label = preset_dropdown_label(preset);
-                            ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
-                        }
-                    });
+                let combo_resp = ui
+                    .add_enabled_ui(batch_supported, |ui| {
+                        egui::ComboBox::from_id_salt(preset_combo_id)
+                            .width(combo_w)
+                            .selected_text(&selected_label)
+                            .show_ui(ui, |ui| {
+                                for (i, preset) in self.pureraw_presets.iter().enumerate() {
+                                    let label = preset_dropdown_label(preset);
+                                    ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
+                                }
+                            });
+                    })
+                    .response;
+                if !batch_supported {
+                    combo_resp.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
+                }
             });
             if self.pureraw_preset_idx != prev_preset_idx {
                 self.pureraw_export_to_app_confirmed = false;
@@ -3188,17 +3252,19 @@ impl RawPickerApp {
                 );
 
             let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
-            let smart_blocked = preset_opt
-                .as_ref()
-                .is_some_and(|p| p.smart_object && picked_count > 1);
-            let export_app_warn = preset_opt
-                .as_ref()
-                .is_some_and(|p| p.export_to_app && picked_count > 1);
+            let smart_blocked = batch_supported
+                && preset_opt
+                    .as_ref()
+                    .is_some_and(|p| p.smart_object && picked_count > 1);
+            let export_app_warn = batch_supported
+                && preset_opt
+                    .as_ref()
+                    .is_some_and(|p| p.export_to_app && picked_count > 1);
 
             if !exe_available {
                 ui.colored_label(
                     egui::Color32::from_rgb(245, 175, 45),
-                    "PureRAW 5 not found (PureRAWv5.exe)",
+                    format!("PureRAW 5 not found ({})", pureraw::executable_display_name()),
                 );
             } else if smart_blocked {
                 ui.colored_label(
@@ -3218,7 +3284,8 @@ impl RawPickerApp {
                 );
             }
 
-            let can_send = exe_available
+            let can_send = batch_supported
+                && exe_available
                 && picked_count > 0
                 && !smart_blocked
                 && !self.pureraw_action_in_progress;
@@ -3227,10 +3294,11 @@ impl RawPickerApp {
             } else {
                 format!("Send Picked to PureRAW 5 ({picked_count})")
             };
-            if ui
-                .add_enabled(can_send, egui::Button::new(send_label))
-                .clicked()
-            {
+            let mut send_btn = ui.add_enabled(can_send, egui::Button::new(send_label));
+            if !batch_supported {
+                send_btn = send_btn.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
+            }
+            if send_btn.clicked() {
                 send_clicked = true;
             }
             ui.horizontal_wrapped(|ui| {
@@ -3256,15 +3324,22 @@ impl RawPickerApp {
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("PureRAW 5:");
-                egui::ComboBox::from_id_salt(preset_combo_id)
-                    .width(combo_w)
-                    .selected_text(&selected_label)
-                    .show_ui(ui, |ui| {
-                        for (i, preset) in self.pureraw_presets.iter().enumerate() {
-                            let label = preset_dropdown_label(preset);
-                            ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
-                        }
-                    });
+                let combo_resp = ui
+                    .add_enabled_ui(batch_supported, |ui| {
+                        egui::ComboBox::from_id_salt(preset_combo_id)
+                            .width(combo_w)
+                            .selected_text(&selected_label)
+                            .show_ui(ui, |ui| {
+                                for (i, preset) in self.pureraw_presets.iter().enumerate() {
+                                    let label = preset_dropdown_label(preset);
+                                    ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
+                                }
+                            });
+                    })
+                    .response;
+                if !batch_supported {
+                    combo_resp.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
+                }
                 if self.pureraw_preset_idx != prev_preset_idx {
                     self.pureraw_export_to_app_confirmed = false;
                 }
@@ -3275,14 +3350,17 @@ impl RawPickerApp {
                     );
 
                 let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
-                let smart_blocked = preset_opt
-                    .as_ref()
-                    .is_some_and(|p| p.smart_object && picked_count > 1);
-                let export_app_warn = preset_opt
-                    .as_ref()
-                    .is_some_and(|p| p.export_to_app && picked_count > 1);
+                let smart_blocked = batch_supported
+                    && preset_opt
+                        .as_ref()
+                        .is_some_and(|p| p.smart_object && picked_count > 1);
+                let export_app_warn = batch_supported
+                    && preset_opt
+                        .as_ref()
+                        .is_some_and(|p| p.export_to_app && picked_count > 1);
 
-                let can_send = exe_available
+                let can_send = batch_supported
+                    && exe_available
                     && picked_count > 0
                     && !smart_blocked
                     && !self.pureraw_action_in_progress;
@@ -3291,17 +3369,18 @@ impl RawPickerApp {
                 } else {
                     format!("Send Picked to PureRAW 5 ({picked_count})")
                 };
-                if ui
-                    .add_enabled(can_send, egui::Button::new(send_label))
-                    .clicked()
-                {
+                let mut send_btn = ui.add_enabled(can_send, egui::Button::new(send_label));
+                if !batch_supported {
+                    send_btn = send_btn.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
+                }
+                if send_btn.clicked() {
                     send_clicked = true;
                 }
 
                 if !exe_available {
                     ui.colored_label(
                         egui::Color32::from_rgb(245, 175, 45),
-                        "PureRAW 5 not found",
+                        format!("PureRAW 5 not found ({})", pureraw::executable_display_name()),
                     );
                 } else if smart_blocked {
                     ui.colored_label(
@@ -3361,7 +3440,7 @@ impl RawPickerApp {
             self.start_send_pureraw_batch(ctx);
         }
         if ui_clicked {
-            self.start_open_pureraw_ui();
+            self.start_open_pureraw_ui(ctx);
         }
         if copy_clicked {
             self.start_copy_picked(ctx);

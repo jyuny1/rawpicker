@@ -1,6 +1,6 @@
 # rawpicker
 
-Lightning-fast native Windows RAW viewer, GPU focus-culling workbench, and Nikon Z8/Z9 black-level fixer built in pure Rust + `wgpu`.
+Lightning-fast native Windows and macOS RAW viewer, GPU focus-culling workbench, and Nikon Z8/Z9 black-level fixer built in pure Rust + `wgpu`.
 
 ---
 
@@ -28,7 +28,7 @@ Lightning-fast native Windows RAW viewer, GPU focus-culling workbench, and Nikon
 
 - **Two-Key Triage & External Persistence**
   - `P` / `S` (Pick), `X` (Reject), `U` (Clear), optional `Auto-advance`, and filter bar (`All / Picked / Rejected / Unmarked`).
-  - Persists triage state externally under `%LOCALAPPDATA%\rawpicker\triage\` on Windows (or `$XDG_DATA_HOME/rawpicker/triage/` / `~/.local/share/rawpicker/triage/` on Linux) — **100% read-only on photo folders**.
+  - Persists triage state externally under `%LOCALAPPDATA%\rawpicker\triage\` on Windows, `~/Library/Application Support/rawpicker/triage/` on macOS (or `$XDG_DATA_HOME/rawpicker/triage/`), and `$XDG_DATA_HOME/rawpicker/triage/` / `~/.local/share/rawpicker/triage/` on Linux — **100% read-only on photo folders**.
 
 - **DxO PureRAW 5 Batch Integration**
   - Auto-discovers `PureRAWv5.exe` and `ProcessingPresets.json` (defaulting to safe `DeepPRIME 3 - DNG`).
@@ -151,6 +151,26 @@ See [`docs/dcp-library.md`](docs/dcp-library.md) for the full `index.tsv` librar
 | `src/triage.rs`, `src/pureraw.rs` | External folder-keyed triage JSON store and DxO PureRAW 5 preset discovery & launcher |
 | `src/viewer/` (`zoom.rs`, `pyramid.rs`) | Continuous exponential zoom math, presets, and area-averaged CPU pyramid downsampling |
 | `src/sharpness.rs`, `src/synth.rs`, `src/focus_synth.rs`, `src/gpu.rs`, `src/tiles.rs`, `src/shader.wgsl` | v1 sharpness reference, synthetic scene/validation generators, and CLI benchmark/tile utilities |
+
+---
+
+## macOS Support & Builds
+
+- **GitHub Actions Builds**
+  - Push and pull request workflows build native Apple Silicon (`aarch64-apple-darwin`) binaries on `macos-15` (`MACOSX_DEPLOYMENT_TARGET=11.0`).
+  - Version tags (`v*`) and manual `workflow_dispatch` runs build Universal2 (`aarch64` + `x86_64`) bundles and CLI archives (`rawpicker-macos-*.tar.gz`, `rawpicker-macos-*.dmg`, and `rawpicker-cli-macos-*.tar.gz`).
+- **Ad-Hoc Signature & Gatekeeper**
+  - Release `.app` bundles are ad-hoc signed (`codesign --force --sign -`). On first launch, allow the app in **System Settings → Privacy & Security → Open Anyway** or clear the quarantine attribute with `xattr -cr rawpicker.app`.
+  - Do not add, edit, or delete files inside a signed `rawpicker.app` bundle, as doing so invalidates the code signature. Put custom `.cube` LUTs and `.dcp` profiles in the external profile directory instead.
+- **macOS Paths**
+  - Triage store: `~/Library/Application Support/rawpicker/triage/` (honors `XDG_DATA_HOME` if set).
+  - DCP & `.cube` profile library: `~/Library/Application Support/rawpicker/profiles/` (overridden by `RAWPICKER_PROFILES` if set; `.cube` lookup also checks `<exe_dir>/profiles/`, `rawpicker.app/Contents/Resources/profiles/`, and `./profiles/`).
+  - Default Adobe CameraRaw import source for `dcp_import`: `/Library/Application Support/Adobe/CameraRaw/CameraProfiles`.
+- **DxO PureRAW 5 on macOS**
+  - Discovers `/Applications/DxO PureRAW 5.app` and `~/Applications/DxO PureRAW 5.app`.
+  - Use **Open in PureRAW UI** (launches via `/usr/bin/open -a`), which also supports **Fix BL before PureRAW** for affected Nikon Z8/Z9 files. Headless `--batch-file` CLI mode is disabled on macOS pending macOS CLI verification.
+- **Metal GPU Note**
+  - macOS builds run `wgpu` on the Metal backend. Because Metal enables fast-math by default, verify focus-metric numeric parity (`lnR`, `SE_tot`, heatmap values) against the CPU reference on real Apple Silicon hardware.
 
 ---
 

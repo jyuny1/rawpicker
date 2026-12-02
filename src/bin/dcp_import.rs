@@ -8,6 +8,8 @@ use rawpicker::dcp_library::import_adobe_profiles;
 fn default_adobe_root() -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(r"C:\ProgramData\Adobe\CameraRaw\CameraProfiles")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/Adobe/CameraRaw/CameraProfiles")
     } else {
         PathBuf::from("/mnt/c/ProgramData/Adobe/CameraRaw/CameraProfiles")
     }

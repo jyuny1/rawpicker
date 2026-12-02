@@ -240,15 +240,23 @@ pub fn find_picture_control_cube(
     picture_control_name: Option<&str>,
     picture_control_base: Option<&str>,
 ) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(6);
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(parent) = exe_path.parent() {
             dirs.push(parent.join("profiles"));
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = parent.parent() {
+                dirs.push(contents_dir.join("Resources").join("profiles"));
+            }
         }
     }
     dirs.push(PathBuf::from("profiles"));
     dirs.push(PathBuf::from(r"E:\rawpicker\profiles"));
     dirs.push(PathBuf::from("/mnt/e/rawpicker/profiles"));
+    let dcp_root = crate::dcp::dcp_library_root();
+    if !dirs.contains(&dcp_root) {
+        dirs.push(dcp_root);
+    }
 
     if let Some(target_name) = picture_control_name.and_then(candidate_cube_filename) {
         for dir in &dirs {

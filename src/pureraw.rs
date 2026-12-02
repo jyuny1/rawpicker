@@ -19,33 +19,69 @@ pub struct PureRawPreset {
     pub is_default: bool,
 }
 
-/// Locates `PureRAWv5.exe` on Windows or WSL if installed in standard paths.
-pub fn find_pureraw5_exe() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(pf) = std::env::var_os("PROGRAMFILES").filter(|v| !v.is_empty()) {
-        candidates.push(
-            PathBuf::from(pf)
-                .join("DxO")
-                .join("DxO PureRAW 5")
-                .join("PureRAWv5.exe"),
-        );
-    }
-    if let Some(pf64) = std::env::var_os("ProgramW6432").filter(|v| !v.is_empty()) {
-        candidates.push(
-            PathBuf::from(pf64)
-                .join("DxO")
-                .join("DxO PureRAW 5")
-                .join("PureRAWv5.exe"),
-        );
-    }
-    candidates.push(PathBuf::from(
-        r"C:\Program Files\DxO\DxO PureRAW 5\PureRAWv5.exe",
-    ));
-    candidates.push(PathBuf::from(
-        "/mnt/c/Program Files/DxO/DxO PureRAW 5/PureRAWv5.exe",
-    ));
+/// Returns whether headless `--batch-file` PureRAW 5 launching is supported on this OS.
+pub const fn batch_supported() -> bool {
+    !cfg!(target_os = "macos")
+}
 
-    candidates.into_iter().find(|p| p.is_file())
+/// Returns the platform-specific DxO PureRAW 5 executable or app bundle display name.
+pub const fn executable_display_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "DxO PureRAW 5.app"
+    } else {
+        "PureRAWv5.exe"
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_app_bundle(path: &Path) -> bool {
+    path.is_dir() && path.join("Contents").join("Info.plist").is_file()
+}
+
+/// Locates DxO PureRAW 5 (`PureRAWv5.exe` on Windows/WSL or `DxO PureRAW 5.app` on macOS)
+/// if installed in standard paths.
+pub fn find_pureraw5_exe() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates: Vec<PathBuf> = vec![PathBuf::from("/Applications/DxO PureRAW 5.app")];
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(home)
+                    .join("Applications")
+                    .join("DxO PureRAW 5.app"),
+            );
+        }
+        candidates.into_iter().find(|p| is_macos_app_bundle(p))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(pf) = std::env::var_os("PROGRAMFILES").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(pf)
+                    .join("DxO")
+                    .join("DxO PureRAW 5")
+                    .join("PureRAWv5.exe"),
+            );
+        }
+        if let Some(pf64) = std::env::var_os("ProgramW6432").filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(pf64)
+                    .join("DxO")
+                    .join("DxO PureRAW 5")
+                    .join("PureRAWv5.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\DxO\DxO PureRAW 5\PureRAWv5.exe",
+        ));
+        candidates.push(PathBuf::from(
+            "/mnt/c/Program Files/DxO/DxO PureRAW 5/PureRAWv5.exe",
+        ));
+
+        candidates.into_iter().find(|p| p.is_file())
+    }
 }
 
 /// Parses a DxO `ProcessingPresets.json` array into [`PureRawPreset`] entries.
@@ -287,6 +323,17 @@ pub fn write_batch_file(paths: &[PathBuf]) -> Result<PathBuf, String> {
 }
 
 /// Spawns DxO PureRAW 5 in headless `--batch-file` mode for `paths`.
+#[cfg(target_os = "macos")]
+pub fn launch_pureraw_batch(
+    _exe: &Path,
+    _preset: &PureRawPreset,
+    _paths: &[PathBuf],
+) -> Result<PathBuf, String> {
+    Err("Headless PureRAW 5 batch mode is not supported on macOS yet; use 'Open in PureRAW UI' instead".to_string())
+}
+
+/// Spawns DxO PureRAW 5 in headless `--batch-file` mode for `paths`.
+#[cfg(not(target_os = "macos"))]
 pub fn launch_pureraw_batch(
     exe: &Path,
     preset: &PureRawPreset,
@@ -342,14 +389,24 @@ fn chunk_ui_paths<'a>(
     chunks
 }
 
-/// Spawns DxO PureRAW 5 GUI with `paths`, chunked to stay under Windows command-line limits.
+/// Spawns DxO PureRAW 5 GUI with `paths`, chunked to stay under command-line limits.
 pub fn launch_pureraw_ui(exe: &Path, paths: &[PathBuf]) -> Result<usize, String> {
     let chunks = chunk_ui_paths(exe, paths, MAX_UI_CMD_CHARS);
     let count = chunks.len();
     for chunk in chunks {
-        Command::new(exe)
-            .args(chunk)
-            .spawn()
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut c = Command::new("/usr/bin/open");
+            c.arg("-a").arg(exe).args(chunk);
+            c
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut cmd = {
+            let mut c = Command::new(exe);
+            c.args(chunk);
+            c
+        };
+        cmd.spawn()
             .map_err(|e| format!("Failed to launch PureRAW 5 UI ({}): {e}", exe.display()))?;
     }
     Ok(count)
@@ -700,13 +757,49 @@ mod tests {
             export_to_app: false,
             is_default: false,
         };
-        let exe = Path::new("PureRAWv5.exe");
+        let exe = Path::new(executable_display_name());
         let paths = vec![PathBuf::from("a.NEF"), PathBuf::from("b.NEF")];
         let err = launch_pureraw_batch(exe, &smart_preset, &paths).unwrap_err();
-        assert!(err.contains("Smart Object"));
+        if batch_supported() {
+            assert!(err.contains("Smart Object"));
+        } else {
+            assert!(err.contains("not supported on macOS"));
+        }
 
         let empty_err = launch_pureraw_batch(exe, &smart_preset, &[]).unwrap_err();
         assert!(!empty_err.is_empty());
+    }
+
+    #[test]
+    fn test_platform_batch_supported_and_display_name() {
+        if cfg!(target_os = "macos") {
+            assert!(!batch_supported());
+            assert_eq!(executable_display_name(), "DxO PureRAW 5.app");
+        } else {
+            assert!(batch_supported());
+            assert_eq!(executable_display_name(), "PureRAWv5.exe");
+        }
+    }
+
+    #[test]
+    fn test_macos_app_bundle_detection_helper() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("rawpicker_pureraw_bundle_{unique}"));
+        let app = root.join("DxO PureRAW 5.app");
+        let contents = app.join("Contents");
+        fs::create_dir_all(&contents).unwrap();
+
+        assert!(!is_macos_app_bundle(&app));
+
+        let plist = contents.join("Info.plist");
+        fs::write(&plist, b"<plist/>").unwrap();
+        assert!(is_macos_app_bundle(&app));
+        assert!(!is_macos_app_bundle(&plist));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

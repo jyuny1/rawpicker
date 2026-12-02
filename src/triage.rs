@@ -29,7 +29,27 @@ fn data_base_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn data_base_dir() -> Option<PathBuf> {
+    resolve_macos_data_base_dir(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_data_base_dir(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg));
+    }
+    home.filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join("Library").join("Application Support"))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn data_base_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg));
@@ -611,5 +631,34 @@ mod tests {
                 Some("json")
             );
         }
+    }
+
+    #[test]
+    fn test_macos_data_base_dir_resolution() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            resolve_macos_data_base_dir(
+                Some(OsStr::new("/custom/xdg")),
+                Some(OsStr::new("/Users/alice")),
+            ),
+            Some(PathBuf::from("/custom/xdg"))
+        );
+        assert_eq!(
+            resolve_macos_data_base_dir(
+                Some(OsStr::new("")),
+                Some(OsStr::new("/Users/alice")),
+            ),
+            Some(PathBuf::from("/Users/alice/Library/Application Support"))
+        );
+        assert_eq!(
+            resolve_macos_data_base_dir(None, Some(OsStr::new("/Users/alice"))),
+            Some(PathBuf::from("/Users/alice/Library/Application Support"))
+        );
+        assert_eq!(
+            resolve_macos_data_base_dir(None, Some(OsStr::new(""))),
+            None
+        );
+        assert_eq!(resolve_macos_data_base_dir(None, None), None);
     }
 }
