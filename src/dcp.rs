@@ -1,10 +1,13 @@
 //! Pure-Rust TIFF-based DNG Camera Profile (`.dcp`) parser, DNG spec dual-illuminant
-//! color math, tone-curve LUT baking, and Nikon Z 8 profile auto-discovery.
+//! color math, tone-curve LUT baking, and DCP library lookup.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::color::ColorSpace;
+use crate::dcp_library::{is_dcp_file_name, DcpLibraryIndex};
 
 const MAX_IFD_ENTRIES: usize = 512;
 const MAX_LOOK_TABLE_FLOATS: usize = 4_194_304;
@@ -14,6 +17,7 @@ const TONE_CURVE_LUT_LEN: usize = 1024;
 const TIFF_MAGIC_STANDARD: u16 = 0x002A;
 const TIFF_MAGIC_DCP: u16 = 0x4352;
 
+const TAG_UNIQUE_CAMERA_MODEL: u16 = 0xC614;
 const TAG_COLOR_MATRIX_1: u16 = 0xC621;
 const TAG_COLOR_MATRIX_2: u16 = 0xC622;
 const TAG_CALIBRATION_ILLUMINANT_1: u16 = 0xC65A;
@@ -616,6 +620,23 @@ pub fn load_dcp_file(path: &Path) -> Result<DcpProfile, String> {
     parse_dcp(&bytes)
 }
 
+/// Reads tag `UniqueCameraModel` (`0xC614`) from a `.dcp` buffer, returning `None`
+/// if missing, malformed, or blank.
+pub fn read_unique_camera_model(bytes: &[u8]) -> Option<String> {
+    let reader = DcpReader::parse(bytes).ok()?;
+    let entries = reader.read_ifd0().ok()?;
+    for entry in &entries {
+        if entry.tag == TAG_UNIQUE_CAMERA_MODEL {
+            let model = reader.entry_ascii(entry)?;
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn illuminant_to_cct(code: u16) -> f32 {
     match code {
         17 => 2856.0, // Standard light A
@@ -896,6 +917,55 @@ impl DcpProfile {
     }
 }
 
+/// Resolves the root directory of rawpicker's own DCP profile library.
+///
+/// Uses `RAWPICKER_PROFILES` if set and non-empty; otherwise defaults to
+/// `E:\rawpicker\profiles` on Windows or `/mnt/e/rawpicker/profiles` on WSL/Unix.
+pub fn dcp_library_root() -> PathBuf {
+    if let Some(val) = std::env::var_os("RAWPICKER_PROFILES") {
+        if let Some(s) = val.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        } else if !val.is_empty() {
+            return PathBuf::from(val);
+        }
+    }
+    if cfg!(windows) {
+        PathBuf::from(r"E:\rawpicker\profiles")
+    } else {
+        PathBuf::from("/mnt/e/rawpicker/profiles")
+    }
+}
+
+fn cached_library_index(root: &Path) -> Option<DcpLibraryIndex> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<DcpLibraryIndex>>>> = OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.get(root) {
+        return cached.clone();
+    }
+    let loaded = DcpLibraryIndex::load_from_root(root);
+    guard.insert(root.to_path_buf(), loaded.clone());
+    loaded
+}
+
+/// Returns `true` if `root` contains a readable `index.tsv`.
+pub fn library_available(root: &Path) -> bool {
+    cached_library_index(root).is_some()
+}
+
+/// Resolves the library `<root>/<Vendor>/<Model>` directory for `(make, model)`
+/// using the cached `index.tsv`.
+pub fn library_model_dir(root: &Path, make: &str, model: &str) -> Option<PathBuf> {
+    if model.trim().is_empty() {
+        return None;
+    }
+    let index = cached_library_index(root)?;
+    index.resolve_model_dir(root, make, model)
+}
+
 fn picture_control_look_name(picture_control_base: Option<&str>) -> &'static str {
     let Some(raw) = picture_control_base else {
         return "Standard";
@@ -911,111 +981,6 @@ fn picture_control_look_name(picture_control_base: Option<&str>) -> &'static str
         "RICH TONE PORTRAIT" => "Rich Tone Portrait",
         _ => "Standard",
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn nikon_z8_dcp_filename(picture_control_base: Option<&str>) -> String {
-    format!(
-        "NIKON Z 8 Camera {}.dcp",
-        picture_control_look_name(picture_control_base)
-    )
-}
-
-fn strip_nikon_prefix(model: &str) -> &str {
-    let trimmed = model.trim();
-    if trimmed
-        .get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("nikon "))
-    {
-        trimmed[6..].trim_start()
-    } else {
-        trimmed
-    }
-}
-
-fn camera_profile_folder_name(make: &str, model: &str) -> Option<String> {
-    let raw_model = model.trim();
-    if raw_model.is_empty() {
-        return None;
-    }
-    let make_trimmed = make.trim();
-    if make_trimmed.is_empty() || make_trimmed.to_ascii_lowercase().contains("nikon") {
-        let stripped = strip_nikon_prefix(raw_model);
-        if stripped.is_empty() {
-            return None;
-        }
-        Some(format!("Nikon {stripped}"))
-    } else {
-        Some(raw_model.to_string())
-    }
-}
-
-fn camera_dcp_candidates(
-    make: &str,
-    model: &str,
-    picture_control_base: Option<&str>,
-) -> Option<(String, Vec<String>)> {
-    let folder = camera_profile_folder_name(make, model)?;
-    let raw_model = model.trim();
-
-    let mut model_spellings: Vec<&str> = Vec::with_capacity(2);
-    model_spellings.push(raw_model);
-    if folder != raw_model {
-        model_spellings.push(&folder);
-    }
-
-    let look = picture_control_look_name(picture_control_base);
-    let mut filenames = Vec::new();
-    for m in &model_spellings {
-        filenames.push(format!("{m} Camera {look} v4.dcp"));
-    }
-    for m in &model_spellings {
-        filenames.push(format!("{m} Camera {look}.dcp"));
-    }
-    if look != "Standard" {
-        for m in &model_spellings {
-            filenames.push(format!("{m} Camera Standard v4.dcp"));
-        }
-        for m in &model_spellings {
-            filenames.push(format!("{m} Camera Standard.dcp"));
-        }
-    }
-
-    Some((folder, filenames))
-}
-
-fn custom_profile_dirs() -> Vec<PathBuf> {
-    let mut custom_dirs: Vec<PathBuf> = Vec::with_capacity(4);
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            custom_dirs.push(parent.join("profiles"));
-        }
-    }
-    custom_dirs.push(PathBuf::from("profiles"));
-    custom_dirs.push(PathBuf::from(r"E:\rawpicker\profiles"));
-    custom_dirs.push(PathBuf::from("/mnt/e/rawpicker/profiles"));
-    custom_dirs
-}
-
-fn adobe_camera_profile_dirs(folder: &str) -> [PathBuf; 2] {
-    [
-        PathBuf::from(r"C:\ProgramData\Adobe\CameraRaw\CameraProfiles\Camera").join(folder),
-        PathBuf::from("/mnt/c/ProgramData/Adobe/CameraRaw/CameraProfiles/Camera").join(folder),
-    ]
-}
-
-fn adobe_standard_profile_dirs() -> [PathBuf; 2] {
-    [
-        PathBuf::from(r"C:\ProgramData\Adobe\CameraRaw\CameraProfiles\Adobe Standard"),
-        PathBuf::from("/mnt/c/ProgramData/Adobe/CameraRaw/CameraProfiles/Adobe Standard"),
-    ]
-}
-
-fn is_dcp_file_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dcp"))
 }
 
 fn collect_dcps_from_dir(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1069,49 +1034,23 @@ fn dedup_and_sort_dcp_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     deduped
 }
 
-fn collect_camera_dcps_in_dirs(
-    camera_dirs: &[PathBuf],
-    adobe_std_dirs: &[PathBuf],
-    adobe_std_name: Option<&str>,
-    custom_dirs: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for dir in camera_dirs {
-        collect_dcps_from_dir(dir, &mut found);
-    }
-    if let Some(std_name) = adobe_std_name {
-        for dir in adobe_std_dirs {
-            if let Some(p) = find_file_case_insensitive(dir, std_name) {
-                found.push(p);
-            }
-        }
-    }
-    for dir in custom_dirs {
-        collect_dcps_from_dir(dir, &mut found);
-    }
-    dedup_and_sort_dcp_paths(found)
-}
-
-/// Lists all `.dcp` profiles available for the given camera `make` and `model`,
+/// Lists all `.dcp` profiles inside the model's directory in `root`,
 /// de-duplicated and sorted by file name.
-pub fn list_camera_dcps(make: &str, model: &str) -> Vec<PathBuf> {
+pub fn list_camera_dcps_in_root(root: &Path, make: &str, model: &str) -> Vec<PathBuf> {
     if model.trim().is_empty() {
         return Vec::new();
     }
-    let custom_dirs = custom_profile_dirs();
-    if let Some(folder) = camera_profile_folder_name(make, model) {
-        let camera_dirs = adobe_camera_profile_dirs(&folder);
-        let adobe_std_dirs = adobe_standard_profile_dirs();
-        let adobe_std_name = format!("{folder} Adobe Standard.dcp");
-        collect_camera_dcps_in_dirs(
-            &camera_dirs,
-            &adobe_std_dirs,
-            Some(&adobe_std_name),
-            &custom_dirs,
-        )
-    } else {
-        collect_camera_dcps_in_dirs(&[], &[], None, &custom_dirs)
-    }
+    let Some(model_dir) = library_model_dir(root, make, model) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    collect_dcps_from_dir(&model_dir, &mut found);
+    dedup_and_sort_dcp_paths(found)
+}
+
+/// Lists all `.dcp` profiles available in rawpicker's DCP library for `(make, model)`.
+pub fn list_camera_dcps(make: &str, model: &str) -> Vec<PathBuf> {
+    list_camera_dcps_in_root(&dcp_library_root(), make, model)
 }
 
 fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> {
@@ -1139,25 +1078,33 @@ fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> 
     None
 }
 
-/// Auto-discovers a matching `.dcp` camera profile for the given `make` and `model`.
+fn find_dcp_by_suffix_case_insensitive(files: &[PathBuf], suffix_lower: &str) -> Option<PathBuf> {
+    files.iter().find_map(|path| {
+        let name = path.file_name()?.to_str()?;
+        name.to_ascii_lowercase()
+            .ends_with(suffix_lower)
+            .then(|| path.clone())
+    })
+}
+
+/// Auto-discovers a matching `.dcp` profile inside `root` for `(make, model)`.
 ///
-/// First checks custom profile directories for `<picture_control_name>.dcp`
-/// (case-insensitive) when `picture_control_name` is provided, then searches
-/// Adobe CameraRaw's `Camera\<folder>` and custom directories for matching
-/// camera profile looks (`v4` preferred, then `Standard` fallback), and finally
-/// falls back to `Adobe Standard\<folder> Adobe Standard.dcp`.
-pub fn find_camera_dcp(
+/// Searches only the resolved `<root>/<Vendor>/<Model>` directory:
+/// 1. Custom `<picture_control_name>.dcp` inside that model dir (if provided)
+/// 2. `* Camera <Look> v4.dcp`, then `* Camera <Look>.dcp`
+/// 3. `* Camera Standard v4.dcp`, then `* Camera Standard.dcp`
+/// 4. `* Adobe Standard.dcp`
+pub fn find_camera_dcp_in_root(
+    root: &Path,
     make: &str,
     model: &str,
     picture_control_name: Option<&str>,
     picture_control_base: Option<&str>,
 ) -> Option<PathBuf> {
-    let model_trimmed = model.trim();
-    if model_trimmed.is_empty() {
+    if model.trim().is_empty() {
         return None;
     }
-
-    let custom_dirs = custom_profile_dirs();
+    let model_dir = library_model_dir(root, make, model)?;
 
     if let Some(name_raw) = picture_control_name {
         let trimmed = name_raw.trim();
@@ -1169,31 +1116,31 @@ pub fn find_camera_dcp(
             } else {
                 format!("{trimmed}.dcp")
             };
-            for dir in &custom_dirs {
-                if let Some(found) = find_file_case_insensitive(dir, &custom_target) {
-                    return Some(found);
-                }
-            }
-        }
-    }
-
-    let (folder, candidates) = camera_dcp_candidates(make, model, picture_control_base)?;
-
-    let mut dirs: Vec<PathBuf> = Vec::with_capacity(2 + custom_dirs.len());
-    dirs.extend(adobe_camera_profile_dirs(&folder));
-    dirs.extend(custom_dirs);
-
-    for candidate in &candidates {
-        for dir in &dirs {
-            if let Some(found) = find_file_case_insensitive(dir, candidate) {
+            if let Some(found) = find_file_case_insensitive(&model_dir, &custom_target) {
                 return Some(found);
             }
         }
     }
 
-    let adobe_std_name = format!("{folder} Adobe Standard.dcp");
-    for dir in &adobe_standard_profile_dirs() {
-        if let Some(found) = find_file_case_insensitive(dir, &adobe_std_name) {
+    let mut files = Vec::new();
+    collect_dcps_from_dir(&model_dir, &mut files);
+    let files = dedup_and_sort_dcp_paths(files);
+    if files.is_empty() {
+        return None;
+    }
+
+    let look = picture_control_look_name(picture_control_base);
+    let mut suffixes = Vec::with_capacity(5);
+    suffixes.push(format!(" camera {look} v4.dcp").to_ascii_lowercase());
+    suffixes.push(format!(" camera {look}.dcp").to_ascii_lowercase());
+    if look != "Standard" {
+        suffixes.push(" camera standard v4.dcp".to_string());
+        suffixes.push(" camera standard.dcp".to_string());
+    }
+    suffixes.push(" adobe standard.dcp".to_string());
+
+    for suffix in &suffixes {
+        if let Some(found) = find_dcp_by_suffix_case_insensitive(&files, suffix) {
             return Some(found);
         }
     }
@@ -1201,14 +1148,17 @@ pub fn find_camera_dcp(
     None
 }
 
-/// Auto-discovers the matching Nikon Z 8 `.dcp` camera profile.
-pub fn find_nikon_z8_dcp(
+/// Auto-discovers a matching `.dcp` profile in rawpicker's DCP library for `(make, model)`.
+pub fn find_camera_dcp(
+    make: &str,
+    model: &str,
     picture_control_name: Option<&str>,
     picture_control_base: Option<&str>,
 ) -> Option<PathBuf> {
-    find_camera_dcp(
-        "NIKON CORPORATION",
-        "NIKON Z 8",
+    find_camera_dcp_in_root(
+        &dcp_library_root(),
+        make,
+        model,
         picture_control_name,
         picture_control_base,
     )
@@ -1527,95 +1477,106 @@ mod tests {
     }
 
     #[test]
-    fn test_nikon_z8_dcp_filename_mapping() {
+    fn test_picture_control_look_name_mapping() {
+        assert_eq!(picture_control_look_name(Some("standard")), "Standard");
+        assert_eq!(picture_control_look_name(Some("NEUTRAL")), "Neutral");
+        assert_eq!(picture_control_look_name(Some("Vivid")), "Vivid");
+        assert_eq!(picture_control_look_name(Some("LANDSCAPE")), "Landscape");
+        assert_eq!(picture_control_look_name(Some("PORTRAIT")), "Portrait");
+        assert_eq!(picture_control_look_name(Some("FLAT")), "Flat");
+        assert_eq!(picture_control_look_name(Some("MONOCHROME")), "Monochrome");
         assert_eq!(
-            nikon_z8_dcp_filename(Some("standard")),
-            "NIKON Z 8 Camera Standard.dcp"
+            picture_control_look_name(Some("Rich Tone Portrait")),
+            "Rich Tone Portrait"
         );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("NEUTRAL")),
-            "NIKON Z 8 Camera Neutral.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("Vivid")),
-            "NIKON Z 8 Camera Vivid.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("LANDSCAPE")),
-            "NIKON Z 8 Camera Landscape.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("PORTRAIT")),
-            "NIKON Z 8 Camera Portrait.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("FLAT")),
-            "NIKON Z 8 Camera Flat.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("MONOCHROME")),
-            "NIKON Z 8 Camera Monochrome.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("Rich Tone Portrait")),
-            "NIKON Z 8 Camera Rich Tone Portrait.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(Some("CUSTOM_UNKNOWN")),
-            "NIKON Z 8 Camera Standard.dcp"
-        );
-        assert_eq!(
-            nikon_z8_dcp_filename(None),
-            "NIKON Z 8 Camera Standard.dcp"
-        );
+        assert_eq!(picture_control_look_name(Some("CUSTOM_UNKNOWN")), "Standard");
+        assert_eq!(picture_control_look_name(None), "Standard");
     }
 
     #[test]
-    fn test_camera_dcp_candidates_d300s_and_z8() {
-        let (d300s_folder, d300s_names) =
-            camera_dcp_candidates("NIKON CORPORATION", "NIKON D300S", Some("NEUTRAL"))
-                .expect("expected candidates for D300S");
-        assert_eq!(d300s_folder, "Nikon D300S");
+    fn test_read_unique_camera_model_synthetic() {
+        let cm1 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let dcp_le = build_synthetic_dcp(
+            TIFF_MAGIC_DCP,
+            true,
+            &[
+                RawIfdEntry {
+                    tag: TAG_UNIQUE_CAMERA_MODEL,
+                    field_type: 2,
+                    count: 12,
+                    data: b"Nikon D300S\0".to_vec(),
+                },
+                RawIfdEntry {
+                    tag: TAG_COLOR_MATRIX_1,
+                    field_type: 10,
+                    count: 9,
+                    data: srational_mat3_bytes(cm1, 1000, true),
+                },
+            ],
+        );
         assert_eq!(
-            d300s_names,
-            vec![
-                "NIKON D300S Camera Neutral v4.dcp",
-                "Nikon D300S Camera Neutral v4.dcp",
-                "NIKON D300S Camera Neutral.dcp",
-                "Nikon D300S Camera Neutral.dcp",
-                "NIKON D300S Camera Standard v4.dcp",
-                "Nikon D300S Camera Standard v4.dcp",
-                "NIKON D300S Camera Standard.dcp",
-                "Nikon D300S Camera Standard.dcp",
-            ]
+            read_unique_camera_model(&dcp_le),
+            Some("Nikon D300S".to_string())
         );
 
-        let (z8_folder, z8_names) =
-            camera_dcp_candidates("NIKON CORPORATION", "NIKON Z 8", Some("Standard"))
-                .expect("expected candidates for Z 8");
-        assert_eq!(z8_folder, "Nikon Z 8");
+        let dcp_be = build_synthetic_dcp(
+            TIFF_MAGIC_STANDARD,
+            false,
+            &[RawIfdEntry {
+                tag: TAG_UNIQUE_CAMERA_MODEL,
+                field_type: 2,
+                count: 10,
+                data: b"NIKON Z 8\0".to_vec(),
+            }],
+        );
         assert_eq!(
-            z8_names,
-            vec![
-                "NIKON Z 8 Camera Standard v4.dcp",
-                "Nikon Z 8 Camera Standard v4.dcp",
-                "NIKON Z 8 Camera Standard.dcp",
-                "Nikon Z 8 Camera Standard.dcp",
-            ]
+            read_unique_camera_model(&dcp_be),
+            Some("NIKON Z 8".to_string())
         );
 
-        assert!(camera_dcp_candidates("NIKON CORPORATION", "   ", None).is_none());
+        let dcp_missing = build_synthetic_dcp(
+            TIFF_MAGIC_DCP,
+            true,
+            &[RawIfdEntry {
+                tag: TAG_COLOR_MATRIX_1,
+                field_type: 10,
+                count: 9,
+                data: srational_mat3_bytes(cm1, 1000, true),
+            }],
+        );
+        assert_eq!(read_unique_camera_model(&dcp_missing), None);
+        assert_eq!(read_unique_camera_model(&[]), None);
     }
 
     #[test]
     fn test_strip_nikon_prefix_utf8_safe_and_blank_model() {
-        assert_eq!(strip_nikon_prefix("abcdeé"), "abcdeé");
-        assert_eq!(strip_nikon_prefix("NIKON Z 8"), "Z 8");
-        assert_eq!(strip_nikon_prefix("  nikon   D300S "), "D300S");
-        assert!(find_camera_dcp("NIKON CORPORATION", "", Some("Standard"), Some("Standard")).is_none());
+        assert_eq!(crate::dcp_library::strip_nikon_prefix("abcdeé"), "abcdeé");
+        assert_eq!(crate::dcp_library::strip_nikon_prefix("NIKON Z 8"), "Z 8");
+        assert_eq!(
+            crate::dcp_library::strip_nikon_prefix("  nikon   D300S "),
+            "D300S"
+        );
+        let root = Path::new("/nonexistent_rawpicker_dcp_root");
+        assert!(!library_available(root));
         assert!(
-            find_camera_dcp("NIKON CORPORATION", "   \t ", Some("Standard"), Some("Standard"))
-                .is_none()
+            find_camera_dcp_in_root(
+                root,
+                "NIKON CORPORATION",
+                "",
+                Some("Standard"),
+                Some("Standard")
+            )
+            .is_none()
+        );
+        assert!(
+            find_camera_dcp_in_root(
+                root,
+                "NIKON CORPORATION",
+                "   \t ",
+                Some("Standard"),
+                Some("Standard")
+            )
+            .is_none()
         );
     }
 
@@ -1644,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_camera_dcps_in_temp_dirs() {
+    fn test_library_lookup_and_find_in_temp_dir() {
         struct TempDirGuard(PathBuf);
         impl Drop for TempDirGuard {
             fn drop(&mut self) {
@@ -1653,7 +1614,7 @@ mod tests {
         }
 
         let unique = format!(
-            "rawpicker_dcp_test_{}_{}",
+            "rawpicker_dcp_lib_lookup_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1663,30 +1624,32 @@ mod tests {
         let root = std::env::temp_dir().join(unique);
         let _guard = TempDirGuard(root.clone());
 
-        let cam_dir = root.join("Camera").join("Nikon D300S");
-        let std_dir = root.join("Adobe Standard");
-        let custom_dir = root.join("custom");
-        fs::create_dir_all(&cam_dir).unwrap();
-        fs::create_dir_all(&std_dir).unwrap();
-        fs::create_dir_all(&custom_dir).unwrap();
+        let d300s_dir = root.join("Nikon").join("D300S");
+        let z8_dir = root.join("Nikon").join("Z 8");
+        fs::create_dir_all(&d300s_dir).unwrap();
+        fs::create_dir_all(&z8_dir).unwrap();
 
-        fs::write(cam_dir.join("Nikon D300S Camera Neutral v4.dcp"), b"").unwrap();
-        fs::write(cam_dir.join("Nikon D300S Camera Standard.DCP"), b"").unwrap();
-        fs::write(cam_dir.join("ignore.txt"), b"").unwrap();
-        fs::create_dir_all(cam_dir.join("subdir.dcp")).unwrap();
+        fs::write(d300s_dir.join("Nikon D300S Camera Neutral v4.dcp"), b"").unwrap();
+        fs::write(d300s_dir.join("Nikon D300S Camera Standard.dcp"), b"").unwrap();
+        fs::write(d300s_dir.join("Nikon D300S Adobe Standard.dcp"), b"").unwrap();
+        fs::write(d300s_dir.join("My Custom PC.dcp"), b"").unwrap();
+        fs::write(d300s_dir.join("ignore.txt"), b"").unwrap();
 
-        fs::write(std_dir.join("Nikon D300S Adobe Standard.dcp"), b"").unwrap();
-        fs::write(std_dir.join("Other Camera Adobe Standard.dcp"), b"").unwrap();
+        fs::write(z8_dir.join("NIKON Z 8 Camera Standard.dcp"), b"").unwrap();
 
-        fs::write(custom_dir.join("Custom Look.dcp"), b"").unwrap();
-        fs::write(custom_dir.join("nikon d300s camera standard.dcp"), b"").unwrap();
+        fs::write(
+            root.join("index.tsv"),
+            "# UniqueCameraModel\tVendor/Model\nNIKON Z 8\tNikon/Z 8\nNikon D300S\tNikon/D300S\n",
+        )
+        .unwrap();
 
-        let listed = collect_camera_dcps_in_dirs(
-            &[cam_dir],
-            &[std_dir],
-            Some("Nikon D300S Adobe Standard.dcp"),
-            &[custom_dir],
+        assert!(library_available(&root));
+        assert_eq!(
+            library_model_dir(&root, "NIKON CORPORATION", "NIKON D300S"),
+            Some(d300s_dir.clone())
         );
+
+        let listed = list_camera_dcps_in_root(&root, "NIKON CORPORATION", "NIKON D300S");
         let names: Vec<&str> = listed
             .iter()
             .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
@@ -1694,11 +1657,50 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "Custom Look.dcp",
+                "My Custom PC.dcp",
                 "Nikon D300S Adobe Standard.dcp",
                 "Nikon D300S Camera Neutral v4.dcp",
-                "Nikon D300S Camera Standard.DCP",
+                "Nikon D300S Camera Standard.dcp",
             ]
+        );
+
+        assert_eq!(
+            find_camera_dcp_in_root(
+                &root,
+                "NIKON CORPORATION",
+                "NIKON D300S",
+                None,
+                Some("NEUTRAL")
+            ),
+            Some(d300s_dir.join("Nikon D300S Camera Neutral v4.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(
+                &root,
+                "NIKON CORPORATION",
+                "NIKON D300S",
+                Some("my custom pc"),
+                Some("NEUTRAL")
+            ),
+            Some(d300s_dir.join("My Custom PC.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(
+                &root,
+                "NIKON CORPORATION",
+                "NIKON D300S",
+                None,
+                Some("VIVID")
+            ),
+            Some(d300s_dir.join("Nikon D300S Camera Standard.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "NIKON CORPORATION", "NIKON Z 8", None, Some("STANDARD")),
+            Some(z8_dir.join("NIKON Z 8 Camera Standard.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "NIKON CORPORATION", "   ", None, None),
+            None
         );
     }
 

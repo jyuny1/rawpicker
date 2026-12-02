@@ -337,6 +337,7 @@ struct RawPickerApp {
     raw_exposure_ev: f32,
     raw_show_clip: bool,
     raw_use_dcp: bool,
+    dcp_library_available: bool,
     dcp_choice_by_model: HashMap<String, Option<PathBuf>>,
     dcp_list_cache: HashMap<(String, String), Vec<PathBuf>>,
     black_level_fix_enabled: bool,
@@ -410,6 +411,7 @@ impl RawPickerApp {
             raw_exposure_ev: 0.0,
             raw_show_clip: false,
             raw_use_dcp: true,
+            dcp_library_available: dcp::library_available(&dcp::dcp_library_root()),
             dcp_choice_by_model: HashMap::new(),
             dcp_list_cache: HashMap::new(),
             black_level_fix_enabled: true,
@@ -1498,63 +1500,72 @@ impl eframe::App for RawPickerApp {
                             redevelop = true;
                         }
                         ui.label("Profile:");
-                        let current_cam = self.current_photo().and_then(|p| {
-                            let model = p.exif.camera_model.as_deref()?.trim();
-                            if model.is_empty() {
-                                return None;
-                            }
-                            let make = p
-                                .exif
-                                .camera_make
-                                .as_deref()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            Some((make, model.to_string()))
-                        });
-                        let available_dcps: Vec<PathBuf> =
-                            if let Some((ref make, ref model)) = current_cam {
-                                self.dcp_list_cache
-                                    .entry((make.clone(), model.clone()))
-                                    .or_insert_with(|| dcp::list_camera_dcps(make, model))
-                                    .clone()
-                            } else {
-                                Vec::new()
-                            };
-                        let model_key = current_cam.as_ref().map(|(_, m)| m.clone());
-                        let prev_choice = model_key
-                            .as_ref()
-                            .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten());
-                        let mut next_choice = prev_choice.clone();
-                        let selected_text = prev_choice
-                            .as_ref()
-                            .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| "Auto".to_string());
-                        ui.add_enabled_ui(model_key.is_some(), |ui| {
-                            egui::ComboBox::from_id_salt("dcp_profile_combo")
-                                .width(200.0)
-                                .selected_text(selected_text)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut next_choice, None, "Auto");
-                                    for dcp_path in &available_dcps {
-                                        let label = dcp_path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("Unknown");
-                                        ui.selectable_value(
-                                            &mut next_choice,
-                                            Some(dcp_path.clone()),
-                                            label,
-                                        );
+                        if !self.dcp_library_available {
+                            ui.add_enabled_ui(false, |ui| {
+                                egui::ComboBox::from_id_salt("dcp_profile_combo")
+                                    .width(240.0)
+                                    .selected_text("(no DCP library — run dcp_import)")
+                                    .show_ui(ui, |_| {});
+                            });
+                        } else {
+                            let current_cam = self.current_photo().and_then(|p| {
+                                let model = p.exif.camera_model.as_deref()?.trim();
+                                if model.is_empty() {
+                                    return None;
+                                }
+                                let make = p
+                                    .exif
+                                    .camera_make
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                Some((make, model.to_string()))
+                            });
+                            let available_dcps: Vec<PathBuf> =
+                                if let Some((ref make, ref model)) = current_cam {
+                                    self.dcp_list_cache
+                                        .entry((make.clone(), model.clone()))
+                                        .or_insert_with(|| dcp::list_camera_dcps(make, model))
+                                        .clone()
+                                } else {
+                                    Vec::new()
+                                };
+                            let model_key = current_cam.as_ref().map(|(_, m)| m.clone());
+                            let prev_choice = model_key
+                                .as_ref()
+                                .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten());
+                            let mut next_choice = prev_choice.clone();
+                            let selected_text = prev_choice
+                                .as_ref()
+                                .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "Auto".to_string());
+                            ui.add_enabled_ui(model_key.is_some(), |ui| {
+                                egui::ComboBox::from_id_salt("dcp_profile_combo")
+                                    .width(200.0)
+                                    .selected_text(selected_text)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut next_choice, None, "Auto");
+                                        for dcp_path in &available_dcps {
+                                            let label = dcp_path
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("Unknown");
+                                            ui.selectable_value(
+                                                &mut next_choice,
+                                                Some(dcp_path.clone()),
+                                                label,
+                                            );
+                                        }
+                                    });
+                            });
+                            if let Some(ref model) = model_key {
+                                if next_choice != prev_choice {
+                                    self.dcp_choice_by_model.insert(model.clone(), next_choice);
+                                    if self.raw_use_dcp {
+                                        redevelop = true;
                                     }
-                                });
-                        });
-                        if let Some(ref model) = model_key {
-                            if next_choice != prev_choice {
-                                self.dcp_choice_by_model.insert(model.clone(), next_choice);
-                                if self.raw_use_dcp {
-                                    redevelop = true;
                                 }
                             }
                         }
@@ -1844,7 +1855,13 @@ impl RawPickerApp {
             } else {
                 "Profile: Linear Matrix".to_string()
             };
-            if active_dcp && photo.dcp_error.is_some() {
+            if !self.dcp_library_available {
+                ui.small("Profile: Linear Matrix");
+                ui.small(
+                    egui::RichText::new("No DCP library found — run dcp_import")
+                        .color(egui::Color32::from_rgb(200, 170, 90)),
+                );
+            } else if active_dcp && photo.dcp_error.is_some() {
                 ui.small(
                     egui::RichText::new(profile_line)
                         .color(egui::Color32::from_rgb(255, 165, 90)),
@@ -3379,6 +3396,14 @@ fn resolve_dcp_for_exif(
     manual_path: Option<&Path>,
     dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
 ) -> ResolvedDcp {
+    if !dcp::library_available(&dcp::dcp_library_root()) {
+        return ResolvedDcp {
+            profile: None,
+            file_stem: None,
+            dcp_override: None,
+            error: None,
+        };
+    }
     if let Some(path) = manual_path {
         match load_dcp_cached(path, dcp_cache) {
             Ok(loaded) => {

@@ -4,6 +4,7 @@
 pub mod black_level_fix;
 pub mod color;
 pub mod dcp;
+pub mod dcp_library;
 pub mod focus;
 pub mod focus_gpu;
 pub mod focus_synth;
