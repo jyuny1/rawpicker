@@ -539,7 +539,6 @@ struct RawPickerApp {
     heatmap_opacity: f32,
     viewport: ViewportState,
     last_fit_zoom_phys: Option<f32>,
-    scroll_accum: f32,
     zoom_input_text: String,
     zoom_input_dirty: bool,
     max_texture_side: usize,
@@ -631,7 +630,6 @@ impl RawPickerApp {
             heatmap_opacity: DEFAULT_HEATMAP_OPACITY,
             viewport: ViewportState::default(),
             last_fit_zoom_phys: None,
-            scroll_accum: 0.0,
             zoom_input_text: "Fit".to_string(),
             zoom_input_dirty: false,
             max_texture_side,
@@ -661,7 +659,6 @@ impl RawPickerApp {
                 self.cache.clear();
                 self.viewport = ViewportState::default();
                 self.last_fit_zoom_phys = None;
-                self.scroll_accum = 0.0;
                 self.zoom_input_dirty = false;
                 self.level_req_key = None;
                 self.exact_state = ExactScaleState::default();
@@ -829,7 +826,6 @@ impl RawPickerApp {
         self.status_error = None;
         self.viewport = ViewportState::default();
         self.last_fit_zoom_phys = None;
-        self.scroll_accum = 0.0;
         self.zoom_input_dirty = false;
         self.level_req_key = None;
         self.exact_state = ExactScaleState::default();
@@ -2741,74 +2737,66 @@ impl RawPickerApp {
             self.toggle_fit_or_100_af();
         }
 
-        // Handle wheel zoom around cursor using raw_scroll_delta + accumulator
-        const WHEEL_STEP_POINTS: f32 = 40.0;
-        let raw_scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-        if response.hovered() && raw_scroll_y.abs() > 0.001 {
-            if self.scroll_accum != 0.0 && raw_scroll_y.signum() != self.scroll_accum.signum() {
-                self.scroll_accum = 0.0;
-            }
-            self.scroll_accum += raw_scroll_y;
-            let mut steps = 0i32;
-            while self.scroll_accum.abs() >= WHEEL_STEP_POINTS {
-                if self.scroll_accum > 0.0 {
-                    self.scroll_accum -= WHEEL_STEP_POINTS;
-                    steps += 1;
-                } else {
-                    self.scroll_accum += WHEEL_STEP_POINTS;
-                    steps -= 1;
-                }
-            }
-            if steps != 0 {
+        // Handle continuous wheel and pinch zoom around cursor
+        if response.hovered() {
+            let (raw_scroll_y, zoom_delta) =
+                ui.input(|i| (i.raw_scroll_delta.y, i.zoom_delta()));
+            let zoom_input = if (zoom_delta - 1.0).abs() > 1e-4 {
+                Some((0.0_f32, zoom_delta))
+            } else if raw_scroll_y.abs() > 0.001 {
+                Some((raw_scroll_y, 1.0_f32))
+            } else {
+                None
+            };
+            if let Some((scroll_y, pinch)) = zoom_input {
                 let prev_zoom_phys = if self.viewport.fit_mode {
                     fit_zoom_phys
                 } else {
                     self.viewport.zoom_phys
                 };
-                let mut new_zoom_phys = prev_zoom_phys;
-                let dir = steps.signum();
-                for _ in 0..steps.abs() {
-                    new_zoom_phys = viewer::zoom::next_preset(new_zoom_phys, dir);
-                }
-                if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
-                    let prev_zoom_points = viewer::zoom::phys_to_points(prev_zoom_phys, ppp);
-                    let prev_center = if self.viewport.fit_mode {
-                        egui::pos2(0.5, 0.5)
+                let new_zoom_phys =
+                    viewer::zoom::apply_continuous_zoom(prev_zoom_phys, scroll_y, pinch);
+                if (new_zoom_phys - prev_zoom_phys).abs() > 1e-5 {
+                    if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
+                        let prev_zoom_points = viewer::zoom::phys_to_points(prev_zoom_phys, ppp);
+                        let prev_center = if self.viewport.fit_mode {
+                            egui::pos2(0.5, 0.5)
+                        } else {
+                            self.viewport.pan_center_norm
+                        };
+                        let prev_rect = compute_image_screen_rect(
+                            viewport_rect,
+                            ow,
+                            oh,
+                            prev_zoom_points,
+                            prev_center,
+                            ppp,
+                        );
+                        let u = (hover_pos.x - prev_rect.left()) / prev_rect.width().max(1.0);
+                        let v = (hover_pos.y - prev_rect.top()) / prev_rect.height().max(1.0);
+
+                        let new_zoom_points = viewer::zoom::phys_to_points(new_zoom_phys, ppp);
+                        let new_w = ow * new_zoom_points;
+                        let new_h = oh * new_zoom_points;
+                        let new_tl_x = hover_pos.x - u * new_w;
+                        let new_tl_y = hover_pos.y - v * new_h;
+                        let new_cx =
+                            ((viewport_rect.center().x - new_tl_x) / new_w).clamp(-0.1, 1.1);
+                        let new_cy =
+                            ((viewport_rect.center().y - new_tl_y) / new_h).clamp(-0.1, 1.1);
+
+                        self.viewport.fit_mode = false;
+                        self.viewport.zoom_phys = new_zoom_phys;
+                        self.viewport.pan_center_norm = egui::pos2(new_cx, new_cy);
                     } else {
-                        self.viewport.pan_center_norm
-                    };
-                    let prev_rect = compute_image_screen_rect(
-                        viewport_rect,
-                        ow,
-                        oh,
-                        prev_zoom_points,
-                        prev_center,
-                        ppp,
-                    );
-                    let u = (hover_pos.x - prev_rect.left()) / prev_rect.width().max(1.0);
-                    let v = (hover_pos.y - prev_rect.top()) / prev_rect.height().max(1.0);
-
-                    let new_zoom_points = viewer::zoom::phys_to_points(new_zoom_phys, ppp);
-                    let new_w = ow * new_zoom_points;
-                    let new_h = oh * new_zoom_points;
-                    let new_tl_x = hover_pos.x - u * new_w;
-                    let new_tl_y = hover_pos.y - v * new_h;
-                    let new_cx = ((viewport_rect.center().x - new_tl_x) / new_w).clamp(-0.1, 1.1);
-                    let new_cy = ((viewport_rect.center().y - new_tl_y) / new_h).clamp(-0.1, 1.1);
-
-                    self.viewport.fit_mode = false;
-                    self.viewport.zoom_phys = new_zoom_phys;
-                    self.viewport.pan_center_norm = egui::pos2(new_cx, new_cy);
-                } else {
-                    if self.viewport.fit_mode {
-                        self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+                        if self.viewport.fit_mode {
+                            self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
+                        }
+                        self.viewport.fit_mode = false;
+                        self.viewport.zoom_phys = new_zoom_phys;
                     }
-                    self.viewport.fit_mode = false;
-                    self.viewport.zoom_phys = new_zoom_phys;
                 }
             }
-        } else if !response.hovered() {
-            self.scroll_accum = 0.0;
         }
 
         // Handle left-click drag pan

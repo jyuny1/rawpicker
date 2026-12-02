@@ -2,6 +2,8 @@
 
 pub const MIN_ZOOM: f32 = 0.0625;
 pub const MAX_ZOOM: f32 = 4.0;
+pub const WHEEL_POINTS_PER_DOUBLING: f32 = 200.0;
+pub const SNAP_100_BAND: f32 = 0.03;
 
 pub const PRESETS: [f32; 8] = [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0];
 
@@ -26,6 +28,26 @@ pub fn phys_to_points(zoom_phys: f32, ppp: f32) -> f32 {
 
 pub fn points_to_phys(zoom_points: f32, ppp: f32) -> f32 {
     zoom_points * sanitize_ppp(ppp)
+}
+
+pub fn apply_continuous_zoom(cur_phys: f32, scroll_points_y: f32, pinch_factor: f32) -> f32 {
+    let cur = clamp(cur_phys);
+    let scroll_factor = if scroll_points_y.is_finite() && scroll_points_y.abs() > 1e-4 {
+        2.0_f32.powf((scroll_points_y / WHEEL_POINTS_PER_DOUBLING).clamp(-4.0, 4.0))
+    } else {
+        1.0
+    };
+    let pinch = if pinch_factor.is_finite() && pinch_factor > 0.0 {
+        pinch_factor.clamp(0.1, 10.0)
+    } else {
+        1.0
+    };
+    let candidate = clamp(cur * scroll_factor * pinch);
+    if (cur - 1.0).abs() > 1e-4 && (candidate - 1.0).abs() <= SNAP_100_BAND {
+        1.0
+    } else {
+        candidate
+    }
 }
 
 pub fn next_preset(cur_phys: f32, dir: i32) -> f32 {
@@ -178,5 +200,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn continuous_zoom_wheel_notches() {
+        let z40 = apply_continuous_zoom(1.0, 40.0, 1.0);
+        assert!((z40 - 2.0_f32.powf(40.0 / 200.0)).abs() < 1e-6);
+        assert!((z40 - 1.1486984).abs() < 1e-4);
+
+        let z50 = apply_continuous_zoom(1.0, 50.0, 1.0);
+        assert!((z50 - 2.0_f32.powf(50.0 / 200.0)).abs() < 1e-6);
+        assert!((z50 - 1.1892071).abs() < 1e-4);
+
+        let zm50 = apply_continuous_zoom(1.0, -50.0, 1.0);
+        assert!((zm50 - 2.0_f32.powf(-50.0 / 200.0)).abs() < 1e-6);
+        assert!((zm50 - 0.8408964).abs() < 1e-4);
+    }
+
+    #[test]
+    fn continuous_zoom_snaps_to_100_from_below_and_above() {
+        // 0.85 * 2^(50/200) ~= 1.0108, inside [0.97, 1.03]
+        assert_eq!(apply_continuous_zoom(0.85, 50.0, 1.0), 1.0);
+        // 1.18 * 2^(-50/200) ~= 0.9923, inside [0.97, 1.03]
+        assert_eq!(apply_continuous_zoom(1.18, -50.0, 1.0), 1.0);
+        // Inside snap band (<= +/- 3%)
+        assert_eq!(apply_continuous_zoom(0.95, 0.0, 1.025 / 0.95), 1.0);
+    }
+
+    #[test]
+    fn continuous_zoom_leaves_100_without_sticking() {
+        let up_small = apply_continuous_zoom(1.0, 10.0, 1.0);
+        assert!(up_small > 1.03);
+        let up_tiny = apply_continuous_zoom(1.0, 2.0, 1.0);
+        assert!(up_tiny > 1.0 && up_tiny < 1.01);
+
+        let down_small = apply_continuous_zoom(1.0, -10.0, 1.0);
+        assert!(down_small < 0.97);
+        let down_tiny = apply_continuous_zoom(1.0, -2.0, 1.0);
+        assert!(down_tiny < 1.0 && down_tiny > 0.99);
+    }
+
+    #[test]
+    fn continuous_zoom_pinch_and_non_finite_clamping() {
+        assert!((apply_continuous_zoom(0.5, 0.0, 1.5) - 0.75).abs() < 1e-6);
+        assert_eq!(apply_continuous_zoom(0.8, 0.0, 1.25), 1.0);
+
+        // Non-finite inputs sanitize and stay in [MIN_ZOOM, MAX_ZOOM]
+        for &z in &[
+            apply_continuous_zoom(f32::NAN, 40.0, 1.0),
+            apply_continuous_zoom(f32::INFINITY, f32::NAN, f32::INFINITY),
+            apply_continuous_zoom(0.5, f32::NEG_INFINITY, f32::NAN),
+            apply_continuous_zoom(0.5, 0.0, -2.0),
+            apply_continuous_zoom(0.5, 0.0, 0.0),
+            apply_continuous_zoom(2.0, 1e6, 100.0),
+            apply_continuous_zoom(0.2, -1e6, 0.001),
+        ] {
+            assert!(z.is_finite());
+            assert!(z >= MIN_ZOOM && z <= MAX_ZOOM);
+        }
+
+        assert_eq!(apply_continuous_zoom(2.0, 1e6, 100.0), MAX_ZOOM);
+        assert_eq!(apply_continuous_zoom(0.2, -1e6, 0.001), MIN_ZOOM);
     }
 }
