@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +28,10 @@ use rawpicker::focus_gpu::{
     DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams,
 };
 use rawpicker::nef_writer::{self, NefExportReport};
+use rawpicker::pureraw::{self, PureRawPreset};
+use rawpicker::triage::{
+    load_folder_triage, save_folder_triage, FolderTriageState, TriageMark,
+};
 use rawpicker::viewer;
 use rawpicker::meta::{
     self, frame as meta_frame, AfAreaMode, AfPrecision, AfRegion, AfRegionRole, FocusMode,
@@ -49,12 +53,17 @@ const FILMSTRIP_CARD_W: f32 = 134.0;
 const FILMSTRIP_CARD_H: f32 = 102.0;
 const FILMSTRIP_IMG_W: f32 = 128.0;
 const FILMSTRIP_IMG_H: f32 = 86.0;
-const GRID_CARD_W: f32 = 206.0;
-const GRID_CARD_H: f32 = 176.0;
-const GRID_IMG_W: f32 = 196.0;
-const GRID_IMG_H: f32 = 130.0;
-const GRID_COL_STEP_W: f32 = 220.0;
+const GRID_CARD_W: f32 = 224.0;
+const GRID_CARD_H: f32 = 204.0;
+const GRID_IMG_W: f32 = 212.0;
+const GRID_IMG_H: f32 = 142.0;
+const GRID_SPACING: f32 = 12.0;
+const GRID_COL_STEP_W: f32 = GRID_CARD_W + GRID_SPACING;
 const CYAN_BORDER: egui::Color32 = egui::Color32::from_rgb(0, 210, 240);
+const PICK_FG: egui::Color32 = egui::Color32::from_rgb(35, 240, 130);
+const PICK_BG: egui::Color32 = egui::Color32::from_rgba_unmultiplied(10, 64, 34, 225);
+const REJECT_FG: egui::Color32 = egui::Color32::from_rgb(255, 85, 85);
+const REJECT_BG: egui::Color32 = egui::Color32::from_rgba_unmultiplied(72, 18, 18, 225);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -68,11 +77,29 @@ enum DisplaySource {
     GpuRaw,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriageFilter {
+    All,
+    Picked,
+    Rejected,
+    Unmarked,
+}
+
+#[derive(Clone, Debug)]
+struct HeaderRawTags {
+    is_manual: bool,
+    is_oof: bool,
+    af_mode_short: Option<&'static str>,
+    exif_line: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 struct PhotoBadge {
     analyzed: bool,
     af_ln_r: Option<f64>,
     af_clipped_warn: bool,
+    low_snr: bool,
+    bl_fix_applied: bool,
     is_manual: bool,
 }
 
@@ -92,6 +119,7 @@ enum ThumbEvent {
         batch_gen: u64,
         index: usize,
         source: Option<ThumbSource>,
+        exif: Option<NikonExifSummary>,
     },
 }
 
@@ -151,6 +179,12 @@ enum WorkerCmd {
         color_mode: DevelopColorMode,
         dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
+    },
+    AnalyzeFolderBatch {
+        gen: u64,
+        paths: Vec<PathBuf>,
+        black_level_fix_enabled: bool,
+        cancel: Arc<AtomicBool>,
     },
 }
 
@@ -354,6 +388,26 @@ enum WorkerEvent {
         job_id: u64,
         path: PathBuf,
     },
+    BatchAnalysisProgress {
+        gen: u64,
+        path: PathBuf,
+        badge: PhotoBadge,
+        exif: NikonExifSummary,
+    },
+    BatchAnalysisFinished {
+        gen: u64,
+    },
+}
+
+enum PureRawActionStatus {
+    Running(String),
+    Success(String),
+    Error(String),
+}
+
+enum PureRawActionEvent {
+    Progress(String),
+    Finished(Result<String, String>),
 }
 
 enum ExportStatus {
@@ -540,7 +594,28 @@ struct RawPickerApp {
     thumb_gen: Arc<AtomicU64>,
     thumb_req_tx: mpsc::Sender<ThumbBatchRequest>,
     thumb_evt_rx: mpsc::Receiver<ThumbEvent>,
+    header_tags: Vec<Option<HeaderRawTags>>,
     analyzed_badges: HashMap<PathBuf, PhotoBadge>,
+
+    triage_state: FolderTriageState,
+    triage_filter: TriageFilter,
+    auto_advance: bool,
+
+    batch_analyze_gen: u64,
+    batch_analyze_running: bool,
+    batch_analyze_done: usize,
+    batch_analyze_total: usize,
+    batch_analyze_cancel: Arc<AtomicBool>,
+
+    pureraw_exe: Option<PathBuf>,
+    pureraw_presets: Vec<PureRawPreset>,
+    pureraw_preset_idx: usize,
+    fix_bl_before_pureraw: bool,
+    pureraw_export_to_app_confirmed: bool,
+    pureraw_action_in_progress: bool,
+    pureraw_action_status: Option<PureRawActionStatus>,
+    pureraw_evt_tx: mpsc::Sender<PureRawActionEvent>,
+    pureraw_evt_rx: mpsc::Receiver<PureRawActionEvent>,
 
     loading_preview: bool,
     loading_analysis: bool,
@@ -613,6 +688,10 @@ impl RawPickerApp {
         });
 
         let (export_evt_tx, export_evt_rx) = mpsc::channel::<ExportEvent>();
+        let (pureraw_evt_tx, pureraw_evt_rx) = mpsc::channel::<PureRawActionEvent>();
+        let pureraw_exe = pureraw::find_pureraw5_exe();
+        let pureraw_presets = pureraw::discover_pureraw5_presets();
+        let pureraw_preset_idx = pureraw::preferred_batch_preset_index(&pureraw_presets);
 
         let mut app = Self {
             folder: None,
@@ -640,7 +719,25 @@ impl RawPickerApp {
             thumb_gen,
             thumb_req_tx,
             thumb_evt_rx,
+            header_tags: Vec::new(),
             analyzed_badges: HashMap::new(),
+            triage_state: FolderTriageState::default(),
+            triage_filter: TriageFilter::All,
+            auto_advance: false,
+            batch_analyze_gen: 0,
+            batch_analyze_running: false,
+            batch_analyze_done: 0,
+            batch_analyze_total: 0,
+            batch_analyze_cancel: Arc::new(AtomicBool::new(false)),
+            pureraw_exe,
+            pureraw_presets,
+            pureraw_preset_idx,
+            fix_bl_before_pureraw: false,
+            pureraw_export_to_app_confirmed: false,
+            pureraw_action_in_progress: false,
+            pureraw_action_status: None,
+            pureraw_evt_tx,
+            pureraw_evt_rx,
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
@@ -680,11 +777,20 @@ impl RawPickerApp {
 
     fn load_folder(&mut self, folder: PathBuf, select_file: Option<&Path>) {
         self.status_error = None;
+        if self.folder.is_some() {
+            self.save_current_triage();
+        }
+        self.cancel_batch_analysis();
         match scan_nef_files(&folder) {
             Ok(files) => {
+                let restored_triage = load_folder_triage(&folder);
                 self.folder = Some(folder);
                 self.files = files;
+                self.triage_state = restored_triage;
+                self.triage_filter = TriageFilter::All;
+                self.pureraw_export_to_app_confirmed = false;
                 self.cache.clear();
+                self.analyzed_badges.clear();
                 self.viewport = ViewportState::default();
                 self.last_fit_zoom_phys = None;
                 self.level_req_key = None;
@@ -712,6 +818,7 @@ impl RawPickerApp {
                 self.thumbs = vec![None; self.files.len()];
                 self.thumb_sources = (0..self.files.len()).map(|_| None).collect();
                 self.thumb_dirty = vec![false; self.files.len()];
+                self.header_tags = vec![None; self.files.len()];
                 self.thumbs_done = 0;
 
                 if self.files.is_empty() {
@@ -726,13 +833,22 @@ impl RawPickerApp {
                     paths: self.files.clone(),
                 });
 
-                let idx = select_file
-                    .and_then(|target| find_matching_file(&self.files, target))
-                    .unwrap_or(0);
+                let idx = if let Some(target) = select_file {
+                    find_matching_file(&self.files, target).unwrap_or(0)
+                } else if let Some(ref last_name) = self.triage_state.last_selected_file {
+                    self.files
+                        .iter()
+                        .position(|p| file_basename(p).as_deref() == Some(last_name.as_str()))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 if self.view_mode == ViewMode::Single {
                     self.select_index(idx);
                 } else {
                     self.selected_idx = Some(idx);
+                    self.triage_state.last_selected_file =
+                        self.files.get(idx).and_then(|p| file_basename(p));
                     self.last_nav_at = Instant::now();
                     self.scroll_grid_to_selected = true;
                 }
@@ -741,6 +857,472 @@ impl RawPickerApp {
                 self.status_error = Some(err);
             }
         }
+    }
+
+    fn mark_for_path(&self, path: &Path) -> TriageMark {
+        file_basename(path)
+            .and_then(|name| self.triage_state.marks.get(&name).copied())
+            .unwrap_or(TriageMark::Unmarked)
+    }
+
+    fn mark_for_idx(&self, idx: usize) -> TriageMark {
+        self.files
+            .get(idx)
+            .map(|p| self.mark_for_path(p))
+            .unwrap_or(TriageMark::Unmarked)
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| match self.triage_filter {
+                TriageFilter::All => true,
+                TriageFilter::Picked => self.mark_for_path(path) == TriageMark::Picked,
+                TriageFilter::Rejected => self.mark_for_path(path) == TriageMark::Rejected,
+                TriageFilter::Unmarked => self.mark_for_path(path) == TriageMark::Unmarked,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn triage_counts(&self) -> (usize, usize, usize, usize) {
+        let all = self.files.len();
+        let mut picked = 0usize;
+        let mut rejected = 0usize;
+        for path in &self.files {
+            match self.mark_for_path(path) {
+                TriageMark::Picked => picked += 1,
+                TriageMark::Rejected => rejected += 1,
+                TriageMark::Unmarked => {}
+            }
+        }
+        let unmarked = all.saturating_sub(picked + rejected);
+        (all, picked, rejected, unmarked)
+    }
+
+    fn picked_paths(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|p| self.mark_for_path(p) == TriageMark::Picked)
+            .cloned()
+            .collect()
+    }
+
+    fn save_current_triage(&mut self) {
+        let Some(ref folder) = self.folder else {
+            return;
+        };
+        if let Some(idx) = self.selected_idx {
+            if let Some(path) = self.files.get(idx) {
+                self.triage_state.last_selected_file = file_basename(path);
+            }
+        }
+        if let Err(err) = save_folder_triage(folder, &self.triage_state) {
+            self.status_error = Some(err);
+        }
+    }
+
+    fn set_mark_for_selected(&mut self, next_mark: TriageMark, advance_if_enabled: bool) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(path) = self.files.get(idx) else {
+            return;
+        };
+        let Some(name) = file_basename(path) else {
+            return;
+        };
+        let prev_visible = self.visible_indices();
+        match next_mark {
+            TriageMark::Unmarked => {
+                self.triage_state.marks.remove(&name);
+            }
+            TriageMark::Picked | TriageMark::Rejected => {
+                self.triage_state.marks.insert(name, next_mark);
+            }
+        }
+        self.pureraw_export_to_app_confirmed = false;
+        self.save_current_triage();
+
+        if advance_if_enabled && self.auto_advance && next_mark != TriageMark::Unmarked {
+            let new_visible = self.visible_indices();
+            if new_visible.is_empty() {
+                return;
+            }
+            let next_idx = new_visible
+                .iter()
+                .copied()
+                .find(|&vi| vi > idx)
+                .or_else(|| {
+                    prev_visible
+                        .iter()
+                        .position(|&vi| vi == idx)
+                        .and_then(|pos| prev_visible.get(pos + 1).copied())
+                        .filter(|vi| new_visible.contains(vi))
+                })
+                .or_else(|| {
+                    if !new_visible.contains(&idx) {
+                        new_visible.last().copied()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(target_idx) = next_idx {
+                if target_idx != idx {
+                    if self.view_mode == ViewMode::Single {
+                        self.select_index(target_idx);
+                    } else {
+                        self.selected_idx = Some(target_idx);
+                        self.triage_state.last_selected_file =
+                            self.files.get(target_idx).and_then(|p| file_basename(p));
+                        self.last_nav_at = Instant::now();
+                        self.scroll_grid_to_selected = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_pick_selected(&mut self) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let next = if self.mark_for_idx(idx) == TriageMark::Picked {
+            TriageMark::Unmarked
+        } else {
+            TriageMark::Picked
+        };
+        self.set_mark_for_selected(next, true);
+    }
+
+    fn toggle_reject_selected(&mut self) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let next = if self.mark_for_idx(idx) == TriageMark::Rejected {
+            TriageMark::Unmarked
+        } else {
+            TriageMark::Rejected
+        };
+        self.set_mark_for_selected(next, true);
+    }
+
+    fn clear_mark_selected(&mut self) {
+        self.set_mark_for_selected(TriageMark::Unmarked, false);
+    }
+
+    fn set_triage_filter(&mut self, filter: TriageFilter) {
+        if self.triage_filter == filter {
+            return;
+        }
+        self.triage_filter = filter;
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            return;
+        }
+        if let Some(sel) = self.selected_idx {
+            if visible.contains(&sel) {
+                if self.view_mode == ViewMode::Grid {
+                    self.scroll_grid_to_selected = true;
+                } else {
+                    self.scroll_filmstrip_to_selected = true;
+                }
+                return;
+            }
+        }
+        let target = visible[0];
+        if self.view_mode == ViewMode::Single {
+            self.select_index(target);
+        } else {
+            self.selected_idx = Some(target);
+            self.scroll_grid_to_selected = true;
+        }
+    }
+
+    fn cancel_batch_analysis(&mut self) {
+        self.batch_analyze_cancel.store(true, Ordering::Relaxed);
+        self.batch_analyze_running = false;
+    }
+
+    fn start_batch_analysis(&mut self) {
+        if self.batch_analyze_running {
+            self.cancel_batch_analysis();
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .files
+            .iter()
+            .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.batch_analyze_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.batch_analyze_cancel = Arc::clone(&cancel);
+        self.batch_analyze_gen = self.batch_analyze_gen.saturating_add(1);
+        let gen = self.batch_analyze_gen;
+        self.batch_analyze_running = true;
+        self.batch_analyze_done = 0;
+        self.batch_analyze_total = paths.len();
+
+        if self
+            .req_tx
+            .send(WorkerCmd::AnalyzeFolderBatch {
+                gen,
+                paths,
+                black_level_fix_enabled: self.black_level_fix_enabled,
+                cancel,
+            })
+            .is_err()
+        {
+            self.batch_analyze_running = false;
+            self.status_error = Some("Background worker channel disconnected.".to_string());
+        }
+    }
+
+    fn drain_pureraw_events(&mut self) {
+        while let Ok(evt) = self.pureraw_evt_rx.try_recv() {
+            match evt {
+                PureRawActionEvent::Progress(msg) => {
+                    self.pureraw_action_status = Some(PureRawActionStatus::Running(msg));
+                }
+                PureRawActionEvent::Finished(res) => {
+                    self.pureraw_action_in_progress = false;
+                    self.pureraw_action_status = Some(match res {
+                        Ok(msg) => PureRawActionStatus::Success(msg),
+                        Err(err) => PureRawActionStatus::Error(err),
+                    });
+                }
+            }
+        }
+    }
+
+    fn selected_pureraw_preset(&self) -> Option<&PureRawPreset> {
+        self.pureraw_presets.get(self.pureraw_preset_idx)
+    }
+
+    fn start_send_pureraw_batch(&mut self, ctx: &egui::Context) {
+        if self.pureraw_action_in_progress {
+            return;
+        }
+        let picked = self.picked_paths();
+        if picked.is_empty() {
+            return;
+        }
+        let Some(exe) = self.pureraw_exe.clone() else {
+            return;
+        };
+        let Some(preset) = self.selected_pureraw_preset().cloned() else {
+            return;
+        };
+        if preset.smart_object && picked.len() > 1 {
+            return;
+        }
+        if preset.export_to_app && picked.len() > 1 && !self.pureraw_export_to_app_confirmed {
+            self.pureraw_export_to_app_confirmed = true;
+            return;
+        }
+        self.pureraw_export_to_app_confirmed = false;
+
+        if !self.fix_bl_before_pureraw {
+            match pureraw::launch_pureraw_batch(&exe, &preset, &picked) {
+                Ok(_) => {
+                    self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
+                        "Sent {} picked NEFs to PureRAW 5 ({})",
+                        picked.len(),
+                        preset.name
+                    )));
+                }
+                Err(err) => {
+                    self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
+                }
+            }
+            return;
+        }
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Choose output folder for BL-fixed NEFs before PureRAW 5");
+        if let Some(ref cur) = self.folder {
+            dialog = dialog.set_directory(cur);
+        }
+        let Some(out_dir) = dialog.pick_folder() else {
+            return;
+        };
+
+        let items: Vec<(PathBuf, u16)> = picked
+            .into_iter()
+            .map(|p| {
+                let bl = self
+                    .cache
+                    .iter()
+                    .find(|c| c.path == p)
+                    .and_then(|c| c.analysis.as_ref())
+                    .map(|a| a.black_level)
+                    .unwrap_or(black_level_fix::BLACK_LEVEL_DEFAULT);
+                (p, bl)
+            })
+            .collect();
+
+        let total = items.len();
+        self.pureraw_action_in_progress = true;
+        self.pureraw_action_status = Some(PureRawActionStatus::Running(format!(
+            "Checking BL fix 0/{total}..."
+        )));
+
+        let tx = self.pureraw_evt_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let mut final_paths: Vec<PathBuf> = Vec::with_capacity(total);
+            let mut fixed_count = 0usize;
+            let mut reused_count = 0usize;
+
+            for (i, (src_path, black_level)) in items.into_iter().enumerate() {
+                let name = src_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("photo.NEF")
+                    .to_string();
+                let _ = tx.send(PureRawActionEvent::Progress(format!(
+                    "BL fix {}/{total}: {name}",
+                    i + 1
+                )));
+                ctx_clone.request_repaint();
+
+                if !is_z8_or_z9_header(&src_path) {
+                    final_paths.push(src_path);
+                    reused_count += 1;
+                    continue;
+                }
+
+                let stem = src_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("photo");
+                let out_path = out_dir.join(format!("{stem}_fixed.NEF"));
+                match nef_writer::export_fixed_nef_file(&src_path, &out_path, black_level, false) {
+                    Ok(report) => {
+                        if report.written && report.fix_result.applied {
+                            final_paths.push(report.out_path);
+                            fixed_count += 1;
+                        } else {
+                            final_paths.push(src_path);
+                            reused_count += 1;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(PureRawActionEvent::Finished(Err(format!(
+                            "BL fix failed on {name}: {err}"
+                        ))));
+                        ctx_clone.request_repaint();
+                        return;
+                    }
+                }
+            }
+
+            let _ = tx.send(PureRawActionEvent::Progress(format!(
+                "Launching PureRAW 5 ({})...",
+                preset.name
+            )));
+            ctx_clone.request_repaint();
+
+            let res = pureraw::launch_pureraw_batch(&exe, &preset, &final_paths).map(|_| {
+                format!(
+                    "Sent {total} NEFs to PureRAW 5 ({fixed_count} BL-fixed, {reused_count} original)"
+                )
+            });
+            let _ = tx.send(PureRawActionEvent::Finished(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_open_pureraw_ui(&mut self) {
+        if self.pureraw_action_in_progress {
+            return;
+        }
+        let picked = self.picked_paths();
+        if picked.is_empty() {
+            return;
+        }
+        let Some(ref exe) = self.pureraw_exe else {
+            return;
+        };
+        match pureraw::launch_pureraw_ui(exe, &picked) {
+            Ok(_) => {
+                self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
+                    "Opened {} picked NEFs in PureRAW 5 UI",
+                    picked.len()
+                )));
+            }
+            Err(err) => {
+                self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
+            }
+        }
+    }
+
+    fn start_copy_picked(&mut self, ctx: &egui::Context) {
+        if self.pureraw_action_in_progress {
+            return;
+        }
+        let picked = self.picked_paths();
+        if picked.is_empty() {
+            return;
+        }
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Choose destination folder for picked NEFs");
+        if let Some(ref cur) = self.folder {
+            dialog = dialog.set_directory(cur);
+        }
+        let Some(dest_dir) = dialog.pick_folder() else {
+            return;
+        };
+
+        let total = picked.len();
+        self.pureraw_action_in_progress = true;
+        self.pureraw_action_status = Some(PureRawActionStatus::Running(format!(
+            "Copying 0/{total}..."
+        )));
+
+        let tx = self.pureraw_evt_tx.clone();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            for (i, src) in picked.into_iter().enumerate() {
+                let Some(file_name) = src.file_name() else {
+                    continue;
+                };
+                let name_str = file_name.to_string_lossy().into_owned();
+                let dst = dest_dir.join(file_name);
+                if paths_refer_to_same_file_simple(&src, &dst) {
+                    let _ = tx.send(PureRawActionEvent::Finished(Err(
+                        "Destination matches source folder; refusing to overwrite originals"
+                            .to_string(),
+                    )));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+                let _ = tx.send(PureRawActionEvent::Progress(format!(
+                    "Copying {}/{total}: {name_str}",
+                    i + 1
+                )));
+                ctx_clone.request_repaint();
+
+                if let Err(err) = fs::copy(&src, &dst) {
+                    let _ = tx.send(PureRawActionEvent::Finished(Err(format!(
+                        "Failed copying {name_str}: {err}"
+                    ))));
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            }
+            let _ = tx.send(PureRawActionEvent::Finished(Ok(format!(
+                "Copied {total} picked NEFs to {}",
+                dest_dir.display()
+            ))));
+            ctx_clone.request_repaint();
+        });
     }
 
     fn evict_farthest_if_full(&mut self) {
@@ -830,6 +1412,14 @@ impl RawPickerApp {
     }
 
     fn open_selected_in_single_view(&mut self) {
+        let visible = self.visible_indices();
+        if let Some(sel) = self.selected_idx {
+            if !visible.is_empty() && !visible.contains(&sel) {
+                self.selected_idx = Some(visible[0]);
+            }
+        } else if let Some(&first) = visible.first() {
+            self.selected_idx = Some(first);
+        }
         self.view_mode = ViewMode::Single;
         self.last_nav_at = Instant::now();
         self.load_selected();
@@ -852,14 +1442,30 @@ impl RawPickerApp {
     }
 
     fn move_grid_selection(&mut self, delta: isize) {
-        if self.files.is_empty() {
+        let visible = self.visible_indices();
+        if visible.is_empty() {
             return;
         }
-        let current = self.selected_idx.unwrap_or(0) as isize;
-        let len = self.files.len() as isize;
-        let next = (current + delta).clamp(0, len - 1) as usize;
+        let next = match self
+            .selected_idx
+            .and_then(|sel| visible.iter().position(|&i| i == sel))
+        {
+            Some(pos) => {
+                let npos = (pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+                visible[npos]
+            }
+            None => {
+                if delta < 0 {
+                    visible[visible.len() - 1]
+                } else {
+                    visible[0]
+                }
+            }
+        };
         if Some(next) != self.selected_idx {
             self.selected_idx = Some(next);
+            self.triage_state.last_selected_file =
+                self.files.get(next).and_then(|p| file_basename(p));
             self.last_nav_at = Instant::now();
         }
         self.scroll_grid_to_selected = true;
@@ -886,6 +1492,7 @@ impl RawPickerApp {
         self.loading_analysis = false;
 
         self.selected_idx = Some(idx);
+        self.triage_state.last_selected_file = file_basename(&path);
         self.last_nav_at = Instant::now();
         self.scroll_filmstrip_to_selected = true;
         self.status_error = None;
@@ -991,6 +1598,7 @@ impl RawPickerApp {
     }
 
     fn on_black_level_fix_toggled(&mut self) {
+        self.cancel_batch_analysis();
         self.active_job_id = self.active_job_id.saturating_add(1);
         let job_id = self.active_job_id;
         self.latest_job_id.store(job_id, Ordering::Relaxed);
@@ -1004,6 +1612,8 @@ impl RawPickerApp {
             badge.analyzed = false;
             badge.af_ln_r = None;
             badge.af_clipped_warn = false;
+            badge.low_snr = false;
+            badge.bl_fix_applied = false;
         }
         self.in_flight_path = None;
         self.prefetch_in_flight = None;
@@ -1147,12 +1757,26 @@ impl RawPickerApp {
     }
 
     fn step_selection(&mut self, delta: isize) {
-        if self.files.is_empty() {
+        let visible = self.visible_indices();
+        if visible.is_empty() {
             return;
         }
-        let current = self.selected_idx.unwrap_or(0) as isize;
-        let len = self.files.len() as isize;
-        let next = (current + delta).clamp(0, len - 1) as usize;
+        let next = match self
+            .selected_idx
+            .and_then(|sel| visible.iter().position(|&i| i == sel))
+        {
+            Some(pos) => {
+                let npos = (pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+                visible[npos]
+            }
+            None => {
+                if delta < 0 {
+                    visible[visible.len() - 1]
+                } else {
+                    visible[0]
+                }
+            }
+        };
         if Some(next) != self.selected_idx {
             self.select_index(next);
         }
@@ -1165,6 +1789,7 @@ impl RawPickerApp {
                     batch_gen,
                     index,
                     source,
+                    exif,
                 } => {
                     if batch_gen != self.active_thumb_gen {
                         continue;
@@ -1173,6 +1798,11 @@ impl RawPickerApp {
                     if index < self.thumb_sources.len() {
                         self.thumb_dirty[index] = source.is_some();
                         self.thumb_sources[index] = source;
+                    }
+                    if let Some(ref ex) = exif {
+                        if index < self.header_tags.len() {
+                            self.header_tags[index] = Some(header_tags_from_exif(ex));
+                        }
                     }
                 }
             }
@@ -1253,13 +1883,16 @@ impl RawPickerApp {
                     let badge = self
                         .analyzed_badges
                         .entry(payload.path.clone())
-                        .or_insert(PhotoBadge {
-                            analyzed: false,
-                            af_ln_r: None,
-                            af_clipped_warn: false,
+                        .or_insert_with(|| PhotoBadge {
                             is_manual,
+                            ..Default::default()
                         });
                     badge.is_manual = is_manual;
+                    if let Some(idx) = self.files.iter().position(|p| p == &payload.path) {
+                        if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
+                            self.header_tags[idx] = Some(header_tags_from_exif(&payload.exif));
+                        }
+                    }
 
                     let seq = self.color_tex_seq;
                     self.color_tex_seq = self.color_tex_seq.saturating_add(1);
@@ -1543,12 +2176,7 @@ impl RawPickerApp {
                             .is_some_and(|b| b.is_manual);
                     self.analyzed_badges.insert(
                         payload.path.clone(),
-                        PhotoBadge {
-                            analyzed: true,
-                            af_ln_r: payload.metrics.af_ln_r,
-                            af_clipped_warn: payload.metrics.af_clipped_warn,
-                            is_manual,
-                        },
+                        badge_from_metrics(&payload.metrics, is_manual),
                     );
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         entry.analysis = Some(payload.metrics);
@@ -1624,6 +2252,29 @@ impl RawPickerApp {
                         self.prefetch_failed.insert(path);
                     }
                 }
+                WorkerEvent::BatchAnalysisProgress {
+                    gen,
+                    path,
+                    badge,
+                    exif,
+                } => {
+                    if gen != self.batch_analyze_gen {
+                        continue;
+                    }
+                    self.batch_analyze_done =
+                        (self.batch_analyze_done + 1).min(self.batch_analyze_total);
+                    self.analyzed_badges.insert(path.clone(), badge);
+                    if let Some(idx) = self.files.iter().position(|p| p == &path) {
+                        if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
+                            self.header_tags[idx] = Some(header_tags_from_exif(&exif));
+                        }
+                    }
+                }
+                WorkerEvent::BatchAnalysisFinished { gen } => {
+                    if gen == self.batch_analyze_gen {
+                        self.batch_analyze_running = false;
+                    }
+                }
             }
         }
     }
@@ -1638,13 +2289,13 @@ impl RawPickerApp {
         let is_manual = payload.exif.focus_mode == FocusMode::Manual;
         self.analyzed_badges.insert(
             payload.path.clone(),
-            PhotoBadge {
-                analyzed: true,
-                af_ln_r: payload.analysis.af_ln_r,
-                af_clipped_warn: payload.analysis.af_clipped_warn,
-                is_manual,
-            },
+            badge_from_metrics(&payload.analysis, is_manual),
         );
+        if let Some(idx) = self.files.iter().position(|p| p == &payload.path) {
+            if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
+                self.header_tags[idx] = Some(header_tags_from_exif(&payload.exif));
+            }
+        }
 
         let seq = self.color_tex_seq;
         self.color_tex_seq = self.color_tex_seq.saturating_add(1);
@@ -1725,6 +2376,10 @@ impl RawPickerApp {
         if sel >= self.files.len() {
             return;
         }
+        let visible = self.visible_indices();
+        let Some(pos) = visible.iter().position(|&i| i == sel) else {
+            return;
+        };
         let settle_delay = Duration::from_millis(250);
         let elapsed = self.last_nav_at.elapsed();
         if elapsed < settle_delay {
@@ -1737,14 +2392,14 @@ impl RawPickerApp {
         }
 
         let mut candidates = Vec::with_capacity(3);
-        if sel + 1 < self.files.len() {
-            candidates.push(sel + 1);
+        if pos + 1 < visible.len() {
+            candidates.push(visible[pos + 1]);
         }
-        if sel + 2 < self.files.len() {
-            candidates.push(sel + 2);
+        if pos + 2 < visible.len() {
+            candidates.push(visible[pos + 2]);
         }
-        if sel > 0 {
-            candidates.push(sel - 1);
+        if pos > 0 {
+            candidates.push(visible[pos - 1]);
         }
 
         let Some(target_path) = candidates
@@ -1826,6 +2481,9 @@ impl RawPickerApp {
             right,
             up,
             down,
+            pick_key,
+            reject_key,
+            clear_key,
             toggle_zoom,
             reset_fit,
             toggle_heatmap,
@@ -1839,7 +2497,10 @@ impl RawPickerApp {
                 i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::A),
                 i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::D),
                 i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::W),
-                i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::P) || i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::X),
+                i.key_pressed(egui::Key::U),
                 i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Z),
                 i.key_pressed(egui::Key::Num0),
                 i.key_pressed(egui::Key::H),
@@ -1851,6 +2512,19 @@ impl RawPickerApp {
 
         if toggle_grid {
             self.toggle_view_mode();
+            return;
+        }
+
+        if pick_key {
+            self.toggle_pick_selected();
+            return;
+        }
+        if reject_key {
+            self.toggle_reject_selected();
+            return;
+        }
+        if clear_key {
+            self.clear_mark_selected();
             return;
         }
 
@@ -2005,10 +2679,16 @@ impl RawPickerApp {
 }
 
 impl eframe::App for RawPickerApp {
+    fn on_exit(&mut self) {
+        self.cancel_batch_analysis();
+        self.save_current_triage();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_thumb_events(ctx);
         self.drain_worker_events(ctx);
         self.drain_export_events();
+        self.drain_pureraw_events();
         self.handle_keyboard(ctx);
         self.maybe_dispatch_prefetch(ctx);
 
@@ -2027,10 +2707,14 @@ impl eframe::App for RawPickerApp {
 
                 ui.separator();
 
-                let can_prev = self.selected_idx.is_some_and(|i| i > 0);
-                let can_next = self
+                let visible = self.visible_indices();
+                let vis_pos = self
                     .selected_idx
-                    .is_some_and(|i| i + 1 < self.files.len());
+                    .and_then(|sel| visible.iter().position(|&i| i == sel));
+                let can_prev = vis_pos.is_some_and(|p| p > 0)
+                    || (vis_pos.is_none() && !visible.is_empty());
+                let can_next = vis_pos.is_some_and(|p| p + 1 < visible.len())
+                    || (vis_pos.is_none() && !visible.is_empty());
 
                 if ui.add_enabled(can_prev, egui::Button::new("Prev")).clicked() {
                     if self.view_mode == ViewMode::Grid {
@@ -2047,10 +2731,15 @@ impl eframe::App for RawPickerApp {
                     }
                 }
 
-                let counter = match self.selected_idx {
-                    Some(idx) if !self.files.is_empty() => {
-                        format!("{} / {}", idx + 1, self.files.len())
+                let counter = match (vis_pos, visible.len()) {
+                    (Some(pos), len) if len > 0 => {
+                        if self.triage_filter == TriageFilter::All {
+                            format!("{} / {}", pos + 1, len)
+                        } else {
+                            format!("{} / {} (filtered)", pos + 1, len)
+                        }
                     }
+                    (_, len) if len > 0 => format!("- / {len}"),
                     _ => "0 / 0".to_string(),
                 };
                 ui.monospace(counter);
@@ -2397,6 +3086,14 @@ impl RawPickerApp {
             return;
         }
 
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.weak("No photos match the active triage filter");
+            });
+            return;
+        }
+
         let mut next_select: Option<usize> = None;
         let selected_idx = self.selected_idx;
         let scroll_to_sel = self.scroll_filmstrip_to_selected;
@@ -2408,11 +3105,13 @@ impl RawPickerApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    for (idx, path) in self.files.iter().enumerate() {
+                    for &idx in &visible {
+                        let path = &self.files[idx];
                         let is_sel = selected_idx == Some(idx);
                         let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
                         let badge = self.analyzed_badges.get(path);
-                        let resp = draw_filmstrip_card(ui, idx, path, thumb, badge, is_sel);
+                        let mark = self.mark_for_path(path);
+                        let resp = draw_filmstrip_card(ui, idx, path, thumb, badge, mark, is_sel);
                         if is_sel && scroll_to_sel {
                             resp.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -2425,6 +3124,252 @@ impl RawPickerApp {
 
         if let Some(idx) = next_select {
             self.select_index(idx);
+        }
+    }
+
+    fn render_filter_buttons(&mut self, ui: &mut egui::Ui) {
+        let (all, picked, rejected, unmarked) = self.triage_counts();
+        let filters = [
+            (TriageFilter::All, format!("All ({all})")),
+            (TriageFilter::Picked, format!("Picked ({picked})")),
+            (TriageFilter::Rejected, format!("Rejected ({rejected})")),
+            (TriageFilter::Unmarked, format!("Unmarked ({unmarked})")),
+        ];
+        for (f, label) in filters {
+            let active = self.triage_filter == f;
+            let text = match (active, f) {
+                (true, TriageFilter::Picked) => egui::RichText::new(label).color(PICK_FG).strong(),
+                (true, TriageFilter::Rejected) => {
+                    egui::RichText::new(label).color(REJECT_FG).strong()
+                }
+                _ => egui::RichText::new(label),
+            };
+            if ui.selectable_label(active, text).clicked() {
+                self.set_triage_filter(f);
+            }
+        }
+    }
+
+    fn render_pureraw_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, vertical: bool) {
+        let picked_count = self.picked_paths().len();
+        let exe_available = self.pureraw_exe.is_some();
+        let prev_preset_idx = self.pureraw_preset_idx;
+        let selected_label = self
+            .pureraw_presets
+            .get(self.pureraw_preset_idx)
+            .map(preset_dropdown_label)
+            .unwrap_or_else(|| "DeepPRIME 3 - DNG".to_string());
+
+        let mut send_clicked = false;
+        let mut ui_clicked = false;
+        let mut copy_clicked = false;
+
+        let preset_combo_id = if vertical {
+            "pureraw_preset_combo_inspector"
+        } else {
+            "pureraw_preset_combo_grid"
+        };
+        let combo_w = if vertical { 260.0 } else { 220.0 };
+
+        if vertical {
+            ui.horizontal(|ui| {
+                ui.label("Preset:");
+                egui::ComboBox::from_id_salt(preset_combo_id)
+                    .width(combo_w)
+                    .selected_text(&selected_label)
+                    .show_ui(ui, |ui| {
+                        for (i, preset) in self.pureraw_presets.iter().enumerate() {
+                            let label = preset_dropdown_label(preset);
+                            ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
+                        }
+                    });
+            });
+            if self.pureraw_preset_idx != prev_preset_idx {
+                self.pureraw_export_to_app_confirmed = false;
+            }
+            ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
+                .on_hover_text(
+                    "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
+                );
+
+            let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
+            let smart_blocked = preset_opt
+                .as_ref()
+                .is_some_and(|p| p.smart_object && picked_count > 1);
+            let export_app_warn = preset_opt
+                .as_ref()
+                .is_some_and(|p| p.export_to_app && picked_count > 1);
+
+            if !exe_available {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 175, 45),
+                    "PureRAW 5 not found (PureRAWv5.exe)",
+                );
+            } else if smart_blocked {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 95, 75),
+                    "Smart Object preset supports 1 file only",
+                );
+            } else if export_app_warn {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 185, 65),
+                    format!(
+                        "Warning: Preset auto-opens external app for {picked_count} files"
+                    ),
+                );
+                ui.checkbox(
+                    &mut self.pureraw_export_to_app_confirmed,
+                    "Confirm auto-open external app",
+                );
+            }
+
+            let can_send = exe_available
+                && picked_count > 0
+                && !smart_blocked
+                && !self.pureraw_action_in_progress;
+            let send_label = if export_app_warn && self.pureraw_export_to_app_confirmed {
+                format!("Confirm Send to PureRAW 5 ({picked_count})")
+            } else {
+                format!("Send Picked to PureRAW 5 ({picked_count})")
+            };
+            if ui
+                .add_enabled(can_send, egui::Button::new(send_label))
+                .clicked()
+            {
+                send_clicked = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        exe_available && picked_count > 0 && !self.pureraw_action_in_progress,
+                        egui::Button::new(format!("Open in PureRAW UI ({picked_count})")),
+                    )
+                    .clicked()
+                {
+                    ui_clicked = true;
+                }
+                if ui
+                    .add_enabled(
+                        picked_count > 0 && !self.pureraw_action_in_progress,
+                        egui::Button::new(format!("Copy Picked NEFs... ({picked_count})")),
+                    )
+                    .clicked()
+                {
+                    copy_clicked = true;
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("PureRAW 5:");
+                egui::ComboBox::from_id_salt(preset_combo_id)
+                    .width(combo_w)
+                    .selected_text(&selected_label)
+                    .show_ui(ui, |ui| {
+                        for (i, preset) in self.pureraw_presets.iter().enumerate() {
+                            let label = preset_dropdown_label(preset);
+                            ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
+                        }
+                    });
+                if self.pureraw_preset_idx != prev_preset_idx {
+                    self.pureraw_export_to_app_confirmed = false;
+                }
+
+                ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
+                    .on_hover_text(
+                        "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
+                    );
+
+                let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
+                let smart_blocked = preset_opt
+                    .as_ref()
+                    .is_some_and(|p| p.smart_object && picked_count > 1);
+                let export_app_warn = preset_opt
+                    .as_ref()
+                    .is_some_and(|p| p.export_to_app && picked_count > 1);
+
+                let can_send = exe_available
+                    && picked_count > 0
+                    && !smart_blocked
+                    && !self.pureraw_action_in_progress;
+                let send_label = if export_app_warn && self.pureraw_export_to_app_confirmed {
+                    format!("Confirm Send to PureRAW 5 ({picked_count})")
+                } else {
+                    format!("Send Picked to PureRAW 5 ({picked_count})")
+                };
+                if ui
+                    .add_enabled(can_send, egui::Button::new(send_label))
+                    .clicked()
+                {
+                    send_clicked = true;
+                }
+
+                if !exe_available {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 175, 45),
+                        "PureRAW 5 not found",
+                    );
+                } else if smart_blocked {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 95, 75),
+                        "Smart Object preset supports 1 file only",
+                    );
+                } else if export_app_warn {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 185, 65),
+                        format!("Warning: Preset auto-opens external app for {picked_count} files"),
+                    );
+                    ui.checkbox(&mut self.pureraw_export_to_app_confirmed, "Confirm");
+                }
+
+                ui.separator();
+
+                if ui
+                    .add_enabled(
+                        exe_available && picked_count > 0 && !self.pureraw_action_in_progress,
+                        egui::Button::new(format!("Open in PureRAW UI ({picked_count})")),
+                    )
+                    .clicked()
+                {
+                    ui_clicked = true;
+                }
+                if ui
+                    .add_enabled(
+                        picked_count > 0 && !self.pureraw_action_in_progress,
+                        egui::Button::new(format!("Copy Picked NEFs... ({picked_count})")),
+                    )
+                    .clicked()
+                {
+                    copy_clicked = true;
+                }
+            });
+        }
+
+        if let Some(ref status) = self.pureraw_action_status {
+            ui.add_space(3.0);
+            match status {
+                PureRawActionStatus::Running(msg) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.small(msg);
+                    });
+                }
+                PureRawActionStatus::Success(msg) => {
+                    ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
+                }
+                PureRawActionStatus::Error(err) => {
+                    ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
+                }
+            }
+        }
+
+        if send_clicked {
+            self.start_send_pureraw_batch(ctx);
+        }
+        if ui_clicked {
+            self.start_open_pureraw_ui();
+        }
+        if copy_clicked {
+            self.start_copy_picked(ctx);
         }
     }
 
@@ -2446,10 +3391,85 @@ impl RawPickerApp {
             return;
         }
 
+        let ctx = ui.ctx().clone();
+        egui::Frame::new()
+            .fill(egui::Color32::from_gray(24))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(42)))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Filter:");
+                    self.render_filter_buttons(ui);
+
+                    ui.separator();
+                    ui.checkbox(&mut self.auto_advance, "Auto-advance")
+                        .on_hover_text(
+                            "Automatically advance to the next visible photo after Pick [P/S] or Reject [X]",
+                        );
+
+                    ui.separator();
+                    let unanalyzed_count = self
+                        .files
+                        .iter()
+                        .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
+                        .count();
+                    if self.batch_analyze_running {
+                        let stop_label = format!(
+                            "Stop ({}/{})",
+                            self.batch_analyze_done, self.batch_analyze_total
+                        );
+                        if ui.button(stop_label).clicked() {
+                            self.cancel_batch_analysis();
+                        }
+                        ui.spinner();
+                        ui.small(format!(
+                            "Analyzing {}/{}...",
+                            self.batch_analyze_done, self.batch_analyze_total
+                        ));
+                    } else {
+                        let btn_label = if unanalyzed_count == 0 {
+                            "Analyze All (Done)"
+                        } else {
+                            "Analyze All"
+                        };
+                        if ui
+                            .add_enabled(unanalyzed_count > 0, egui::Button::new(btn_label))
+                            .on_hover_text("Run background GPU v1.2 focus scan on unanalyzed photos")
+                            .clicked()
+                        {
+                            self.start_batch_analysis();
+                        }
+                    }
+
+                    ui.separator();
+                    ui.weak("Keys: P/S Pick · X Reject · U Clear · Enter/G Single View");
+                });
+
+                ui.add_space(4.0);
+                self.render_pureraw_controls(ui, &ctx, false);
+            });
+
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.label("No photos match the current triage filter.");
+                    ui.add_space(8.0);
+                    if ui.button("Show All").clicked() {
+                        self.set_triage_filter(TriageFilter::All);
+                    }
+                });
+            });
+            return;
+        }
+
         let avail_w = ui.available_width().max(1.0);
-        let cols = ((avail_w / GRID_COL_STEP_W).floor() as usize).max(1);
+        let cols = (((avail_w - GRID_SPACING) / GRID_COL_STEP_W).floor() as usize).max(1);
         self.grid_cols = cols;
-        let num_rows = (self.files.len() + cols - 1) / cols;
+        let num_rows = (visible.len() + cols - 1) / cols;
 
         let scroll_to_sel = self.scroll_grid_to_selected;
         self.scroll_grid_to_selected = false;
@@ -2458,16 +3478,19 @@ impl RawPickerApp {
         let mut click_select: Option<usize> = None;
         let mut open_single: Option<usize> = None;
 
-        ui.add_space(6.0);
+        ui.add_space(GRID_SPACING);
         let row_height = GRID_CARD_H;
         egui::ScrollArea::vertical()
             .id_salt("grid_scroll")
             .auto_shrink([false, false])
             .show_rows(ui, row_height, num_rows, |ui, row_range| {
-                let row_step = row_height + ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = GRID_SPACING;
+                let row_step = row_height + GRID_SPACING;
                 if scroll_to_sel {
-                    if let Some(sel) = selected_idx {
-                        let target_row = sel / cols;
+                    if let Some(vis_pos) =
+                        selected_idx.and_then(|sel| visible.iter().position(|&i| i == sel))
+                    {
+                        let target_row = vis_pos / cols;
                         let content_top = ui.cursor().top() - (row_range.start as f32 * row_step);
                         let target_y = content_top + target_row as f32 * row_step;
                         let target_rect = egui::Rect::from_min_size(
@@ -2478,29 +3501,33 @@ impl RawPickerApp {
                     }
                 }
 
-                let row_w = ui.available_width();
-                let gap = if cols > 1 {
-                    ((row_w - cols as f32 * GRID_CARD_W - 12.0) / (cols - 1) as f32)
-                        .clamp(6.0, 24.0)
-                } else {
-                    8.0
-                };
-
                 for row in row_range {
                     ui.horizontal(|ui| {
-                        ui.add_space(6.0);
-                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.add_space(GRID_SPACING);
+                        ui.spacing_mut().item_spacing.x = GRID_SPACING;
                         for col in 0..cols {
-                            let idx = row * cols + col;
-                            if idx >= self.files.len() {
+                            let vis_idx = row * cols + col;
+                            if vis_idx >= visible.len() {
                                 break;
                             }
+                            let idx = visible[vis_idx];
                             let path = &self.files[idx];
                             let is_sel = selected_idx == Some(idx);
                             let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
+                            let header = self.header_tags.get(idx).and_then(|h| h.as_ref());
                             let badge = self.analyzed_badges.get(path);
+                            let mark = self.mark_for_path(path);
 
-                            let resp = draw_grid_card(ui, idx, path, thumb, badge, is_sel);
+                            let resp = draw_grid_card(
+                                ui,
+                                idx,
+                                path,
+                                thumb,
+                                header,
+                                badge,
+                                mark,
+                                is_sel,
+                            );
                             if resp.clicked() {
                                 click_select = Some(idx);
                             }
@@ -2517,12 +3544,16 @@ impl RawPickerApp {
                 self.last_nav_at = Instant::now();
             }
             self.selected_idx = Some(idx);
+            self.triage_state.last_selected_file =
+                self.files.get(idx).and_then(|p| file_basename(p));
             self.open_selected_in_single_view();
         } else if let Some(idx) = click_select {
             if self.selected_idx != Some(idx) {
                 self.last_nav_at = Instant::now();
             }
             self.selected_idx = Some(idx);
+            self.triage_state.last_selected_file =
+                self.files.get(idx).and_then(|p| file_basename(p));
         }
     }
 
@@ -2898,6 +3929,76 @@ impl RawPickerApp {
 
         if export_clicked {
             self.start_export_dialog(ui.ctx(), &export_src_path, export_black_level);
+        }
+
+        ui.add_space(10.0);
+
+        // Triage & PureRAW 5 card
+        let cur_mark = self
+            .selected_idx
+            .map(|i| self.mark_for_idx(i))
+            .unwrap_or(TriageMark::Unmarked);
+        let ctx_clone = ui.ctx().clone();
+        let mut pick_clicked = false;
+        let mut reject_clicked = false;
+        let mut clear_clicked = false;
+
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong("Triage & PureRAW 5");
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let pick_btn = egui::Button::new(if cur_mark == TriageMark::Picked {
+                        egui::RichText::new("Pick [P/S]").color(PICK_FG).strong()
+                    } else {
+                        egui::RichText::new("Pick [P/S]")
+                    })
+                    .selected(cur_mark == TriageMark::Picked);
+                    if ui.add(pick_btn).clicked() {
+                        pick_clicked = true;
+                    }
+
+                    let rej_btn = egui::Button::new(if cur_mark == TriageMark::Rejected {
+                        egui::RichText::new("Reject [X]").color(REJECT_FG).strong()
+                    } else {
+                        egui::RichText::new("Reject [X]")
+                    })
+                    .selected(cur_mark == TriageMark::Rejected);
+                    if ui.add(rej_btn).clicked() {
+                        reject_clicked = true;
+                    }
+
+                    if ui
+                        .add_enabled(
+                            cur_mark != TriageMark::Unmarked,
+                            egui::Button::new("Clear [U]"),
+                        )
+                        .clicked()
+                    {
+                        clear_clicked = true;
+                    }
+                });
+
+                ui.checkbox(&mut self.auto_advance, "Auto-advance")
+                    .on_hover_text("Advance to next visible photo after Pick [P/S] or Reject [X]");
+
+                ui.horizontal_wrapped(|ui| {
+                    self.render_filter_buttons(ui);
+                });
+
+                ui.separator();
+                self.render_pureraw_controls(ui, &ctx_clone, true);
+            });
+
+        if pick_clicked {
+            self.toggle_pick_selected();
+        } else if reject_clicked {
+            self.toggle_reject_selected();
+        } else if clear_clicked {
+            self.clear_mark_selected();
         }
     }
 
@@ -3330,10 +4431,38 @@ impl RawPickerApp {
             );
         }
 
+        let mark = self.mark_for_path(&photo.path);
+        match mark {
+            TriageMark::Picked => {
+                draw_text_pill(
+                    &painter,
+                    egui::pos2(viewport_rect.right() - 12.0, viewport_rect.top() + 12.0),
+                    egui::Align2::RIGHT_TOP,
+                    "PICKED",
+                    PICK_BG,
+                    PICK_FG,
+                    egui::Stroke::new(1.5, PICK_FG),
+                );
+            }
+            TriageMark::Rejected => {
+                draw_text_pill(
+                    &painter,
+                    egui::pos2(viewport_rect.right() - 12.0, viewport_rect.top() + 12.0),
+                    egui::Align2::RIGHT_TOP,
+                    "REJECTED",
+                    REJECT_BG,
+                    REJECT_FG,
+                    egui::Stroke::new(1.5, REJECT_FG),
+                );
+            }
+            TriageMark::Unmarked => {}
+        }
+
         if active_reduced_res {
+            let y_off = if mark != TriageMark::Unmarked { 38.0 } else { 10.0 };
             draw_text_pill(
                 &painter,
-                egui::pos2(viewport_rect.right() - 10.0, viewport_rect.top() + 10.0),
+                egui::pos2(viewport_rect.right() - 10.0, viewport_rect.top() + y_off),
                 egui::Align2::RIGHT_TOP,
                 "reduced resolution",
                 egui::Color32::from_rgba_unmultiplied(45, 32, 10, 200),
@@ -4092,30 +5221,190 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn draw_inline_badge(
+fn file_basename(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+}
+
+fn preset_dropdown_label(preset: &PureRawPreset) -> String {
+    match (preset.smart_object, preset.export_to_app) {
+        (true, true) => format!("{} [Single Only, Auto-Open App]", preset.name),
+        (true, false) => format!("{} [Single Only]", preset.name),
+        (false, true) => format!("{} [Auto-Open App]", preset.name),
+        (false, false) => preset.name.clone(),
+    }
+}
+
+fn is_z8_or_z9_header(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = fs::File::open(path) else {
+        return true;
+    };
+    let mut buf = vec![0u8; 384 * 1024];
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+    let Ok(exif) = meta::parse_nikon_metadata(&buf[..read_total]) else {
+        return true;
+    };
+    black_level_fix::is_nikon_z8_or_z9(
+        exif.camera_make.as_deref().unwrap_or(""),
+        exif.camera_model.as_deref().unwrap_or(""),
+    )
+}
+
+fn paths_refer_to_same_file_simple(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let Ok(ca) = fs::canonicalize(a) else {
+        return false;
+    };
+    if let Ok(cb) = fs::canonicalize(b) {
+        return ca == cb;
+    }
+    false
+}
+
+fn af_area_mode_pill(mode: AfAreaMode) -> Option<&'static str> {
+    match mode {
+        AfAreaMode::Tracking3D
+        | AfAreaMode::Dynamic3D
+        | AfAreaMode::DynamicWide3D
+        | AfAreaMode::DynamicPoints3D(_) => Some("3D"),
+        AfAreaMode::Single | AfAreaMode::ContrastDetectNormal | AfAreaMode::NormalArea => Some("S"),
+        AfAreaMode::Pinpoint => Some("Pin"),
+        AfAreaMode::Dynamic
+        | AfAreaMode::DynamicS
+        | AfAreaMode::DynamicM
+        | AfAreaMode::DynamicL
+        | AfAreaMode::DynamicClosestSubject
+        | AfAreaMode::GroupDynamic
+        | AfAreaMode::DynamicPoints(_)
+        | AfAreaMode::DynamicWide => Some("Dyn"),
+        AfAreaMode::WideS
+        | AfAreaMode::WideL
+        | AfAreaMode::WideCustom
+        | AfAreaMode::WideArea
+        | AfAreaMode::SingleWide
+        | AfAreaMode::ContrastDetectWide
+        | AfAreaMode::GroupArea
+        | AfAreaMode::GroupAreaHL
+        | AfAreaMode::GroupAreaVL => Some("W"),
+        AfAreaMode::AutoArea
+        | AfAreaMode::AutoPoints(_)
+        | AfAreaMode::AutoPeople
+        | AfAreaMode::AutoAnimal
+        | AfAreaMode::SubjectTracking
+        | AfAreaMode::FacePriority
+        | AfAreaMode::SubjectTrackingPoints(_)
+        | AfAreaMode::FacePriorityPoints(_)
+        | AfAreaMode::ContrastDetectFacePriority
+        | AfAreaMode::ContrastDetectSubjectTracking => Some("Auto"),
+        AfAreaMode::ContrastDetect => Some("CD"),
+        AfAreaMode::Unknown(_) => None,
+    }
+}
+
+fn format_compact_exif_line(exif: &NikonExifSummary) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(f) = exif.f_number {
+        if (f * 10.0).round() as i64 % 10 == 0 {
+            parts.push(format!("f/{:.0}", f));
+        } else {
+            parts.push(format!("f/{f:.1}"));
+        }
+    }
+    if let Some((num, den)) = exif.exposure_time {
+        if den > 0 {
+            if num == 1 && den > 1 {
+                parts.push(format!("1/{den}"));
+            } else if num < den && num > 0 {
+                let recip = (den as f64 / num as f64).round() as u32;
+                parts.push(format!("1/{recip}"));
+            } else {
+                let secs = num as f64 / den as f64;
+                parts.push(format!("{secs:.1}s"));
+            }
+        }
+    }
+    if let Some(iso) = exif.iso {
+        parts.push(format!("ISO{iso}"));
+    }
+    if parts.is_empty() {
+        "EXIF --".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn header_tags_from_exif(exif: &NikonExifSummary) -> HeaderRawTags {
+    let is_manual = exif.focus_mode == FocusMode::Manual;
+    let is_oof = !is_manual && exif.focus_result == FocusResult::OutOfFocus;
+    let af_mode_short = if is_manual {
+        None
+    } else {
+        exif.af_area_mode.and_then(af_area_mode_pill)
+    };
+    HeaderRawTags {
+        is_manual,
+        is_oof,
+        af_mode_short,
+        exif_line: format_compact_exif_line(exif),
+    }
+}
+
+fn badge_from_metrics(metrics: &AnalysisMetrics, is_manual: bool) -> PhotoBadge {
+    PhotoBadge {
+        analyzed: true,
+        af_ln_r: metrics.af_ln_r,
+        af_clipped_warn: metrics.af_clipped_warn,
+        low_snr: metrics.low_snr,
+        bl_fix_applied: metrics.black_level_fix.as_ref().is_some_and(|b| b.applied),
+        is_manual,
+    }
+}
+
+fn measure_pill_width(painter: &egui::Painter, text: &str, font_size: f32, pad_x: f32) -> f32 {
+    let font = egui::FontId::proportional(font_size);
+    let galley = painter.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
+    galley.size().x + pad_x * 2.0
+}
+
+fn draw_card_pill(
     painter: &egui::Painter,
-    x: f32,
-    y_center: f32,
+    pos: egui::Pos2,
+    anchor: egui::Align2,
     text: &str,
+    font_size: f32,
+    pad_x: f32,
+    pad_y: f32,
     bg: egui::Color32,
     fg: egui::Color32,
-) -> f32 {
-    let font = egui::FontId::proportional(10.0);
+    border_width: f32,
+) -> egui::Rect {
+    let font = egui::FontId::proportional(font_size);
     let galley = painter.layout_no_wrap(text.to_string(), font, fg);
-    let pad_x = 4.0;
-    let pad_y = 1.5;
-    let w = galley.size().x + pad_x * 2.0;
-    let h = galley.size().y + pad_y * 2.0;
-    let rect = egui::Rect::from_min_size(egui::pos2(x, y_center - h * 0.5), egui::vec2(w, h));
-    painter.rect_filled(rect, egui::CornerRadius::same(3), bg);
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(3),
-        egui::Stroke::new(0.8, fg.gamma_multiply(0.55)),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(egui::pos2(x + pad_x, rect.top() + pad_y), galley, fg);
-    x + w + 4.0
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+    let pill_rect = anchor.anchor_size(pos, size);
+    painter.rect_filled(pill_rect, egui::CornerRadius::same(3), bg);
+    if border_width > 0.0 {
+        painter.rect_stroke(
+            pill_rect,
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(border_width, fg.gamma_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.galley(pill_rect.min + egui::vec2(pad_x, pad_y), galley, fg);
+    pill_rect
 }
 
 fn draw_filmstrip_card(
@@ -4124,6 +5413,7 @@ fn draw_filmstrip_card(
     path: &Path,
     thumb: Option<&egui::TextureHandle>,
     badge: Option<&PhotoBadge>,
+    mark: TriageMark,
     is_sel: bool,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(
@@ -4137,6 +5427,10 @@ fn draw_filmstrip_card(
     let painter = ui.painter_at(rect);
     let bg = if is_sel {
         egui::Color32::from_rgb(18, 36, 42)
+    } else if mark == TriageMark::Picked {
+        egui::Color32::from_rgb(18, 32, 24)
+    } else if mark == TriageMark::Rejected {
+        egui::Color32::from_rgb(34, 20, 20)
     } else if resp.hovered() {
         egui::Color32::from_gray(40)
     } else {
@@ -4193,7 +5487,7 @@ fn draw_filmstrip_card(
         }
 
         let mut dot_x = img_box.right() - 7.0;
-        let dot_y = img_box.top() + 7.0;
+        let dot_y = img_box.bottom() - 7.0;
         if b.analyzed {
             painter.circle_filled(
                 egui::pos2(dot_x, dot_y),
@@ -4221,6 +5515,38 @@ fn draw_filmstrip_card(
         }
     }
 
+    match mark {
+        TriageMark::Picked => {
+            draw_card_pill(
+                &painter,
+                img_box.right_top() + egui::vec2(-2.0, 2.0),
+                egui::Align2::RIGHT_TOP,
+                "PICK",
+                8.5,
+                3.5,
+                1.0,
+                PICK_BG,
+                PICK_FG,
+                0.8,
+            );
+        }
+        TriageMark::Rejected => {
+            draw_card_pill(
+                &painter,
+                img_box.right_top() + egui::vec2(-2.0, 2.0),
+                egui::Align2::RIGHT_TOP,
+                "REJ",
+                8.5,
+                3.5,
+                1.0,
+                REJECT_BG,
+                REJECT_FG,
+                0.8,
+            );
+        }
+        TriageMark::Unmarked => {}
+    }
+
     let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("NEF");
     let label = truncate_label(filename, 19);
     let label_color = if is_sel {
@@ -4236,12 +5562,18 @@ fn draw_filmstrip_card(
         label_color,
     );
 
-    let border = if is_sel {
-        egui::Stroke::new(2.0, CYAN_BORDER)
-    } else if resp.hovered() {
-        egui::Stroke::new(1.0, egui::Color32::from_gray(110))
-    } else {
-        egui::Stroke::new(1.0, egui::Color32::from_gray(48))
+    let border = match mark {
+        TriageMark::Picked => egui::Stroke::new(if is_sel { 2.0 } else { 1.5 }, PICK_FG),
+        TriageMark::Rejected => egui::Stroke::new(if is_sel { 2.0 } else { 1.5 }, REJECT_FG),
+        TriageMark::Unmarked => {
+            if is_sel {
+                egui::Stroke::new(2.0, CYAN_BORDER)
+            } else if resp.hovered() {
+                egui::Stroke::new(1.0, egui::Color32::from_gray(110))
+            } else {
+                egui::Stroke::new(1.0, egui::Color32::from_gray(48))
+            }
+        }
     };
     painter.rect_stroke(
         rect,
@@ -4249,6 +5581,14 @@ fn draw_filmstrip_card(
         border,
         egui::StrokeKind::Inside,
     );
+    if is_sel && mark != TriageMark::Unmarked {
+        painter.rect_stroke(
+            img_box,
+            egui::CornerRadius::same(2),
+            egui::Stroke::new(1.5, CYAN_BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     resp
 }
@@ -4258,7 +5598,9 @@ fn draw_grid_card(
     idx: usize,
     path: &Path,
     thumb: Option<&egui::TextureHandle>,
+    header: Option<&HeaderRawTags>,
     badge: Option<&PhotoBadge>,
+    mark: TriageMark,
     is_sel: bool,
 ) -> egui::Response {
     let (rect, resp) =
@@ -4269,16 +5611,20 @@ fn draw_grid_card(
 
     let painter = ui.painter_at(rect);
     let bg = if is_sel {
-        egui::Color32::from_rgb(18, 36, 42)
+        egui::Color32::from_rgb(18, 36, 44)
+    } else if mark == TriageMark::Picked {
+        egui::Color32::from_rgb(18, 32, 24)
+    } else if mark == TriageMark::Rejected {
+        egui::Color32::from_rgb(34, 20, 20)
     } else if resp.hovered() {
         egui::Color32::from_gray(38)
     } else {
         egui::Color32::from_gray(25)
     };
-    painter.rect_filled(rect, egui::CornerRadius::same(5), bg);
+    painter.rect_filled(rect, egui::CornerRadius::same(6), bg);
 
     let img_box = egui::Rect::from_min_size(
-        rect.min + egui::vec2(5.0, 5.0),
+        rect.min + egui::vec2(6.0, 6.0),
         egui::vec2(GRID_IMG_W, GRID_IMG_H),
     );
     painter.rect_filled(img_box, egui::CornerRadius::same(3), egui::Color32::from_gray(14));
@@ -4301,81 +5647,222 @@ fn draw_grid_card(
         );
     }
 
+    // Top-right PICK / REJ pill on thumbnail
+    match mark {
+        TriageMark::Picked => {
+            draw_card_pill(
+                &painter,
+                img_box.right_top() + egui::vec2(-4.0, 4.0),
+                egui::Align2::RIGHT_TOP,
+                "PICK",
+                10.0,
+                5.0,
+                1.5,
+                PICK_BG,
+                PICK_FG,
+                1.0,
+            );
+        }
+        TriageMark::Rejected => {
+            draw_card_pill(
+                &painter,
+                img_box.right_top() + egui::vec2(-4.0, 4.0),
+                egui::Align2::RIGHT_TOP,
+                "REJ",
+                10.0,
+                5.0,
+                1.5,
+                REJECT_BG,
+                REJECT_FG,
+                1.0,
+            );
+        }
+        TriageMark::Unmarked => {}
+    }
+
+    // Top-left overlay pills on thumbnail (instant header tags + Stage 2 deep tags)
+    let is_manual = header
+        .map(|h| h.is_manual)
+        .or_else(|| badge.map(|b| b.is_manual))
+        .unwrap_or(false);
+    let is_oof = header.is_some_and(|h| h.is_oof);
+    let af_mode_short = if is_manual {
+        None
+    } else {
+        header.and_then(|h| h.af_mode_short)
+    };
+
+    let mut top_pills: Vec<(&str, egui::Color32, egui::Color32)> = Vec::new();
+    if is_manual {
+        top_pills.push((
+            "MF",
+            egui::Color32::from_rgba_unmultiplied(55, 36, 8, 225),
+            egui::Color32::from_rgb(245, 175, 45),
+        ));
+    } else if is_oof {
+        top_pills.push((
+            "OOF",
+            egui::Color32::from_rgba_unmultiplied(68, 20, 14, 225),
+            egui::Color32::from_rgb(255, 95, 60),
+        ));
+    }
+    if let Some(mode) = af_mode_short {
+        top_pills.push((
+            mode,
+            egui::Color32::from_rgba_unmultiplied(18, 34, 44, 220),
+            egui::Color32::from_rgb(135, 220, 238),
+        ));
+    }
+    if let Some(b) = badge {
+        if b.analyzed {
+            if b.af_clipped_warn {
+                top_pills.push((
+                    "CLIP",
+                    egui::Color32::from_rgba_unmultiplied(68, 24, 12, 225),
+                    egui::Color32::from_rgb(255, 120, 50),
+                ));
+            }
+            if b.low_snr {
+                top_pills.push((
+                    "LOW SNR",
+                    egui::Color32::from_rgba_unmultiplied(58, 42, 10, 225),
+                    egui::Color32::from_rgb(255, 200, 60),
+                ));
+            }
+            if b.bl_fix_applied {
+                top_pills.push((
+                    "BL",
+                    egui::Color32::from_rgba_unmultiplied(46, 24, 68, 225),
+                    egui::Color32::from_rgb(205, 145, 255),
+                ));
+            }
+        }
+    }
+
+    let max_pill_x = if mark != TriageMark::Unmarked {
+        img_box.right() - 48.0
+    } else {
+        img_box.right() - 4.0
+    };
+    let mut px = img_box.left() + 4.0;
+    let mut py = img_box.top() + 4.0;
+    for (text, pbg, pfg) in top_pills {
+        let pw = measure_pill_width(&painter, text, 9.5, 4.0);
+        if px > img_box.left() + 4.0 && px + pw > max_pill_x {
+            px = img_box.left() + 4.0;
+            py += 18.0;
+        }
+        if py + 15.0 <= img_box.bottom() {
+            draw_card_pill(
+                &painter,
+                egui::pos2(px, py),
+                egui::Align2::LEFT_TOP,
+                text,
+                9.5,
+                4.0,
+                1.5,
+                pbg,
+                pfg,
+                0.8,
+            );
+            px += pw + 4.0;
+        }
+    }
+
+    // Bottom Line 1: filename + right-aligned lnR pill when analyzed
+    let line1_y = img_box.bottom() + 15.0;
+    let has_analyzed_pill = badge.is_some_and(|b| b.analyzed);
     let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("NEF");
-    let label = truncate_label(filename, 26);
+    let label = truncate_label(filename, if has_analyzed_pill { 17 } else { 28 });
     let label_color = if is_sel {
         egui::Color32::WHITE
     } else {
-        egui::Color32::from_gray(215)
+        egui::Color32::from_gray(220)
     };
     painter.text(
-        egui::pos2(rect.left() + 6.0, img_box.bottom() + 10.0),
+        egui::pos2(rect.left() + 7.0, line1_y),
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(12.0),
         label_color,
     );
 
-    let badge_y = rect.bottom() - 12.0;
-    let mut x_cursor = rect.left() + 6.0;
     if let Some(b) = badge {
-        if b.is_manual {
-            x_cursor = draw_inline_badge(
-                &painter,
-                x_cursor,
-                badge_y,
-                "MF",
-                egui::Color32::from_rgb(55, 36, 8),
-                egui::Color32::from_rgb(245, 175, 45),
-            );
-        }
         if b.analyzed {
-            let lnr_text = match b.af_ln_r {
-                Some(v) => format!("lnR {v:.2}"),
-                None => "Analyzed".to_string(),
+            let (lnr_text, lnr_bg, lnr_fg) = match b.af_ln_r {
+                Some(v) => (
+                    format!("lnR {v:.2}"),
+                    egui::Color32::from_rgb(12, 48, 40),
+                    egui::Color32::from_rgb(0, 235, 175),
+                ),
+                None => (
+                    "n/a".to_string(),
+                    egui::Color32::from_gray(38),
+                    egui::Color32::from_gray(165),
+                ),
             };
-            x_cursor = draw_inline_badge(
+            draw_card_pill(
                 &painter,
-                x_cursor,
-                badge_y,
+                egui::pos2(rect.right() - 7.0, line1_y),
+                egui::Align2::RIGHT_CENTER,
                 &lnr_text,
-                egui::Color32::from_rgb(12, 48, 32),
-                egui::Color32::from_rgb(0, 230, 140),
-            );
-        }
-        if b.af_clipped_warn {
-            let _ = draw_inline_badge(
-                &painter,
-                x_cursor,
-                badge_y,
-                "CLIP",
-                egui::Color32::from_rgb(65, 28, 10),
-                egui::Color32::from_rgb(255, 140, 40),
+                10.0,
+                5.0,
+                1.5,
+                lnr_bg,
+                lnr_fg,
+                0.8,
             );
         }
     }
 
+    // Bottom Line 2: compact EXIF summary + dim index
+    let line2_y = rect.bottom() - 14.0;
+    let exif_str = header
+        .map(|h| truncate_label(&h.exif_line, 26))
+        .unwrap_or_else(|| "--".to_string());
     painter.text(
-        egui::pos2(rect.right() - 6.0, badge_y),
+        egui::pos2(rect.left() + 7.0, line2_y),
+        egui::Align2::LEFT_CENTER,
+        exif_str,
+        egui::FontId::proportional(11.0),
+        egui::Color32::from_gray(145),
+    );
+    painter.text(
+        egui::pos2(rect.right() - 7.0, line2_y),
         egui::Align2::RIGHT_CENTER,
         format!("#{}", idx + 1),
-        egui::FontId::monospace(10.5),
-        egui::Color32::from_gray(115),
+        egui::FontId::monospace(10.0),
+        egui::Color32::from_gray(100),
     );
 
-    let border = if is_sel {
-        egui::Stroke::new(2.0, CYAN_BORDER)
-    } else if resp.hovered() {
-        egui::Stroke::new(1.0, egui::Color32::from_gray(110))
-    } else {
-        egui::Stroke::new(1.0, egui::Color32::from_gray(46))
+    let border = match mark {
+        TriageMark::Picked => egui::Stroke::new(2.0, PICK_FG),
+        TriageMark::Rejected => egui::Stroke::new(2.0, REJECT_FG),
+        TriageMark::Unmarked => {
+            if is_sel {
+                egui::Stroke::new(2.0, CYAN_BORDER)
+            } else if resp.hovered() {
+                egui::Stroke::new(1.0, egui::Color32::from_gray(115))
+            } else {
+                egui::Stroke::new(1.0, egui::Color32::from_gray(46))
+            }
+        }
     };
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(5),
+        egui::CornerRadius::same(6),
         border,
         egui::StrokeKind::Inside,
     );
+    if is_sel && mark != TriageMark::Unmarked {
+        painter.rect_stroke(
+            img_box,
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(2.0, CYAN_BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     resp
 }
@@ -4399,7 +5886,7 @@ fn thumb_worker_loop(
             if thumb_gen.load(Ordering::Relaxed) != batch_gen {
                 return;
             }
-            let source = build_thumbnail_source(path);
+            let (source, exif) = build_thumbnail_source(path);
             if thumb_gen.load(Ordering::Relaxed) != batch_gen {
                 return;
             }
@@ -4407,17 +5894,23 @@ fn thumb_worker_loop(
                 batch_gen,
                 index,
                 source,
+                exif,
             });
             egui_ctx.request_repaint();
         });
     }
 }
 
-fn build_thumbnail_source(path: &Path) -> Option<ThumbSource> {
-    let (jpg_bytes, orientation, color_space) = meta::extract_thumbnail_jpeg_from_file(path)?;
-    let (mut w, mut h, mut rgb) = decode_jpeg_to_rgb(&jpg_bytes).ok()?;
+fn build_thumbnail_source(path: &Path) -> (Option<ThumbSource>, Option<NikonExifSummary>) {
+    let Some(twm) = meta::extract_thumbnail_and_metadata_from_file(path) else {
+        return (None, None);
+    };
+    let exif = twm.exif;
+    let Ok((mut w, mut h, mut rgb)) = decode_jpeg_to_rgb(&twm.jpeg_bytes) else {
+        return (None, exif);
+    };
     if w == 0 || h == 0 {
-        return None;
+        return (None, exif);
     }
     while w > 960 || h > 960 {
         let (nw, nh, nrgb) = downsample_2x_rgb(&rgb, w, h);
@@ -4425,13 +5918,14 @@ fn build_thumbnail_source(path: &Path) -> Option<ThumbSource> {
         h = nh;
         rgb = nrgb;
     }
-    let (ow, oh, oriented) = orient_rgb_buffer(&rgb, w, h, orientation);
+    let (ow, oh, oriented) = orient_rgb_buffer(&rgb, w, h, twm.orientation);
     let (tw, th, thumb_rgb) = fit_downsample_rgb(&oriented, ow, oh, THUMB_MAX_W, THUMB_MAX_H);
-    Some(ThumbSource {
+    let source = Some(ThumbSource {
         size: [tw, th],
         rgba: rgb_to_rgba(&thumb_rgb),
-        color_space,
-    })
+        color_space: twm.color_space,
+    });
+    (source, exif)
 }
 
 struct ResolvedDcp {
@@ -4774,15 +6268,29 @@ fn decode_and_send_embedded_jpeg(
     true
 }
 
-fn cmd_job_id(cmd: &WorkerCmd) -> u64 {
+fn cmd_job_id(cmd: &WorkerCmd) -> Option<u64> {
     match cmd {
         WorkerCmd::LoadPhoto { job_id, .. }
         | WorkerCmd::ReDevelopRaw { job_id, .. }
         | WorkerCmd::LoadEmbeddedJpeg { job_id, .. }
         | WorkerCmd::RequestPyramidLevels { job_id, .. }
         | WorkerCmd::BuildExactScale { job_id, .. }
-        | WorkerCmd::PrefetchRaw { job_id, .. } => *job_id,
+        | WorkerCmd::PrefetchRaw { job_id, .. } => Some(*job_id),
+        WorkerCmd::AnalyzeFolderBatch { .. } => None,
     }
+}
+
+fn take_latest_batch(pending: &mut VecDeque<WorkerCmd>) -> Option<WorkerCmd> {
+    let mut latest: Option<WorkerCmd> = None;
+    let mut i = 0;
+    while i < pending.len() {
+        if matches!(pending[i], WorkerCmd::AnalyzeFolderBatch { .. }) {
+            latest = pending.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    latest
 }
 
 fn abort_pending_prefetches(
@@ -4811,9 +6319,13 @@ fn enqueue_worker_cmd(
 ) {
     match newer {
         WorkerCmd::LoadPhoto { .. } => {
+            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.clear();
             pending.push_back(newer);
+            if let Some(b) = batch {
+                pending.push_back(b);
+            }
         }
         WorkerCmd::ReDevelopRaw {
             job_id: new_id,
@@ -4826,6 +6338,7 @@ fn enqueue_worker_cmd(
             black_level_fix_enabled: new_bl_fix,
             eager_full_res: new_eager,
         } => {
+            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
                 matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
@@ -4850,15 +6363,22 @@ fn enqueue_worker_cmd(
                 *cur_choices = dcp_choices.clone();
                 *cur_bl_fix = new_bl_fix;
                 *cur_eager = new_eager;
+                if let Some(b) = batch {
+                    pending.push_back(b);
+                }
                 return;
             }
             pending.push_back(newer);
+            if let Some(b) = batch {
+                pending.push_back(b);
+            }
         }
         WorkerCmd::LoadEmbeddedJpeg {
             job_id: new_id,
             ref path,
             eager_full_res: new_eager,
         } => {
+            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
                 matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
@@ -4871,16 +6391,26 @@ fn enqueue_worker_cmd(
             {
                 *cur_src = DisplaySource::EmbeddedJpeg;
                 *cur_eager = new_eager;
+                if let Some(b) = batch {
+                    pending.push_back(b);
+                }
                 return;
             }
             pending.push_back(newer);
+            if let Some(b) = batch {
+                pending.push_back(b);
+            }
         }
         WorkerCmd::BuildExactScale { job_id: new_id, .. } => {
+            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
-                cmd_job_id(c) == new_id && !matches!(c, WorkerCmd::BuildExactScale { .. })
+                cmd_job_id(c) == Some(new_id) && !matches!(c, WorkerCmd::BuildExactScale { .. })
             });
             pending.push_back(newer);
+            if let Some(b) = batch {
+                pending.push_back(b);
+            }
         }
         WorkerCmd::RequestPyramidLevels {
             job_id: new_id,
@@ -4894,8 +6424,9 @@ fn enqueue_worker_cmd(
             ref dcp_choices,
             black_level_fix_enabled: new_bl_fix,
         } => {
+            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
-            pending.retain(|c| cmd_job_id(c) == new_id);
+            pending.retain(|c| cmd_job_id(c) == Some(new_id));
             let mut merged = false;
             for c in pending.iter_mut() {
                 if let WorkerCmd::RequestPyramidLevels {
@@ -4927,6 +6458,9 @@ fn enqueue_worker_cmd(
             if !merged {
                 pending.push_back(newer);
             }
+            if let Some(b) = batch {
+                pending.push_back(b);
+            }
         }
         WorkerCmd::PrefetchRaw {
             job_id,
@@ -4938,13 +6472,16 @@ fn enqueue_worker_cmd(
             dcp_choices,
             black_level_fix_enabled,
         } => {
-            if pending
-                .iter()
-                .any(|c| !matches!(c, WorkerCmd::PrefetchRaw { .. }))
-            {
+            if pending.iter().any(|c| {
+                !matches!(
+                    c,
+                    WorkerCmd::PrefetchRaw { .. } | WorkerCmd::AnalyzeFolderBatch { .. }
+                )
+            }) {
                 let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
                 egui_ctx.request_repaint();
             } else {
+                let batch = take_latest_batch(pending);
                 abort_pending_prefetches(pending, evt_tx, egui_ctx);
                 pending.push_back(WorkerCmd::PrefetchRaw {
                     job_id,
@@ -4956,7 +6493,14 @@ fn enqueue_worker_cmd(
                     dcp_choices,
                     black_level_fix_enabled,
                 });
+                if let Some(b) = batch {
+                    pending.push_back(b);
+                }
             }
+        }
+        WorkerCmd::AnalyzeFolderBatch { .. } => {
+            let _ = take_latest_batch(pending);
+            pending.push_back(newer);
         }
     }
 }
@@ -4973,9 +6517,12 @@ fn should_abort_prefetch(
         enqueue_worker_cmd(pending, newer, evt_tx, egui_ctx);
     }
     latest_job_id.load(Ordering::Relaxed) != baseline_job_id
-        || pending
-            .iter()
-            .any(|c| !matches!(c, WorkerCmd::PrefetchRaw { .. }))
+        || pending.iter().any(|c| {
+            !matches!(
+                c,
+                WorkerCmd::PrefetchRaw { .. } | WorkerCmd::AnalyzeFolderBatch { .. }
+            )
+        })
 }
 
 fn resident_pyramid_matches_request(
@@ -6011,6 +7558,98 @@ fn worker_loop(
                         analysis: metrics,
                     })));
                     egui_ctx.request_repaint();
+                }
+                WorkerCmd::AnalyzeFolderBatch {
+                    gen,
+                    paths,
+                    black_level_fix_enabled,
+                    cancel,
+                } => {
+                    let mut finished_or_canceled = true;
+                    for idx in 0..paths.len() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        while let Ok(newer) = req_rx.try_recv() {
+                            enqueue_worker_cmd(&mut pending, newer, &evt_tx, &egui_ctx);
+                        }
+                        if pending.iter().any(|c| {
+                            matches!(c, WorkerCmd::AnalyzeFolderBatch { gen: g, .. } if *g != gen)
+                        }) {
+                            break;
+                        }
+                        if pending.iter().any(|c| {
+                            !matches!(
+                                c,
+                                WorkerCmd::PrefetchRaw { .. } | WorkerCmd::AnalyzeFolderBatch { .. }
+                            )
+                        }) {
+                            let remaining = paths[idx..].to_vec();
+                            pending.push_back(WorkerCmd::AnalyzeFolderBatch {
+                                gen,
+                                paths: remaining,
+                                black_level_fix_enabled,
+                                cancel: Arc::clone(&cancel),
+                            });
+                            finished_or_canceled = false;
+                            break;
+                        }
+
+                        let path = &paths[idx];
+                        let Ok(bytes) = fs::read(path) else {
+                            continue;
+                        };
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Ok(exif) = meta::parse_nikon_metadata(&bytes) else {
+                            continue;
+                        };
+                        let Ok(ref ref_stats) = ref_stats_res else {
+                            continue;
+                        };
+                        let t_analysis = Instant::now();
+                        let Ok(decoded) = decode_raw_for_analysis(&bytes, black_level_fix_enabled)
+                        else {
+                            continue;
+                        };
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Ok(metrics) = analyze_decoded_raw(
+                            decoded,
+                            &exif,
+                            ref_stats,
+                            &focus_params,
+                            gpu_engine.as_mut(),
+                            black_level_fix_enabled,
+                            t_analysis,
+                        ) else {
+                            resident_photo = None;
+                            continue;
+                        };
+                        if metrics.used_gpu {
+                            resident_photo =
+                                Some((path.clone(), exif.clone(), black_level_fix_enabled));
+                        } else {
+                            resident_photo = None;
+                        }
+
+                        let is_manual = exif.focus_mode == FocusMode::Manual;
+                        let badge = badge_from_metrics(&metrics, is_manual);
+                        let _ = evt_tx.send(WorkerEvent::BatchAnalysisProgress {
+                            gen,
+                            path: path.clone(),
+                            badge,
+                            exif,
+                        });
+                        egui_ctx.request_repaint();
+                    }
+
+                    if finished_or_canceled {
+                        let _ = evt_tx.send(WorkerEvent::BatchAnalysisFinished { gen });
+                        egui_ctx.request_repaint();
+                    }
                 }
             }
         }
