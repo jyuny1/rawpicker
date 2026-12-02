@@ -660,7 +660,9 @@ fn post_token_endpoint(
 
 fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    let spawn_res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let spawn_res = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
     #[cfg(target_os = "macos")]
     let spawn_res = Command::new("open").arg(url).spawn();
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]

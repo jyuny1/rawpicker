@@ -87,26 +87,34 @@ pub fn estimate_api_requests(to_upload: usize, is_new_album: bool) -> usize {
         .saturating_add(create_album_call)
 }
 
+/// Input parameters for building a Google Photos backup plan.
+#[derive(Debug, Clone, Copy)]
+pub struct BackupPlanRequest<'a> {
+    pub account_sub: &'a str,
+    pub album_name: &'a str,
+    pub files: &'a [PathBuf],
+    pub triage: &'a FolderTriageState,
+    pub scope: BackupScope,
+    pub ledger: &'a Ledger,
+}
+
 /// Builds a [`BackupPlan`] by filtering files, computing streaming SHA-256 digests, and
-/// classifying each file against `ledger`.
-#[allow(clippy::too_many_arguments)]
+/// classifying each file against `req.ledger`.
 pub fn build_backup_plan(
-    files: &[PathBuf],
-    triage: &FolderTriageState,
-    scope: BackupScope,
-    ledger: &Ledger,
-    account_sub: &str,
-    album_name: &str,
+    req: &BackupPlanRequest<'_>,
     cancel: &AtomicBool,
     mut progress: Option<&mut dyn FnMut(usize, usize, &Path)>,
 ) -> Result<BackupPlan, String> {
-    if album_name.trim().is_empty() {
+    if req.album_name.trim().is_empty() {
         return Err("Target album name must not be empty".to_string());
     }
 
-    let selected = filter_files_by_scope(files, triage, scope);
+    let selected = filter_files_by_scope(req.files, req.triage, req.scope);
     let total_selected = selected.len();
-    let existing_album_id = ledger.find_album_id(account_sub, album_name).map(str::to_string);
+    let existing_album_id = req
+        .ledger
+        .find_album_id(req.account_sub, req.album_name)
+        .map(str::to_string);
 
     let mut entries = Vec::with_capacity(total_selected);
     let mut already_in_album: usize = 0;
@@ -127,10 +135,16 @@ pub fn build_backup_plan(
 
         let status = match existing_album_id.as_deref() {
             Some(album_id) => {
-                if ledger.is_done_in_album(account_sub, album_id, &source_sha256) {
+                if req
+                    .ledger
+                    .is_done_in_album(req.account_sub, album_id, &source_sha256)
+                {
                     already_in_album += 1;
                     PlannedFileStatus::AlreadyInAlbum
-                } else if ledger.has_pending_in_album(account_sub, album_id, &source_sha256) {
+                } else if req
+                    .ledger
+                    .has_pending_in_album(req.account_sub, album_id, &source_sha256)
+                {
                     pending_recovery += 1;
                     PlannedFileStatus::PendingRecovery
                 } else {
@@ -161,13 +175,13 @@ pub fn build_backup_plan(
 
     let existing_done_count = existing_album_id
         .as_deref()
-        .map(|album_id| ledger.count_done_in_album(account_sub, album_id))
+        .map(|album_id| req.ledger.count_done_in_album(req.account_sub, album_id))
         .unwrap_or(0);
     let album_limit_warning = existing_done_count.saturating_add(to_upload) > MAX_ALBUM_ITEMS;
     let estimated_api_requests = estimate_api_requests(to_upload, existing_album_id.is_none());
 
     Ok(BackupPlan {
-        album_name: album_name.to_string(),
+        album_name: req.album_name.to_string(),
         existing_album_id,
         entries,
         total_selected,
@@ -299,17 +313,15 @@ mod tests {
             progress_steps.push((done, total));
         };
 
-        let plan = build_backup_plan(
-            &files,
-            &triage,
-            BackupScope::AllInFolder,
-            &ledger,
-            "sub_1",
-            "2024-05-18",
-            &cancel,
-            Some(&mut cb),
-        )
-        .expect("build plan");
+        let req = BackupPlanRequest {
+            account_sub: "sub_1",
+            album_name: "2024-05-18",
+            files: &files,
+            triage: &triage,
+            scope: BackupScope::AllInFolder,
+            ledger: &ledger,
+        };
+        let plan = build_backup_plan(&req, &cancel, Some(&mut cb)).expect("build plan");
 
         assert_eq!(progress_steps, vec![(1, 3), (2, 3), (3, 3)]);
         assert_eq!(plan.existing_album_id.as_deref(), Some("alb_1"));
@@ -325,34 +337,19 @@ mod tests {
         assert_eq!(plan.entries[2].status, PlannedFileStatus::ToUpload);
 
         // New album plan counts create_album request and marks all as ToUpload
-        let new_album_plan = build_backup_plan(
-            &files,
-            &triage,
-            BackupScope::AllInFolder,
-            &ledger,
-            "sub_1",
-            "New Album",
-            &cancel,
-            None,
-        )
-        .expect("build new album plan");
+        let new_album_req = BackupPlanRequest {
+            album_name: "New Album",
+            ..req
+        };
+        let new_album_plan =
+            build_backup_plan(&new_album_req, &cancel, None).expect("build new album plan");
         assert_eq!(new_album_plan.existing_album_id, None);
         assert_eq!(new_album_plan.to_upload, 3);
         assert_eq!(new_album_plan.estimated_api_requests, 5); // 3 uploads + 1 batchCreate + 1 createAlbum
 
         // Cancellation test
         let cancelled = AtomicBool::new(true);
-        assert!(build_backup_plan(
-            &files,
-            &triage,
-            BackupScope::AllInFolder,
-            &ledger,
-            "sub_1",
-            "2024-05-18",
-            &cancelled,
-            None,
-        )
-        .is_err());
+        assert!(build_backup_plan(&req, &cancelled, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -409,31 +406,24 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         // 0 new uploads + 20,000 existing == 20,000 -> no warning
-        let plan_ok = build_backup_plan(
-            &[],
-            &triage,
-            BackupScope::AllInFolder,
-            &loaded,
-            "sub_limit",
-            "BigAlbum",
-            &cancel,
-            None,
-        )
-        .expect("plan ok");
+        let req_ok = BackupPlanRequest {
+            account_sub: "sub_limit",
+            album_name: "BigAlbum",
+            files: &[],
+            triage: &triage,
+            scope: BackupScope::AllInFolder,
+            ledger: &loaded,
+        };
+        let plan_ok = build_backup_plan(&req_ok, &cancel, None).expect("plan ok");
         assert!(!plan_ok.album_limit_warning);
 
         // 1 new upload + 20,000 existing == 20,001 -> warning
-        let plan_warn = build_backup_plan(
-            &[f_extra],
-            &triage,
-            BackupScope::AllInFolder,
-            &loaded,
-            "sub_limit",
-            "BigAlbum",
-            &cancel,
-            None,
-        )
-        .expect("plan warn");
+        let extra_files = [f_extra];
+        let req_warn = BackupPlanRequest {
+            files: &extra_files,
+            ..req_ok
+        };
+        let plan_warn = build_backup_plan(&req_warn, &cancel, None).expect("plan warn");
         assert!(plan_warn.album_limit_warning);
 
         let _ = fs::remove_dir_all(&dir);
