@@ -923,7 +923,10 @@ fn nikon_z8_dcp_filename(picture_control_base: Option<&str>) -> String {
 
 fn strip_nikon_prefix(model: &str) -> &str {
     let trimmed = model.trim();
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("nikon ") {
+    if trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("nikon "))
+    {
         trimmed[6..].trim_start()
     } else {
         trimmed
@@ -1092,6 +1095,9 @@ fn collect_camera_dcps_in_dirs(
 /// Lists all `.dcp` profiles available for the given camera `make` and `model`,
 /// de-duplicated and sorted by file name.
 pub fn list_camera_dcps(make: &str, model: &str) -> Vec<PathBuf> {
+    if model.trim().is_empty() {
+        return Vec::new();
+    }
     let custom_dirs = custom_profile_dirs();
     if let Some(folder) = camera_profile_folder_name(make, model) {
         let camera_dirs = adobe_camera_profile_dirs(&folder);
@@ -1146,6 +1152,11 @@ pub fn find_camera_dcp(
     picture_control_name: Option<&str>,
     picture_control_base: Option<&str>,
 ) -> Option<PathBuf> {
+    let model_trimmed = model.trim();
+    if model_trimmed.is_empty() {
+        return None;
+    }
+
     let custom_dirs = custom_profile_dirs();
 
     if let Some(name_raw) = picture_control_name {
@@ -1594,6 +1605,18 @@ mod tests {
         );
 
         assert!(camera_dcp_candidates("NIKON CORPORATION", "   ", None).is_none());
+    }
+
+    #[test]
+    fn test_strip_nikon_prefix_utf8_safe_and_blank_model() {
+        assert_eq!(strip_nikon_prefix("abcdeé"), "abcdeé");
+        assert_eq!(strip_nikon_prefix("NIKON Z 8"), "Z 8");
+        assert_eq!(strip_nikon_prefix("  nikon   D300S "), "D300S");
+        assert!(find_camera_dcp("NIKON CORPORATION", "", Some("Standard"), Some("Standard")).is_none());
+        assert!(
+            find_camera_dcp("NIKON CORPORATION", "   \t ", Some("Standard"), Some("Standard"))
+                .is_none()
+        );
     }
 
     #[test]

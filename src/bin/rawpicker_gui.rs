@@ -3347,7 +3347,12 @@ fn resolve_auto_dcp(
     exif: &NikonExifSummary,
     dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
 ) -> (Option<DcpProfile>, Option<String>, Option<String>) {
-    let Some(model) = exif.camera_model.as_deref() else {
+    let Some(model) = exif
+        .camera_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    else {
         return (None, None, None);
     };
     let make = exif.camera_make.as_deref().unwrap_or("");
