@@ -149,7 +149,7 @@ enum WorkerCmd {
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
-        dcp_path: Option<PathBuf>,
+        dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
     },
 }
@@ -1621,8 +1621,8 @@ impl RawPickerApp {
                 WorkerEvent::PrefetchFailed { job_id, path } => {
                     if job_id == self.prefetch_job_id {
                         self.prefetch_in_flight = None;
+                        self.prefetch_failed.insert(path);
                     }
-                    self.prefetch_failed.insert(path);
                 }
             }
         }
@@ -1761,10 +1761,6 @@ impl RawPickerApp {
 
         self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
         let job_id = self.prefetch_job_id;
-        let dcp_path = self
-            .current_photo()
-            .and_then(|p| self.current_dcp_override_for_model(p.exif.camera_model.as_deref()))
-            .or_else(|| self.dcp_choice_by_model.values().flatten().next().cloned());
 
         self.prefetch_in_flight = Some(target_path.clone());
         if self
@@ -1776,7 +1772,7 @@ impl RawPickerApp {
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 color_mode: self.effective_color_mode(),
-                dcp_path,
+                dcp_choices: self.dcp_choice_by_model.clone(),
                 black_level_fix_enabled: self.black_level_fix_enabled,
             })
             .is_err()
@@ -4939,7 +4935,7 @@ fn enqueue_worker_cmd(
             dst_color_space,
             show_clip,
             color_mode,
-            dcp_path,
+            dcp_choices,
             black_level_fix_enabled,
         } => {
             if pending
@@ -4957,7 +4953,7 @@ fn enqueue_worker_cmd(
                     dst_color_space,
                     show_clip,
                     color_mode,
-                    dcp_path,
+                    dcp_choices,
                     black_level_fix_enabled,
                 });
             }
@@ -5834,7 +5830,7 @@ fn worker_loop(
                     dst_color_space,
                     show_clip,
                     color_mode,
-                    dcp_path,
+                    dcp_choices,
                     black_level_fix_enabled,
                 } => {
                     let baseline_job_id = latest_job_id.load(Ordering::Relaxed);
@@ -5906,8 +5902,9 @@ fn worker_loop(
 
                     let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
                     let cube_name = cube_display_name(&active_cube);
+                    let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
                     let resolved_dcp =
-                        resolve_dcp_for_exif(&exif, dcp_path.as_deref(), &mut dcp_cache);
+                        resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
                     if let Some(ref mut engine) = gpu_engine {
                         engine.set_cube_lut(active_cube);
                         engine.set_dcp_profile(resolved_dcp.profile.clone());
