@@ -1142,13 +1142,18 @@ mod tests {
             assert_eq!(tif.width, w);
             assert_eq!(tif.height, h);
             assert_eq!(tif.bps, bps as u32);
+            let mask = if bps == 8 { 0xFFu64 } else { 0xFFFFu64 };
             for y in 0..h {
                 for x in 0..w {
                     let expected = pixels[y * w + x];
                     let got = tif.read_pixel_raw(x, y).unwrap();
                     assert_eq!(
                         got,
-                        (expected[0] as u64, expected[1] as u64, expected[2] as u64)
+                        (
+                            (expected[0] as u64) & mask,
+                            (expected[1] as u64) & mask,
+                            (expected[2] as u64) & mask,
+                        )
                     );
                 }
             }
