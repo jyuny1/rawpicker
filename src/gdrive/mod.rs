@@ -21,8 +21,9 @@ pub use plan::{
     PlannedFileStatus, UNKNOWN_DATE_FOLDER,
 };
 pub use worker::{
-    execute_backup_plan, import_client_secret_file, BackupRunSummary, GPhotosWorkerEvent,
-}; // TODO(section C): rename to GDriveWorkerEvent.
+    classify_verification, execute_backup_plan, import_client_secret_file, run_preflight,
+    BackupRunSummary, GDriveWorkerEvent, VerifyOutcome,
+};
 
 use sha2::{Digest, Sha256};
 use std::fs::File;

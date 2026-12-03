@@ -361,8 +361,7 @@ fn trim_ascii_ws(bytes: &[u8]) -> &[u8] {
 }
 
 fn remove_tmp_best_effort(tmp_path: &Path) {
-    // Cleanup failure is not actionable; the original error is reported instead.
-    let _ = fs::remove_file(tmp_path);
+    let _ = fs::remove_file(tmp_path); // Cleanup failure is not actionable; the original error is reported.
 }
 
 /// Builds the cache key for `path` and returns the modification time when available.
