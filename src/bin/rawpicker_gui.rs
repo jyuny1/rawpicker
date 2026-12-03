@@ -35,7 +35,7 @@ use rawpicker::gdrive::{
     BackupRunSummary, BackupScope, GDriveClient, GDriveWorkerEvent,
 };
 use rawpicker::nef_writer::{self, NefExportReport};
-use rawpicker::optics::{self, Medium as OpticsMedium, SharpnessBand};
+use rawpicker::optics::{self, ApertureVerdict, Medium as OpticsMedium, SharpnessBand};
 use rawpicker::pureraw::{self, PureRawPreset};
 use rawpicker::triage::{
     load_folder_triage, save_folder_triage, FolderTriageState, TriageMark,
@@ -50,7 +50,6 @@ const CACHE_CAPACITY: usize = 8;
 const LOUPE_SIZE: usize = 512;
 const SIDE_PANEL_WIDTH: f32 = 316.0;
 const BOTTOM_PANEL_HEIGHT: f32 = 120.0;
-const LOUPE_DISPLAY_SIZE: f32 = 260.0;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
 const HEATMAP_SE_GATED: f64 = 0.08;
 const HEATMAP_SE_KEEP: f64 = 0.15;
@@ -622,12 +621,14 @@ impl PyramidTextures {
 struct JpegPreview {
     pyramid: PyramidTextures,
     color_space: ColorSpace,
+    #[allow(dead_code)]
     loupe_tex: egui::TextureHandle,
     reduced_resolution: bool,
 }
 
 struct RawPreview {
     pyramid: PyramidTextures,
+    #[allow(dead_code)]
     loupe_tex: Option<egui::TextureHandle>,
     develop_ms: f64,
     exposure_ev: f32,
@@ -739,7 +740,6 @@ struct RawPickerApp {
     dcp_choice_by_model: HashMap<String, Option<PathBuf>>,
     dcp_list_cache: HashMap<(String, String), Vec<PathBuf>>,
     black_level_fix_enabled: bool,
-    optics_medium: OpticsMedium,
     display_color_space: ColorSpace,
     color_tex_seq: u64,
     show_af_box: bool,
@@ -863,7 +863,6 @@ impl RawPickerApp {
             dcp_choice_by_model: HashMap::new(),
             dcp_list_cache: HashMap::new(),
             black_level_fix_enabled: true,
-            optics_medium: OpticsMedium::Underwater,
             display_color_space: ColorSpace::Srgb,
             color_tex_seq: 0,
             show_af_box: true,
@@ -4393,7 +4392,6 @@ impl RawPickerApp {
     }
 
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
-        let mut next_medium = self.optics_medium;
         let Some(photo) = self.current_photo() else {
             ui.add_space(16.0);
             ui.heading("Inspector");
@@ -4422,7 +4420,7 @@ impl RawPickerApp {
         let optics_report = optics::analyze_optics_from_exif(
             &photo.exif,
             sensor_image_w,
-            next_medium,
+            OpticsMedium::Underwater,
         );
 
         let filename = photo
@@ -4430,12 +4428,6 @@ impl RawPickerApp {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Unknown");
-        ui.add_space(4.0);
-        ui.heading(filename);
-        ui.small(format!(
-            "{} x {} px (orient {})",
-            photo.oriented_w, photo.oriented_h, photo.exif.orientation
-        ));
 
         let color_line = if photo.exif.color_space == self.display_color_space {
             format!("Color: {} (pass-through)", photo.exif.color_space.label())
@@ -4446,7 +4438,6 @@ impl RawPickerApp {
                 self.display_color_space.label()
             )
         };
-        ui.small(color_line);
 
         let view_line = match self.display_source {
             DisplaySource::EmbeddedJpeg => match photo_caps.vendor {
@@ -4484,9 +4475,9 @@ impl RawPickerApp {
                 }
             },
         };
-        ui.small(view_line);
 
-        if self.display_source == DisplaySource::GpuRaw {
+        let mut active_dcp_error: Option<&str> = None;
+        let profile_line = if self.display_source == DisplaySource::GpuRaw {
             let requested_mode = self.effective_color_mode();
             let active_mode = photo
                 .raw_preview
@@ -4519,12 +4510,12 @@ impl RawPickerApp {
                     DevelopColorMode::Linear => DevelopColorMode::Linear,
                 });
             let active_dcp = active_mode == DevelopColorMode::Dcp;
-            let profile_line = match active_mode {
+            if (active_dcp || self.raw_use_dcp) && active_mode != DevelopColorMode::CubeLut {
+                active_dcp_error = photo.dcp_error.as_deref();
+            }
+            Some(match active_mode {
                 DevelopColorMode::CubeLut => {
-                    let name = photo
-                        .cube_lut_name
-                        .as_deref()
-                        .unwrap_or("NX Studio");
+                    let name = photo.cube_lut_name.as_deref().unwrap_or("NX Studio");
                     format!("Profile: {name} (NX Studio 3D LUT)")
                 }
                 DevelopColorMode::Dcp => {
@@ -4561,29 +4552,113 @@ impl RawPickerApp {
                         "Profile: Linear Matrix".to_string()
                     }
                 }
-            };
-            if !self.dcp_library_available && active_mode != DevelopColorMode::CubeLut {
-                ui.small("Profile: Linear Matrix");
-                ui.small(
-                    egui::RichText::new("No DCP library found — run dcp_import")
-                        .color(egui::Color32::from_rgb(200, 170, 90)),
-                );
-            } else if (active_dcp || self.raw_use_dcp)
-                && active_mode != DevelopColorMode::CubeLut
-                && photo.dcp_error.is_some()
+            })
+        } else {
+            None
+        };
+
+        let mut tip_lines = Vec::new();
+        tip_lines.push(format!(
+            "{} x {} px (orient {})",
+            photo.oriented_w, photo.oriented_h, photo.exif.orientation
+        ));
+        let lens_str = photo.exif.lens_model.as_deref().unwrap_or("Unknown");
+        if let Some(fl) = photo.exif.focal_length_mm {
+            tip_lines.push(format!("Lens: {lens_str} ({fl:.0}mm)"));
+        } else {
+            tip_lines.push(format!("Lens: {lens_str}"));
+        }
+        tip_lines.push(color_line);
+        tip_lines.push(view_line);
+        if let Some(prof) = profile_line {
+            tip_lines.push(prof);
+        }
+        if photo_caps.vendor == Vendor::Nikon {
+            let pc = photo
+                .exif
+                .picture_control_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    photo
+                        .exif
+                        .picture_control_base
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(pc_name) = pc {
+                tip_lines.push(format!("Picture Control: {pc_name}"));
+            }
+        } else if photo_caps.vendor == Vendor::Sony {
+            if let Some(cs) = photo
+                .exif
+                .creative_style
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                ui.small(
-                    egui::RichText::new(profile_line)
-                        .color(egui::Color32::from_rgb(255, 165, 90)),
-                );
-            } else {
-                ui.small(profile_line);
+                tip_lines.push(format!("Creative Style: {cs}"));
             }
         }
 
-        ui.add_space(10.0);
+        ui.add_space(4.0);
+        ui.heading(filename).on_hover_text(tip_lines.join("\n"));
 
-        // EXIF & Focus Mode card
+        let raw_state_badge = if self.display_source == DisplaySource::GpuRaw && photo.raw_preview.is_none() {
+            if photo
+                .analysis_error
+                .as_deref()
+                .is_some_and(|e| e.contains("showing embedded JPEG"))
+            {
+                Some((
+                    "RAW fallback",
+                    egui::Color32::from_rgb(55, 36, 8),
+                    egui::Color32::from_rgb(245, 185, 65),
+                    photo.analysis_error.as_deref(),
+                ))
+            } else if photo.analysis_error.is_some() {
+                Some((
+                    "RAW unavailable",
+                    egui::Color32::from_rgb(55, 22, 16),
+                    egui::Color32::from_rgb(255, 95, 60),
+                    photo.analysis_error.as_deref(),
+                ))
+            } else {
+                Some((
+                    "developing...",
+                    egui::Color32::from_rgb(55, 36, 8),
+                    egui::Color32::from_rgb(245, 185, 65),
+                    None,
+                ))
+            }
+        } else {
+            None
+        };
+
+        if raw_state_badge.is_some() || active_dcp_error.is_some() {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some((label, bg, fg, tip)) = raw_state_badge {
+                    draw_pill_tooltip(ui, label, bg, fg, tip);
+                }
+                if let Some(err) = active_dcp_error {
+                    let short = format!("DCP: {}", truncate_label(err, 26));
+                    draw_pill_tooltip(
+                        ui,
+                        &short,
+                        egui::Color32::from_rgb(55, 36, 8),
+                        egui::Color32::from_rgb(245, 185, 65),
+                        Some(err),
+                    );
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+
+        // EXIF & Focus Mode card (slim 2-row layout)
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
@@ -4591,133 +4666,7 @@ impl RawPickerApp {
                 ui.strong("EXIF");
                 ui.add_space(4.0);
                 ui.label(format_exif_line(&photo.exif));
-                if let Some(ref opt) = optics_report {
-                    let mut summary_parts = vec![format!(
-                        "N_eff f/{:.1} ({})",
-                        opt.effective_f_number,
-                        opt.effective_source.short_tag()
-                    )];
-                    if let Some(m) = opt.magnification {
-                        summary_parts.push(format!("m\u{2248}{m:.2}"));
-                    } else if opt.is_infinity {
-                        summary_parts.push("\u{221e}".to_string());
-                    }
-                    if let Some(apx) = opt.airy_disk_px {
-                        summary_parts.push(format!("Airy {apx:.1} px"));
-                    }
-                    if let Some(band) = opt.sharpness_100pct {
-                        summary_parts.push(format!("100%: {}", band.label()));
-                    }
-                    let line = summary_parts.join(" \u{00b7} ");
-                    let col = opt
-                        .sharpness_100pct
-                        .map(sharpness_band_color)
-                        .unwrap_or_else(|| sharpness_band_color(opt.sharpness_4k));
-                    ui.small(egui::RichText::new(line).color(col));
-
-                    egui::CollapsingHeader::new("Optics & Diffraction")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.weak("Medium:");
-                                if ui
-                                    .selectable_label(
-                                        next_medium == OpticsMedium::Underwater,
-                                        "Underwater (n=1.333)",
-                                    )
-                                    .clicked()
-                                {
-                                    next_medium = OpticsMedium::Underwater;
-                                }
-                                if ui
-                                    .selectable_label(next_medium == OpticsMedium::Air, "Air")
-                                    .clicked()
-                                {
-                                    next_medium = OpticsMedium::Air;
-                                }
-                            });
-
-                            let mut info_parts = Vec::new();
-                            if let Some(pitch) = opt.pixel_pitch_um {
-                                info_parts.push(format!("p \u{2248} {pitch:.2} \u{00b5}m"));
-                            }
-                            if let Some(nom) = opt.nominal_f_number {
-                                if (nom - opt.effective_f_number).abs() > 0.05 {
-                                    info_parts.push(format!("N f/{nom:.1}"));
-                                }
-                            }
-                            if opt.is_infinity {
-                                info_parts.push("FocusDist \u{221e}".to_string());
-                            } else if let Some(dist) = opt.focus_distance_m {
-                                info_parts.push(format!("FocusDist \u{2248} {dist:.2} m"));
-                            }
-                            if !info_parts.is_empty() {
-                                ui.small(info_parts.join(" \u{00b7} "));
-                            }
-
-                            if let Some(dof) = opt.shot_balanced_dof_mm {
-                                ui.small(format!(
-                                    "Balanced DoF at f/{:.1}: {dof:.2} mm",
-                                    opt.effective_f_number
-                                ));
-                            }
-
-                            if !opt.dof_tiers.is_empty() {
-                                for tier in &opt.dof_tiers {
-                                    ui.small(format!(
-                                        "DoF {:.1} mm \u{2192} f/{:.1} ({:+.1} EV)",
-                                        tier.dof_mm,
-                                        tier.optimal_n_eff,
-                                        tier.stop_delta_from_shot
-                                    ));
-                                }
-                            }
-
-                            if let Some(th) = opt.body_thresholds {
-                                ui.small(format!(
-                                    "100% Onset f/{:.1} / Slight f/{:.1} / Soft f/{:.1}",
-                                    th.onset_n_eff, th.slight_n_eff, th.soft_n_eff
-                                ));
-                            }
-
-                            ui.small(format!(
-                                "4K: {} \u{00b7} Phone/IG: {}",
-                                opt.sharpness_4k.label(),
-                                opt.sharpness_phone.label()
-                            ));
-                        });
-                }
-                if let Some(ref lens) = photo.exif.lens_model {
-                    ui.weak(lens);
-                } else {
-                    ui.weak("Lens: Unknown");
-                }
-                if photo_caps.vendor == Vendor::Nikon {
-                    let pc = photo
-                        .exif
-                        .picture_control_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            photo
-                                .exif
-                                .picture_control_base
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        });
-                    if let Some(pc_name) = pc {
-                        ui.small(format!("Picture Control: {pc_name}"));
-                    }
-                } else if photo_caps.vendor == Vendor::Sony {
-                    if let Some(ref cs) = photo.exif.creative_style {
-                        if !cs.trim().is_empty() {
-                            ui.small(format!("Creative Style: {}", cs.trim()));
-                        }
-                    }
-                }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let is_mf = photo.exif.focus_mode == FocusMode::Manual;
                     if is_mf {
@@ -4767,73 +4716,121 @@ impl RawPickerApp {
                 });
             });
 
-        ui.add_space(10.0);
+        if let Some(ref opt) = optics_report {
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
 
-        // 100% AF Loupe card
-        let loupe_title = if photo.exif.focus_mode == FocusMode::Manual {
-            "100% Center Loupe (MF)"
-        } else {
-            "100% AF Loupe"
-        };
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.strong(loupe_title);
-                ui.add_space(6.0);
+                    let (v_bg, v_fg) = verdict_pill_colors(opt.verdict);
+                    ui.horizontal(|ui| {
+                        ui.strong("Optics (UW)");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            draw_pill(ui, &opt.verdict.pill_label(), v_bg, v_fg);
+                        });
+                    });
+                    ui.add_space(4.0);
 
-                let side = ui.available_width().min(LOUPE_DISPLAY_SIZE);
-                let loupe_size = egui::vec2(side, side);
-                let (loupe_rect, _) = ui.allocate_exact_size(loupe_size, egui::Sense::hover());
-                let painter = ui.painter_at(loupe_rect);
-                painter.rect_filled(
-                    loupe_rect,
-                    egui::CornerRadius::ZERO,
-                    egui::Color32::from_gray(12),
-                );
-                let loupe_tex_id = match self.display_source {
-                    DisplaySource::EmbeddedJpeg => photo
-                        .jpeg_preview
-                        .as_ref()
-                        .map(|jp| jp.loupe_tex.id())
-                        .or_else(|| {
-                            photo
-                                .raw_preview
-                                .as_ref()
-                                .and_then(|rp| rp.loupe_tex.as_ref())
-                                .map(|t| t.id())
-                        }),
-                    DisplaySource::GpuRaw => photo
-                        .raw_preview
-                        .as_ref()
-                        .and_then(|rp| rp.loupe_tex.as_ref())
-                        .map(|t| t.id())
-                        .or_else(|| photo.jpeg_preview.as_ref().map(|jp| jp.loupe_tex.id())),
-                };
-                if let Some(tex_id) = loupe_tex_id {
-                    painter.image(
-                        tex_id,
-                        loupe_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-                }
-                if self.show_af_box && photo.exif.focus_mode != FocusMode::Manual {
-                    if let Some(af_norm) = photo.loupe_af_rect_norm {
-                        let r = norm_rect_to_screen(af_norm, loupe_rect);
-                        let col = focus_result_color(photo.exif.focus_result);
-                        draw_corner_brackets(&painter, r, col, 1.75, 0.25);
+                    // Row 1: N_eff + Target range (macro) or Limit (diffraction-only)
+                    let source_tag = match opt.effective_source {
+                        optics::EffectiveApertureSource::EstimatedFromMagnification => " (est)",
+                        optics::EffectiveApertureSource::NominalOnly => " (nom)",
+                        optics::EffectiveApertureSource::NikonExif
+                        | optics::EffectiveApertureSource::SonyFNumber2 => "",
+                    };
+                    let n_eff_text = format!("N_eff f/{:.1}{source_tag}", opt.effective_f_number);
+                    let target_text = if let Some((tmin, tmax)) = opt.verdict.target_range() {
+                        Some(format!("Target f/{tmin:.1}-{tmax:.1}"))
+                    } else {
+                        opt.body_thresholds
+                            .map(|th| format!("Limit f/{:.1}", th.onset_n_eff))
+                    };
+                    ui.horizontal(|ui| {
+                        ui.small(n_eff_text);
+                        if let Some(t) = target_text {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.small(t);
+                                },
+                            );
+                        }
+                    });
+
+                    // Row 2: Magnification / Focus distance / DoF or diffraction-only reason
+                    let row2 = if opt.is_infinity {
+                        "Focus: inf (diffraction only)".to_string()
+                    } else if let Some(m) = opt.magnification {
+                        if m >= optics::MACRO_VERDICT_MIN_MAGNIFICATION {
+                            let dof = opt.shot_balanced_dof_mm.unwrap_or(0.0);
+                            if let Some(dist) = opt.focus_distance_m {
+                                format!("m {m:.2} ({dist:.2}m)  |  DoF {dof:.2} mm")
+                            } else {
+                                format!("m {m:.2}  |  DoF {dof:.2} mm")
+                            }
+                        } else {
+                            format!("Non-macro (m {m:.2}) - diffraction only")
+                        }
+                    } else {
+                        "No focus dist (diffraction only)".to_string()
+                    };
+                    ui.small(row2);
+
+                    // Row 3: 100% sharpness band + 4K sharpness band
+                    if let (Some(band), Some(apx)) = (opt.sharpness_100pct, opt.airy_disk_px) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.small(
+                                egui::RichText::new(format!("100%: {} ({apx:.1} px)", band.label()))
+                                    .color(sharpness_band_color(band)),
+                            );
+                            ui.small(format!("  |  4K: {}", opt.sharpness_4k.label()));
+                        });
+                    } else {
+                        ui.small(format!("4K: {}", opt.sharpness_4k.label()));
                     }
-                }
-                painter.rect_stroke(
-                    loupe_rect,
-                    egui::CornerRadius::ZERO,
-                    egui::Stroke::new(1.0, egui::Color32::from_gray(70)),
-                    egui::StrokeKind::Inside,
-                );
-            });
 
-        ui.add_space(10.0);
+                    egui::CollapsingHeader::new("Details")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let mut info_parts = Vec::new();
+                            if let Some(pitch) = opt.pixel_pitch_um {
+                                info_parts.push(format!("p ~ {pitch:.2} um"));
+                            }
+                            if let Some(nom) = opt.nominal_f_number {
+                                if (nom - opt.effective_f_number).abs() > 0.05 {
+                                    info_parts.push(format!("N f/{nom:.1}"));
+                                }
+                            }
+                            if !info_parts.is_empty() {
+                                ui.small(info_parts.join("  |  "));
+                            }
+
+                            for tier in &opt.dof_tiers {
+                                ui.small(format!(
+                                    "DoF {:.1} mm -> f/{:.1} ({:+.1} EV)",
+                                    tier.dof_mm, tier.optimal_n_eff, tier.stop_delta_from_shot
+                                ));
+                            }
+
+                            if let Some(th) = opt.body_thresholds {
+                                ui.small(format!(
+                                    "100% Onset f/{:.1} / Slight f/{:.1} / Soft f/{:.1}",
+                                    th.onset_n_eff, th.slight_n_eff, th.soft_n_eff
+                                ));
+                            }
+
+                            ui.small(format!(
+                                "4K: {} | Phone/IG: {}",
+                                opt.sharpness_4k.label(),
+                                opt.sharpness_phone.label()
+                            ));
+                        });
+                });
+        }
+
+        ui.add_space(8.0);
 
         // v1.2 Focus Metrics card
         egui::Frame::group(ui.style())
@@ -4921,8 +4918,6 @@ impl RawPickerApp {
                     }
                 });
         }
-
-        self.optics_medium = next_medium;
 
         if export_clicked {
             self.start_export_dialog(ui.ctx(), &export_src_path, export_black_level);
@@ -5718,6 +5713,39 @@ fn sharpness_band_color(band: SharpnessBand) -> egui::Color32 {
     }
 }
 
+fn verdict_pill_colors(verdict: ApertureVerdict) -> (egui::Color32, egui::Color32) {
+    match verdict {
+        ApertureVerdict::Optimal { .. }
+        | ApertureVerdict::DiffractionOnly {
+            band: SharpnessBand::Clear,
+        } => (
+            egui::Color32::from_rgb(12, 48, 32),
+            egui::Color32::from_rgb(0, 230, 140),
+        ),
+        ApertureVerdict::ShallowDof { .. } => (
+            egui::Color32::from_rgb(16, 40, 58),
+            egui::Color32::from_rgb(90, 200, 250),
+        ),
+        ApertureVerdict::StoppedDown { .. }
+        | ApertureVerdict::DiffractionOnly {
+            band:
+                SharpnessBand::SlightSoftening
+                | SharpnessBand::StartingToSoften
+                | SharpnessBand::Soft,
+        } => (
+            egui::Color32::from_rgb(55, 36, 8),
+            egui::Color32::from_rgb(245, 185, 65),
+        ),
+        ApertureVerdict::DiffractionLimited { .. }
+        | ApertureVerdict::DiffractionOnly {
+            band: SharpnessBand::ObviouslySoft | SharpnessBand::Severe,
+        } => (
+            egui::Color32::from_rgb(55, 22, 16),
+            egui::Color32::from_rgb(255, 95, 60),
+        ),
+    }
+}
+
 fn draw_corner_brackets(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -6207,7 +6235,7 @@ fn format_focus_mode(exif: &NikonExifSummary) -> String {
 }
 
 fn format_exif_line(exif: &NikonExifSummary) -> String {
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(3);
     if let Some(f) = exif.f_number {
         parts.push(format!("f/{f:.1}"));
     }
@@ -6227,13 +6255,10 @@ fn format_exif_line(exif: &NikonExifSummary) -> String {
     if let Some(iso) = exif.iso {
         parts.push(format!("ISO {iso}"));
     }
-    if let Some(fl) = exif.focal_length_mm {
-        parts.push(format!("{fl:.0}mm"));
-    }
     if parts.is_empty() {
         "EXIF unavailable".to_string()
     } else {
-        parts.join(" | ")
+        parts.join(" \u{00b7} ")
     }
 }
 

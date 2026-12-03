@@ -15,6 +15,9 @@ pub const WATER_REFRACTIVE_INDEX: f64 = 1.333;
 /// Reference diffraction-balanced depth-of-field tiers in millimeters.
 pub const REFERENCE_DOF_TIERS_MM: [f64; 3] = [0.4, 0.9, 1.4];
 
+/// Minimum magnification (1:4) for applying the macro optimal-aperture DoF verdict.
+pub const MACRO_VERDICT_MIN_MAGNIFICATION: f64 = 0.25;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Medium {
     #[default]
@@ -111,6 +114,87 @@ pub struct OpticsInput<'a> {
     pub medium: Medium,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ApertureVerdict {
+    Optimal {
+        target_min: f64,
+        target_max: f64,
+    },
+    ShallowDof {
+        target_min: f64,
+        target_max: f64,
+        delta_stops: f64,
+    },
+    StoppedDown {
+        target_min: f64,
+        target_max: f64,
+        delta_stops: f64,
+    },
+    DiffractionLimited {
+        target_min: f64,
+        target_max: f64,
+        delta_stops: Option<f64>,
+    },
+    DiffractionOnly {
+        band: SharpnessBand,
+    },
+}
+
+impl ApertureVerdict {
+    pub fn pill_label(&self) -> String {
+        match *self {
+            Self::Optimal { .. } => "Optimal".to_string(),
+            Self::ShallowDof { delta_stops, .. } => {
+                format!("Shallow DoF ({delta_stops:+.1} EV)")
+            }
+            Self::StoppedDown { delta_stops, .. } => {
+                format!("Stopped down ({delta_stops:+.1} EV)")
+            }
+            Self::DiffractionLimited {
+                delta_stops: Some(d),
+                ..
+            } => format!("Diffraction-limited ({d:+.1} EV)"),
+            Self::DiffractionLimited {
+                delta_stops: None, ..
+            } => "Diffraction-limited (Severe)".to_string(),
+            Self::DiffractionOnly { band } => match band {
+                SharpnessBand::Clear => "Sharp".to_string(),
+                SharpnessBand::SlightSoftening => "Slight diff.".to_string(),
+                SharpnessBand::StartingToSoften | SharpnessBand::Soft => "Soft".to_string(),
+                SharpnessBand::ObviouslySoft | SharpnessBand::Severe => {
+                    "Diffraction-limited".to_string()
+                }
+            },
+        }
+    }
+
+    #[inline]
+    pub fn target_range(&self) -> Option<(f64, f64)> {
+        match *self {
+            Self::Optimal {
+                target_min,
+                target_max,
+            }
+            | Self::ShallowDof {
+                target_min,
+                target_max,
+                ..
+            }
+            | Self::StoppedDown {
+                target_min,
+                target_max,
+                ..
+            }
+            | Self::DiffractionLimited {
+                target_min,
+                target_max,
+                ..
+            } => Some((target_min, target_max)),
+            Self::DiffractionOnly { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpticsReport {
     pub nominal_f_number: Option<f64>,
@@ -129,6 +213,7 @@ pub struct OpticsReport {
     pub body_thresholds: Option<BodySharpnessThresholds>,
     pub shot_balanced_dof_mm: Option<f64>,
     pub dof_tiers: Vec<DofTierRecommendation>,
+    pub verdict: ApertureVerdict,
 }
 
 fn is_apsc_model(model: Option<&str>) -> bool {
@@ -337,6 +422,67 @@ pub fn stop_delta(shot_n_eff: f64, target_n_eff: f64) -> f64 {
     }
 }
 
+/// Computes the underwater/medium optimal-aperture verdict for a frame.
+pub fn compute_aperture_verdict(
+    effective_f_number: f64,
+    magnification: Option<f64>,
+    is_infinity: bool,
+    medium: Medium,
+    sharpness_100pct: Option<SharpnessBand>,
+    sharpness_4k: SharpnessBand,
+) -> ApertureVerdict {
+    let Some(m) = magnification.filter(|&m| !is_infinity && m >= MACRO_VERDICT_MIN_MAGNIFICATION)
+    else {
+        return ApertureVerdict::DiffractionOnly {
+            band: sharpness_100pct.unwrap_or(sharpness_4k),
+        };
+    };
+
+    let target_min = optimal_n_eff_for_dof(0.4, m, medium);
+    let target_max = optimal_n_eff_for_dof(1.4, m, medium);
+
+    if sharpness_100pct == Some(SharpnessBand::Severe) {
+        let delta_stops = if effective_f_number > target_max {
+            Some(stop_delta(effective_f_number, target_max))
+        } else {
+            None
+        };
+        return ApertureVerdict::DiffractionLimited {
+            target_min,
+            target_max,
+            delta_stops,
+        };
+    }
+
+    if effective_f_number < target_min {
+        ApertureVerdict::ShallowDof {
+            target_min,
+            target_max,
+            delta_stops: stop_delta(effective_f_number, target_min),
+        }
+    } else if effective_f_number <= target_max {
+        ApertureVerdict::Optimal {
+            target_min,
+            target_max,
+        }
+    } else {
+        let delta_stops = stop_delta(effective_f_number, target_max);
+        if delta_stops > 1.0 {
+            ApertureVerdict::DiffractionLimited {
+                target_min,
+                target_max,
+                delta_stops: Some(delta_stops),
+            }
+        } else {
+            ApertureVerdict::StoppedDown {
+                target_min,
+                target_max,
+                delta_stops,
+            }
+        }
+    }
+}
+
 /// Computes the complete optical and diffraction readout for a frame.
 pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
     let (magnification, is_infinity) = match input.vendor {
@@ -385,6 +531,15 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         (None, Vec::new())
     };
 
+    let verdict = compute_aperture_verdict(
+        effective_f_number,
+        magnification,
+        is_infinity,
+        input.medium,
+        sharpness_100pct,
+        sharpness_4k,
+    );
+
     Some(OpticsReport {
         nominal_f_number: input.f_number.filter(|v| v.is_finite() && *v > 0.0),
         effective_f_number,
@@ -406,6 +561,7 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         body_thresholds,
         shot_balanced_dof_mm,
         dof_tiers,
+        verdict,
     })
 }
 
@@ -631,5 +787,218 @@ mod tests {
             assert_eq!(stop_delta(bad, 8.0), 0.0);
             assert_eq!(stop_delta(8.0, bad), 0.0);
         }
+    }
+
+    #[test]
+    fn verdict_dsc09047_optimal() {
+        let report = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(4.0),
+            sony_f_number_2: Some(5.16),
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: Some(109), // m ≈ 0.285
+            focus_distance_m: Some(0.41),
+            image_width_px: 9504,
+            medium: Medium::Underwater,
+        })
+        .expect("DSC09047 report");
+        assert!(matches!(report.verdict, ApertureVerdict::Optimal { .. }));
+        assert_eq!(report.verdict.pill_label(), "Optimal");
+    }
+
+    #[test]
+    fn verdict_shallow_dof_stopped_down_and_diffraction_limited() {
+        // fp = 96 -> m = 2^(5 - 96/16) = 0.5
+        let shallow = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(2.8),
+            sony_f_number_2: Some(3.5),
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: Some(96),
+            focus_distance_m: Some(0.28),
+            image_width_px: 9504,
+            medium: Medium::Underwater,
+        })
+        .unwrap();
+        match shallow.verdict {
+            ApertureVerdict::ShallowDof { delta_stops, .. } => {
+                assert!(delta_stops < 0.0);
+                assert!(shallow.verdict.pill_label().starts_with("Shallow DoF (-"));
+            }
+            other => panic!("expected ShallowDof, got {other:?}"),
+        }
+
+        let stopped = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(8.0),
+            sony_f_number_2: Some(12.0),
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: Some(96),
+            focus_distance_m: Some(0.28),
+            image_width_px: 9504,
+            medium: Medium::Underwater,
+        })
+        .unwrap();
+        match stopped.verdict {
+            ApertureVerdict::StoppedDown { delta_stops, .. } => {
+                assert!(delta_stops > 0.0 && delta_stops <= 1.0);
+                assert!(stopped.verdict.pill_label().starts_with("Stopped down (+"));
+            }
+            other => panic!("expected StoppedDown, got {other:?}"),
+        }
+
+        let diff_lim = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(16.0),
+            sony_f_number_2: Some(22.0),
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: Some(96),
+            focus_distance_m: Some(0.28),
+            image_width_px: 9504,
+            medium: Medium::Underwater,
+        })
+        .unwrap();
+        match diff_lim.verdict {
+            ApertureVerdict::DiffractionLimited {
+                delta_stops: Some(d),
+                ..
+            } => {
+                assert!(d > 1.0);
+                assert!(diff_lim
+                    .verdict
+                    .pill_label()
+                    .starts_with("Diffraction-limited (+"));
+            }
+            other => panic!("expected DiffractionLimited with Some(delta), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verdict_high_mag_severe_never_emits_negative_ev() {
+        // On A7RV (3.79 um pitch), N_eff=23.0 -> Airy = 8.14 px > 8.0 (Severe).
+        // At m=1.2, target_max ≈ 23.74 >= 23.0 so delta_stops must be None (no negative EV).
+        let pitch = pixel_pitch_um(35.9, 9504).unwrap();
+        let airy_px = airy_disk_um(23.0) / pitch;
+        assert!(airy_px > 8.0);
+        let band = sharpness_band_100pct(airy_px);
+        assert_eq!(band, SharpnessBand::Severe);
+
+        let verdict_m12 = compute_aperture_verdict(
+            23.0,
+            Some(1.2),
+            false,
+            Medium::Underwater,
+            Some(band),
+            sharpness_band_4k(23.0, 35.9),
+        );
+        assert!(matches!(
+            verdict_m12,
+            ApertureVerdict::DiffractionLimited {
+                delta_stops: None,
+                ..
+            }
+        ));
+        assert_eq!(verdict_m12.pill_label(), "Diffraction-limited (Severe)");
+
+        // Also via analyze_optics at fp=76 (m ≈ 1.189, target_max ≈ 23.53 >= 23.0)
+        let report = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(11.0),
+            sony_f_number_2: Some(23.0),
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: Some(76),
+            focus_distance_m: Some(0.24),
+            image_width_px: 9504,
+            medium: Medium::Underwater,
+        })
+        .unwrap();
+        assert!(matches!(
+            report.verdict,
+            ApertureVerdict::DiffractionLimited {
+                delta_stops: None,
+                ..
+            }
+        ));
+        assert_eq!(report.verdict.pill_label(), "Diffraction-limited (Severe)");
+    }
+
+    #[test]
+    fn verdict_non_macro_infinity_and_nikon_fall_back_to_diffraction_only() {
+        // Non-macro: fp=133 -> m = 2^(5 - 133/16) ≈ 0.1006 < 0.25
+        let non_macro = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(4.0),
+            sony_f_number_2: Some(4.4),
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: Some(133),
+            focus_distance_m: Some(1.1),
+            image_width_px: 9504,
+            medium: Medium::Underwater,
+        })
+        .unwrap();
+        assert!(non_macro.magnification.unwrap() < MACRO_VERDICT_MIN_MAGNIFICATION);
+        assert_eq!(
+            non_macro.verdict,
+            ApertureVerdict::DiffractionOnly {
+                band: SharpnessBand::Clear
+            }
+        );
+        assert_eq!(non_macro.verdict.pill_label(), "Sharp");
+
+        // Infinity: fp=255
+        let inf = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(16.0),
+            sony_f_number_2: Some(16.0),
+            focal_length_mm: Some(50.0),
+            focal_length_35mm: Some(50.0),
+            sony_focus_position2: Some(255),
+            focus_distance_m: None,
+            image_width_px: 9504,
+            medium: Medium::Underwater,
+        })
+        .unwrap();
+        assert_eq!(
+            inf.verdict,
+            ApertureVerdict::DiffractionOnly {
+                band: SharpnessBand::Soft
+            }
+        );
+        assert_eq!(inf.verdict.pill_label(), "Soft");
+
+        // Nikon: m unavailable
+        let nikon = analyze_optics(&OpticsInput {
+            vendor: Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            f_number: Some(11.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(105.0),
+            focal_length_35mm: Some(105.0),
+            sony_focus_position2: None,
+            focus_distance_m: None,
+            image_width_px: 8256,
+            medium: Medium::Underwater,
+        })
+        .unwrap();
+        assert_eq!(
+            nikon.verdict,
+            ApertureVerdict::DiffractionOnly {
+                band: SharpnessBand::SlightSoftening
+            }
+        );
+        assert_eq!(nikon.verdict.pill_label(), "Slight diff.");
     }
 }
