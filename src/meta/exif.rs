@@ -181,6 +181,17 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
             }
         }
 
+        if summary.vendor == Vendor::Other {
+            if let Some(entry) = maker_note_entry {
+                if reader
+                    .entry_bytes(entry)
+                    .is_some_and(|mn_bytes| mn_bytes.starts_with(b"Nikon\0"))
+                {
+                    summary.vendor = Vendor::Nikon;
+                }
+            }
+        }
+
         match summary.vendor {
             Vendor::Nikon => {
                 if let Some(entry) = maker_note_entry {
@@ -608,6 +619,26 @@ mod tests {
             meta_invalid_orig.capture_datetime_raw.as_deref(),
             Some("2024:01:02 09:00:00")
         );
+    }
+
+    #[test]
+    fn test_nikon_makernote_signature_resolves_vendor_without_make() {
+        let af_info2 = build_af_info2_v0400(true, 207, 8256, 5504, 4142, 2763, 418, 418, 1);
+        let thumb_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        let full_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x20, 0xFF, 0xD9];
+
+        let nef = build_synthetic_nef(
+            true,
+            true,
+            b"AF-C  ",
+            &af_info2,
+            &thumb_jpeg,
+            &full_jpeg,
+        );
+
+        let meta = parse_nikon_metadata(&nef).expect("valid synthetic NEF");
+        assert_eq!(meta.camera_make, None);
+        assert_eq!(meta.vendor, Vendor::Nikon);
     }
 
     #[test]
