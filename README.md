@@ -143,8 +143,13 @@ Use `Backup to Google Drive...` (Grid toolbar or Inspector panel) to copy the cu
   2. Create an OAuth client of type **Desktop app** and download its JSON file.
   3. In the dialog, click `Import Client JSON...`, then `Sign in with Google`.
   4. If the dialog asks for `Re-authenticate`, sign in again to grant Drive access.
+  - Sign-in opens your system default browser (Windows `rundll32 url.dll,FileProtocolHandler`, macOS `open`, Linux `xdg-open`). rawpicker listens on a `127.0.0.1` loopback port for the OAuth redirect.
 - **Local data**
-  - The token, the imported client JSON, and the SHA-256 hash cache are stored under `<data dir>/rawpicker/gdrive/`. The token file is private to your user (`0o600` on Unix).
+  - The token, the imported client JSON, and the SHA-256 hash cache are stored here:
+    - Windows: `%LOCALAPPDATA%\rawpicker\gdrive\`
+    - macOS: `~/Library/Application Support/rawpicker/gdrive/` (honors `XDG_DATA_HOME` if set)
+    - Linux: `$XDG_DATA_HOME/rawpicker/gdrive/` or `~/.local/share/rawpicker/gdrive/`
+  - The token file is private to your user (`0o600` on Unix).
   - rawpicker never writes files into your photo folders.
 
 ---
@@ -189,6 +194,7 @@ Use `Backup to Google Drive...` (Grid toolbar or Inspector panel) to copy the cu
   - Do not add, edit, or delete files inside a signed `rawpicker.app` bundle, as doing so invalidates the code signature. Put custom `.cube` LUTs and `.dcp` profiles in the external profile directory instead.
 - **macOS Paths**
   - Triage store: `~/Library/Application Support/rawpicker/triage/` (honors `XDG_DATA_HOME` if set).
+  - Google Drive backup data: `~/Library/Application Support/rawpicker/gdrive/` (honors `XDG_DATA_HOME` if set).
   - DCP & `.cube` profile library: `~/Library/Application Support/rawpicker/profiles/` (overridden by `RAWPICKER_PROFILES` if set; `.cube` lookup also checks `<exe_dir>/profiles/`, `rawpicker.app/Contents/Resources/profiles/`, and `./profiles/`).
   - Default Adobe CameraRaw import source for `dcp_import`: `/Library/Application Support/Adobe/CameraRaw/CameraProfiles`.
 - **DxO PureRAW 5 on macOS**
