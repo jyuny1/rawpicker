@@ -384,7 +384,10 @@ mod tests {
                 remote_name: "DSC_0001.NEF".to_string(),
             }
         );
-        assert_eq!(classify_file("bbb", &remote_map), PlannedFileStatus::ToUpload);
+        assert_eq!(
+            classify_file("bbb", &remote_map),
+            PlannedFileStatus::ToUpload
+        );
         assert_eq!(
             classify_file("aaa", &HashMap::new()),
             PlannedFileStatus::ToUpload
@@ -406,12 +409,42 @@ mod tests {
             remote_name: "x.NEF".to_string(),
         };
         let entries = vec![
-            entry("a.NEF", 100, Some("2026-07-31"), DateSource::Exif, PlannedFileStatus::ToUpload),
-            entry("b.NEF", 200, Some("2026-07-31"), DateSource::Exif, PlannedFileStatus::ToUpload),
-            entry("c.NEF", 300, Some("2026-08-01"), DateSource::FileModified, PlannedFileStatus::ToUpload),
-            entry("d.NEF", 400, None, DateSource::Unknown, PlannedFileStatus::ToUpload),
+            entry(
+                "a.NEF",
+                100,
+                Some("2026-07-31"),
+                DateSource::Exif,
+                PlannedFileStatus::ToUpload,
+            ),
+            entry(
+                "b.NEF",
+                200,
+                Some("2026-07-31"),
+                DateSource::Exif,
+                PlannedFileStatus::ToUpload,
+            ),
+            entry(
+                "c.NEF",
+                300,
+                Some("2026-08-01"),
+                DateSource::FileModified,
+                PlannedFileStatus::ToUpload,
+            ),
+            entry(
+                "d.NEF",
+                400,
+                None,
+                DateSource::Unknown,
+                PlannedFileStatus::ToUpload,
+            ),
             // Already backed up: counted in totals, not in upload bytes or date folders.
-            entry("e.NEF", 500, Some("2025-01-01"), DateSource::FileModified, done),
+            entry(
+                "e.NEF",
+                500,
+                Some("2025-01-01"),
+                DateSource::FileModified,
+                done,
+            ),
         ];
         let plan = summarize_plan("rawpicker-backup", entries, Some(900));
 

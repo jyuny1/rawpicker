@@ -160,8 +160,7 @@ pub fn parse_client_config_json(json_text: &str) -> Result<InstalledClientConfig
 
 /// Encodes `input` using RFC 4648 URL-safe base64 without `=` padding.
 pub(crate) fn base64url_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
     for chunk in input.chunks(3) {
         let b0 = chunk[0];
@@ -384,7 +383,10 @@ pub fn refresh_access_token_at_path(
     let (account_sub, account_email) = match resp.id_token.as_deref() {
         Some(raw_id) if !raw_id.is_empty() => {
             let claims = parse_id_token_claims(raw_id)?;
-            (claims.sub, claims.email.or_else(|| token.account_email.clone()))
+            (
+                claims.sub,
+                claims.email.or_else(|| token.account_email.clone()),
+            )
         }
         _ => (token.account_sub.clone(), token.account_email.clone()),
     };
@@ -397,9 +399,7 @@ pub fn refresh_access_token_at_path(
             .filter(|s| !s.is_empty())
             .or_else(|| token.refresh_token.clone()),
         expires_at_unix: now.saturating_add(resp.expires_in),
-        token_type: resp
-            .token_type
-            .unwrap_or_else(|| token.token_type.clone()),
+        token_type: resp.token_type.unwrap_or_else(|| token.token_type.clone()),
         scope: resp.scope.or_else(|| token.scope.clone()),
         account_sub,
         account_email,
@@ -509,7 +509,10 @@ pub fn delete_token() -> Result<(), String> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("Failed to delete token file {}: {e}", path.display())),
+        Err(e) => Err(format!(
+            "Failed to delete token file {}: {e}",
+            path.display()
+        )),
     }
 }
 
@@ -660,9 +663,7 @@ fn post_token_endpoint(
                 .unwrap_or_else(|| format!("HTTP {status}"));
             Err(format!("OAuth token request failed ({status}): {detail}"))
         }
-        Err(ureq::Error::Transport(t)) => {
-            Err(format!("OAuth token request transport error: {t}"))
-        }
+        Err(ureq::Error::Transport(t)) => Err(format!("OAuth token request transport error: {t}")),
     }
 }
 
@@ -925,7 +926,16 @@ mod tests {
 
     #[test]
     fn test_base64url_round_trip_and_errors() {
-        let vectors: &[&[u8]] = &[b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", &[0, 255, 62, 63, 128]];
+        let vectors: &[&[u8]] = &[
+            b"",
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            &[0, 255, 62, 63, 128],
+        ];
         for &v in vectors {
             let enc = base64url_encode(v);
             assert!(!enc.contains('='));
@@ -1061,7 +1071,9 @@ mod tests {
         assert!(expired_status.is_expired);
 
         let old_scope_token = StoredToken {
-            scope: Some("openid email https://www.googleapis.com/auth/photoslibrary.appendonly".to_string()),
+            scope: Some(
+                "openid email https://www.googleapis.com/auth/photoslibrary.appendonly".to_string(),
+            ),
             ..token.clone()
         };
         save_token_to_path(&token_file, &old_scope_token).expect("save old-scope token");
@@ -1078,13 +1090,19 @@ mod tests {
     fn test_scopes_and_scope_check() {
         assert_eq!(
             GDRIVE_SCOPES,
-            &["https://www.googleapis.com/auth/drive.file", "openid", "email"]
+            &[
+                "https://www.googleapis.com/auth/drive.file",
+                "openid",
+                "email"
+            ]
         );
         assert!(scope_grants_drive_file(Some(
             "openid email https://www.googleapis.com/auth/drive.file"
         )));
         assert!(!scope_grants_drive_file(Some("openid email")));
-        assert!(!scope_grants_drive_file(Some("https://www.googleapis.com/auth/drive.file.extra")));
+        assert!(!scope_grants_drive_file(Some(
+            "https://www.googleapis.com/auth/drive.file.extra"
+        )));
         assert!(!scope_grants_drive_file(None));
     }
 }

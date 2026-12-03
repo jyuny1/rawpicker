@@ -159,7 +159,9 @@ fn import_client_secret_to(src: &Path, dest: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
             remove_tmp_best_effort(&tmp_path);
-            return Err(format!("Failed to set permissions on client config file: {e}"));
+            return Err(format!(
+                "Failed to set permissions on client config file: {e}"
+            ));
         }
     }
 
@@ -306,14 +308,12 @@ fn ensure_folder_path(
             continue;
         }
         let kind = folder_kind_for(index, segments.len());
-        let existing = auth.call(|c, t| {
-            c.find_child_folder(t, Some(parent_id.as_str()), segment, kind, cancel)
-        })?;
+        let existing = auth
+            .call(|c, t| c.find_child_folder(t, Some(parent_id.as_str()), segment, kind, cancel))?;
         let id = match existing {
             Some(id) => id,
-            None => auth.call(|c, t| {
-                c.create_folder(t, Some(parent_id.as_str()), segment, kind, cancel)
-            })?,
+            None => auth
+                .call(|c, t| c.create_folder(t, Some(parent_id.as_str()), segment, kind, cancel))?,
         };
         cache.insert(key.clone(), id.clone());
         parent_id = id;
@@ -458,7 +458,12 @@ where
             Ok(found) if found.contains_key(&entry.source_sha256) => {
                 summary.skipped_already_backed_up += 1;
                 completed += 1;
-                on_progress(completed, total, name, "Skipped (already on Drive)".to_string());
+                on_progress(
+                    completed,
+                    total,
+                    name,
+                    "Skipped (already on Drive)".to_string(),
+                );
                 continue;
             }
             Ok(_) => {}
@@ -472,7 +477,12 @@ where
             }
         }
 
-        on_progress(completed, total, name.clone(), "Preparing folders".to_string());
+        on_progress(
+            completed,
+            total,
+            name.clone(),
+            "Preparing folders".to_string(),
+        );
         let parent_id = match ensure_folder_path(
             &mut auth,
             cancel,
@@ -713,7 +723,10 @@ mod tests {
             props.get("rp_capture_date").map(String::as_str),
             Some("2026-07-31")
         );
-        assert_eq!(props.get("rp_source_name").map(String::as_str), Some("a.NEF"));
+        assert_eq!(
+            props.get("rp_source_name").map(String::as_str),
+            Some("a.NEF")
+        );
         assert_eq!(props.get("rp_size").map(String::as_str), Some("42"));
 
         let mut undated = planned(PlannedFileStatus::ToUpload);

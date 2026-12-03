@@ -366,8 +366,8 @@ fn remove_tmp_best_effort(tmp_path: &Path) {
 
 /// Builds the cache key for `path` and returns the modification time when available.
 fn fingerprint(path: &Path) -> Result<(CacheKey, Option<i64>), String> {
-    let canonical = fs::canonicalize(path)
-        .map_err(|e| format!("Failed to resolve {}: {e}", path.display()))?;
+    let canonical =
+        fs::canonicalize(path).map_err(|e| format!("Failed to resolve {}: {e}", path.display()))?;
     let meta = fs::metadata(&canonical)
         .map_err(|e| format!("Failed to read metadata of {}: {e}", canonical.display()))?;
     let modified = meta.modified().ok().map(system_time_to_unix_nanos);
@@ -428,7 +428,10 @@ pub fn capture_date_for_file(
         return (Some(date), DateSource::Exif);
     }
     match modified_unix_nanos {
-        Some(nanos) => (Some(utc_date_from_unix_nanos(nanos)), DateSource::FileModified),
+        Some(nanos) => (
+            Some(utc_date_from_unix_nanos(nanos)),
+            DateSource::FileModified,
+        ),
         None => (None, DateSource::Unknown),
     }
 }
@@ -477,7 +480,10 @@ mod tests {
         assert_eq!(report, LoadReport::default());
 
         cache
-            .append(key("/a.NEF", 10, 5), value("aa", Some("2026-07-31"), DateSource::Exif))
+            .append(
+                key("/a.NEF", 10, 5),
+                value("aa", Some("2026-07-31"), DateSource::Exif),
+            )
             .unwrap();
         cache
             .append(key("/b.NEF", 20, 6), value("bb", None, DateSource::Unknown))
@@ -508,7 +514,10 @@ mod tests {
             .append(k.clone(), value("old", None, DateSource::Unknown))
             .unwrap();
         cache
-            .append(k.clone(), value("new", Some("2026-01-02"), DateSource::FileModified))
+            .append(
+                k.clone(),
+                value("new", Some("2026-01-02"), DateSource::FileModified),
+            )
             .unwrap();
         assert_eq!(cache.get(&k).map(|v| v.sha256.as_str()), Some("new"));
 
@@ -608,7 +617,10 @@ mod tests {
         );
         assert_eq!(digest.size_bytes, 3);
         assert_eq!(digest.date_source, DateSource::FileModified);
-        assert!(digest.capture_date.as_deref().is_some_and(|d| d.len() == 10));
+        assert!(digest
+            .capture_date
+            .as_deref()
+            .is_some_and(|d| d.len() == 10));
 
         let (again, hit) = cache.get_or_compute(&file_path).unwrap();
         assert!(hit);
@@ -629,7 +641,10 @@ mod tests {
     fn test_utc_date_from_unix_nanos() {
         assert_eq!(utc_date_from_unix_nanos(0), "1970-01-01");
         assert_eq!(utc_date_from_unix_nanos(-1), "1969-12-31");
-        assert_eq!(utc_date_from_unix_nanos(951_782_400 * 1_000_000_000), "2000-02-29");
+        assert_eq!(
+            utc_date_from_unix_nanos(951_782_400 * 1_000_000_000),
+            "2000-02-29"
+        );
         assert_eq!(
             utc_date_from_unix_nanos(1_700_000_000 * 1_000_000_000),
             "2023-11-14"
