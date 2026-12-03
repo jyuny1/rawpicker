@@ -1,6 +1,6 @@
 //! Folder-keyed photo triage persistence stored outside photo folders.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,8 @@ pub struct FolderTriageState {
     pub marks: BTreeMap<String, TriageMark>,
     /// Basename of the last selected image in the folder.
     pub last_selected_file: Option<String>,
+    /// Basenames of files whose black level was fixed (BL-fixed); persisted across sessions.
+    pub bl_fixed_files: BTreeSet<String>,
 }
 
 #[cfg(windows)]
@@ -209,10 +211,27 @@ fn serialize_triage_json(folder: &Path, state: &FolderTriageState) -> String {
 
     if !first {
         out.push('\n');
-        out.push_str("  }\n}\n");
+        out.push_str("  }");
     } else {
-        out.push_str("}\n}\n");
+        out.push('}');
     }
+
+    out.push_str(",\n  \"bl_fixed_files\": [");
+    let mut first_bl = true;
+    for filename in &state.bl_fixed_files {
+        if first_bl {
+            out.push('\n');
+            first_bl = false;
+        } else {
+            out.push_str(",\n");
+        }
+        out.push_str("    ");
+        push_json_escaped(&mut out, filename);
+    }
+    if !first_bl {
+        out.push_str("\n  ");
+    }
+    out.push_str("]\n}\n");
     out
 }
 
@@ -526,6 +545,28 @@ fn parse_triage_json(json_text: &str) -> Option<FolderTriageState> {
                     }
                 }
             }
+            "bl_fixed_files" => {
+                if scanner.peek_byte() == Some(b'n') {
+                    scanner.parse_null()?;
+                } else {
+                    scanner.expect_byte(b'[')?;
+                    scanner.skip_ws();
+                    if scanner.peek_byte() == Some(b']') {
+                        scanner.pos += 1;
+                    } else {
+                        loop {
+                            let filename = scanner.parse_string()?;
+                            state.bl_fixed_files.insert(filename);
+                            scanner.skip_ws();
+                            match scanner.next_byte()? {
+                                b',' => continue,
+                                b']' => break,
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+            }
             _ => {
                 scanner.skip_value(0)?;
             }
@@ -556,6 +597,7 @@ mod tests {
         let mut state = FolderTriageState {
             marks: BTreeMap::new(),
             last_selected_file: Some("photo \"01\" \\ test\t1.NEF".to_string()),
+            bl_fixed_files: BTreeSet::new(),
         };
         state
             .marks
@@ -587,6 +629,58 @@ mod tests {
             Some(&TriageMark::Picked)
         );
         assert_eq!(parsed.marks.get("ignored_unmarked.NEF"), None);
+    }
+
+    #[test]
+    fn test_bl_fixed_files_roundtrip_with_special_names() {
+        let mut state = FolderTriageState::default();
+        state
+            .marks
+            .insert("a.ARW".to_string(), TriageMark::Picked);
+        state.bl_fixed_files.insert("a.ARW".to_string());
+        state.bl_fixed_files.insert("we\"ird\\name\t.ARW".to_string());
+        state.bl_fixed_files.insert("日本語.ARW".to_string());
+
+        let json = serialize_triage_json(Path::new("/photos/x"), &state);
+        let parsed = parse_triage_json(&json).expect("valid triage json should parse");
+        assert_eq!(parsed, state);
+    }
+
+    #[test]
+    fn test_bl_fixed_only_state_roundtrips_via_file() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let store_file = std::env::temp_dir().join(format!("rawpicker_triage_bl_only_{unique}.json"));
+        let mut state = FolderTriageState::default();
+        state.bl_fixed_files.insert("only.ARW".to_string());
+
+        save_triage_to_path(&store_file, Path::new("/tmp/photos"), &state)
+            .expect("save should succeed");
+        let loaded = load_triage_from_path(&store_file);
+        assert_eq!(loaded, state);
+        assert!(loaded.marks.is_empty());
+
+        let _ = fs::remove_file(&store_file);
+    }
+
+    #[test]
+    fn test_empty_state_serializes_empty_bl_fixed_array() {
+        let json = serialize_triage_json(Path::new("/photos/x"), &FolderTriageState::default());
+        assert!(json.contains("\"bl_fixed_files\": []"));
+        let parsed = parse_triage_json(&json).expect("valid triage json should parse");
+        assert_eq!(parsed, FolderTriageState::default());
+    }
+
+    #[test]
+    fn test_legacy_json_without_bl_fixed_files_loads() {
+        let legacy = "{\n  \"version\": 1,\n  \"folder\": \"/photos/old\",\n  \"last_selected_file\": \"b.NEF\",\n  \"marks\": {\n    \"a.NEF\": \"picked\",\n    \"b.NEF\": \"rejected\"\n  }\n}\n";
+        let parsed = parse_triage_json(legacy).expect("legacy json should parse");
+        assert!(parsed.bl_fixed_files.is_empty());
+        assert_eq!(parsed.last_selected_file.as_deref(), Some("b.NEF"));
+        assert_eq!(parsed.marks.get("a.NEF"), Some(&TriageMark::Picked));
+        assert_eq!(parsed.marks.get("b.NEF"), Some(&TriageMark::Rejected));
     }
 
     #[test]

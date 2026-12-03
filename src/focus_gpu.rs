@@ -49,7 +49,47 @@ pub struct RawDevelopOutput {
     pub active_mode: DevelopColorMode,
 }
 
-// Byte offsets (16-byte WGSL uniform groups, total = 288 bytes):
+/// Perceptual tone sliders applied in the GPU develop pass (each in `-100.0..=100.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ToneAdjustments {
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+}
+
+impl ToneAdjustments {
+    /// Replace non-finite values with `0.0` and clamp each field to `-100.0..=100.0`.
+    pub fn clamped(self) -> Self {
+        fn sanitize(v: f32) -> f32 {
+            if v.is_finite() {
+                v.clamp(-100.0, 100.0)
+            } else {
+                0.0
+            }
+        }
+        Self {
+            contrast: sanitize(self.contrast),
+            highlights: sanitize(self.highlights),
+            shadows: sanitize(self.shadows),
+            whites: sanitize(self.whites),
+            blacks: sanitize(self.blacks),
+        }
+    }
+
+    /// True when every clamped field is effectively zero.
+    pub fn is_identity(self) -> bool {
+        let c = self.clamped();
+        c.contrast.abs() < 1e-6
+            && c.highlights.abs() < 1e-6
+            && c.shadows.abs() < 1e-6
+            && c.whites.abs() < 1e-6
+            && c.blacks.abs() < 1e-6
+    }
+}
+
+// Byte offsets (16-byte WGSL uniform groups, total = 320 bytes):
 //   0: width, height, out_w, out_h (u32 x 4)
 //  16: crop_x, crop_y, r_pos, g1_pos (u32 x 4)
 //  32: g2_pos, b_pos, oetf_mode, show_clip (u32 x 4)
@@ -68,6 +108,8 @@ pub struct RawDevelopOutput {
 // 240: s2d0 (vec4<f32>)
 // 256: s2d1 (vec4<f32>)
 // 272: s2d2 (vec4<f32>)
+// 288: tone_contrast, tone_highlights, tone_shadows, tone_whites (f32 x 4)
+// 304: tone_blacks, pad0, pad1, pad2 (f32 + 3 x u32 padding)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuDevelopParams {
@@ -127,9 +169,19 @@ struct GpuDevelopParams {
     s2d0: [f32; 4],
     s2d1: [f32; 4],
     s2d2: [f32; 4],
+
+    tone_contrast: f32,
+    tone_highlights: f32,
+    tone_shadows: f32,
+    tone_whites: f32,
+
+    tone_blacks: f32,
+    tone_pad0: u32,
+    tone_pad1: u32,
+    tone_pad2: u32,
 }
 
-const _: () = assert!(size_of::<GpuDevelopParams>() == 288);
+const _: () = assert!(size_of::<GpuDevelopParams>() == 320);
 
 fn srgb_to_dst_matrix(dst: ColorSpace) -> [[f32; 3]; 3] {
     match dst {
@@ -1703,6 +1755,24 @@ impl FocusGpuEngine {
         show_clip: bool,
         color_mode: DevelopColorMode,
     ) -> Result<RawDevelopOutput, String> {
+        self.develop_resident_raw_with_tone(
+            exposure_ev,
+            ToneAdjustments::default(),
+            dst_color_space,
+            show_clip,
+            color_mode,
+        )
+    }
+
+    pub fn develop_resident_raw_with_tone(
+        &mut self,
+        exposure_ev: f32,
+        tone: ToneAdjustments,
+        dst_color_space: ColorSpace,
+        show_clip: bool,
+        color_mode: DevelopColorMode,
+    ) -> Result<RawDevelopOutput, String> {
+        let tone = tone.clamped();
         let t0 = Instant::now();
         let last = self
             .last_raw
@@ -1997,6 +2067,14 @@ impl FocusGpuEngine {
             s2d0,
             s2d1,
             s2d2,
+            tone_contrast: tone.contrast,
+            tone_highlights: tone.highlights,
+            tone_shadows: tone.shadows,
+            tone_whites: tone.whites,
+            tone_blacks: tone.blacks,
+            tone_pad0: 0,
+            tone_pad1: 0,
+            tone_pad2: 0,
         };
 
         let total_out_bytes = out_w
@@ -2084,6 +2162,61 @@ fn compute_develop_strip_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tone_adjustments_clamped_limits_and_sanitizes() {
+        let t = ToneAdjustments {
+            contrast: 250.0,
+            highlights: -250.0,
+            shadows: f32::NAN,
+            whites: f32::INFINITY,
+            blacks: f32::NEG_INFINITY,
+        }
+        .clamped();
+        assert_eq!(t.contrast, 100.0);
+        assert_eq!(t.highlights, -100.0);
+        assert_eq!(t.shadows, 0.0);
+        assert_eq!(t.whites, 0.0);
+        assert_eq!(t.blacks, 0.0);
+
+        let keep = ToneAdjustments {
+            contrast: 12.5,
+            highlights: -40.0,
+            shadows: 100.0,
+            whites: -100.0,
+            blacks: 0.5,
+        };
+        assert_eq!(keep.clamped(), keep);
+    }
+
+    #[test]
+    fn tone_adjustments_is_identity() {
+        assert!(ToneAdjustments::default().is_identity());
+        assert!(ToneAdjustments {
+            contrast: 1e-7,
+            highlights: -1e-7,
+            shadows: f32::NAN,
+            whites: f32::INFINITY,
+            blacks: 0.0,
+        }
+        .is_identity());
+        assert!(!ToneAdjustments {
+            blacks: 0.01,
+            ..ToneAdjustments::default()
+        }
+        .is_identity());
+        assert!(!ToneAdjustments {
+            contrast: -100.0,
+            ..ToneAdjustments::default()
+        }
+        .is_identity());
+    }
+
+    #[test]
+    fn gpu_develop_params_size_is_320() {
+        assert_eq!(size_of::<GpuDevelopParams>(), 320);
+        assert_eq!(size_of::<GpuDevelopParams>() % 16, 0);
+    }
 
     fn reflect_dev_idx_cpu(i: isize, len: usize) -> usize {
         if len <= 1 {

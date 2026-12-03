@@ -630,7 +630,17 @@ struct DevelopParams {
 
     s2d0: vec4<f32>,
     s2d1: vec4<f32>,
-    s2d2: vec4<f32>
+    s2d2: vec4<f32>,
+
+    tone_contrast: f32,
+    tone_highlights: f32,
+    tone_shadows: f32,
+    tone_whites: f32,
+
+    tone_blacks: f32,
+    tone_pad0: f32,
+    tone_pad1: f32,
+    tone_pad2: f32
 };
 
 @group(0) @binding(0) var<uniform> dev_params: DevelopParams;
@@ -690,6 +700,48 @@ fn oetf_encode(x: f32, mode: u32) -> f32 {
         return 12.92 * c;
     }
     return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn tone_adjust_active() -> bool {
+    return dev_params.tone_contrast != 0.0
+        || dev_params.tone_highlights != 0.0
+        || dev_params.tone_shadows != 0.0
+        || dev_params.tone_whites != 0.0
+        || dev_params.tone_blacks != 0.0;
+}
+
+// Hue-preserving perceptual tone adjustments on OETF-encoded RGB in [0, 1].
+fn apply_tone_adjustments(rgb_in: vec3<f32>) -> vec3<f32> {
+    let rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let l = clamp(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+
+    let t_contrast = dev_params.tone_contrast / 100.0;
+    let t_highlights = dev_params.tone_highlights / 100.0;
+    let t_shadows = dev_params.tone_shadows / 100.0;
+    let t_whites = dev_params.tone_whites / 100.0;
+    let t_blacks = dev_params.tone_blacks / 100.0;
+
+    let w_black = 1.0 - smoothstep(0.0, 0.28, l);
+    let w_shadow = (1.0 - smoothstep(0.05, 0.60, l)) * (0.35 + 0.65 * smoothstep(0.0, 0.18, l));
+    let w_high = smoothstep(0.40, 0.95, l) * (1.0 - 0.35 * smoothstep(0.85, 1.0, l));
+    let w_white = smoothstep(0.70, 1.0, l);
+
+    var delta = 0.0;
+    delta += t_blacks * 0.18 * w_black;
+    delta += t_shadows * 0.28 * w_shadow;
+    delta += t_highlights * 0.28 * w_high;
+    delta += t_whites * 0.18 * w_white;
+    let s = l * l * (3.0 - 2.0 * l);
+    delta += t_contrast * 0.55 * (s - l);
+
+    let l_new = clamp(l + delta, 0.0, 1.0);
+    var out_rgb: vec3<f32>;
+    if (l > 1e-4) {
+        out_rgb = rgb * (l_new / max(l, 1e-4));
+    } else {
+        out_rgb = rgb + vec3<f32>(l_new);
+    }
+    return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn srgb_oetf_scalar(x: f32) -> f32 {
@@ -1000,6 +1052,10 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
             );
         }
 
+        if (tone_adjust_active()) {
+            out_enc = apply_tone_adjustments(out_enc);
+        }
+
         r_u8 = u32(clamp(round(out_enc.x * 255.0), 0.0, 255.0));
         g_u8 = u32(clamp(round(out_enc.y * 255.0), 0.0, 255.0));
         b_u8 = u32(clamp(round(out_enc.z * 255.0), 0.0, 255.0));
@@ -1119,9 +1175,17 @@ fn cs_develop_raw(@builtin(global_invocation_id) gid: vec3<u32>) {
             b_lin = dst_comp.z;
         }
 
-        r_u8 = u32(clamp(round(oetf_encode(r_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
-        g_u8 = u32(clamp(round(oetf_encode(g_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
-        b_u8 = u32(clamp(round(oetf_encode(b_lin, dev_params.oetf_mode) * 255.0), 0.0, 255.0));
+        var enc = vec3<f32>(
+            oetf_encode(r_lin, dev_params.oetf_mode),
+            oetf_encode(g_lin, dev_params.oetf_mode),
+            oetf_encode(b_lin, dev_params.oetf_mode)
+        );
+        if (tone_adjust_active()) {
+            enc = apply_tone_adjustments(enc);
+        }
+        r_u8 = u32(clamp(round(enc.x * 255.0), 0.0, 255.0));
+        g_u8 = u32(clamp(round(enc.y * 255.0), 0.0, 255.0));
+        b_u8 = u32(clamp(round(enc.z * 255.0), 0.0, 255.0));
     }
 
     if (dev_params.show_clip != 0u && clipped) {

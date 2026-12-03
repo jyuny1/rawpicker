@@ -3991,9 +3991,64 @@ pub fn compare_files(analyses: &[Option<&FocusAnalysis>], order: Order) -> Multi
     }
 }
 
+/// Coarse sharpness grade derived from a sharpness percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharpnessGrade {
+    Sharp,
+    Soft,
+    Oof,
+}
+
+/// Maps an AF `ln(r)` value to a sharpness percentage in `0..=100`.
+///
+/// Non-finite input maps to `0`. Values `>= 0.0` map to `100`; `<= -1.0` map to `0`.
+pub fn sharpness_percent_from_ln_r(af_ln_r: f32) -> u8 {
+    if !af_ln_r.is_finite() {
+        return 0;
+    }
+    ((1.0 + af_ln_r) * 100.0).clamp(0.0, 100.0).round() as u8
+}
+
+/// Maps a sharpness percentage to a grade: `>= 80` Sharp, `>= 55` Soft, else Oof.
+pub fn sharpness_grade_from_percent(pct: u8) -> SharpnessGrade {
+    match pct {
+        80.. => SharpnessGrade::Sharp,
+        55.. => SharpnessGrade::Soft,
+        _ => SharpnessGrade::Oof,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharpness_percent_known_values() {
+        assert_eq!(sharpness_percent_from_ln_r(-0.06), 94);
+        assert_eq!(sharpness_percent_from_ln_r(-0.20), 80);
+        assert_eq!(sharpness_percent_from_ln_r(-0.62), 38);
+    }
+
+    #[test]
+    fn sharpness_percent_bounds_and_non_finite() {
+        assert_eq!(sharpness_percent_from_ln_r(0.0), 100);
+        assert_eq!(sharpness_percent_from_ln_r(0.5), 100);
+        assert_eq!(sharpness_percent_from_ln_r(-1.0), 0);
+        assert_eq!(sharpness_percent_from_ln_r(-5.0), 0);
+        assert_eq!(sharpness_percent_from_ln_r(f32::NAN), 0);
+        assert_eq!(sharpness_percent_from_ln_r(f32::INFINITY), 0);
+        assert_eq!(sharpness_percent_from_ln_r(f32::NEG_INFINITY), 0);
+    }
+
+    #[test]
+    fn sharpness_grade_boundaries() {
+        assert_eq!(sharpness_grade_from_percent(100), SharpnessGrade::Sharp);
+        assert_eq!(sharpness_grade_from_percent(80), SharpnessGrade::Sharp);
+        assert_eq!(sharpness_grade_from_percent(79), SharpnessGrade::Soft);
+        assert_eq!(sharpness_grade_from_percent(55), SharpnessGrade::Soft);
+        assert_eq!(sharpness_grade_from_percent(54), SharpnessGrade::Oof);
+        assert_eq!(sharpness_grade_from_percent(0), SharpnessGrade::Oof);
+    }
     use crate::synth::{
         add_sensor_noise, blur_separable, generate_multilevel_flat, Iso, BLACK_LEVEL, HEIGHT,
         MAX_DN, WIDTH,
