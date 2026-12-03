@@ -126,6 +126,29 @@ See [`docs/dcp-library.md`](docs/dcp-library.md) for the full `index.tsv` librar
 
 ---
 
+## Google Drive Backup
+
+Use `Backup to Google Drive...` (Grid toolbar or Inspector panel) to copy the current folder's RAW files to your own Google Drive.
+
+- **Layout**
+  - Files upload to `<backup folder name>/<year>/<YYYY-MM-DD>/<file>` in My Drive. The default name is `rawpicker-backup`.
+  - The date comes from the NEF EXIF capture date. Without EXIF, rawpicker uses the file modified date (UTC). Without both, files go to `unknown-date/`.
+  - Scope choices: all files in the folder, picked only, or all except rejected.
+- **SHA-256 dedup**
+  - `Scan & Check SHA-256` hashes each file and looks up its hash in Drive `appProperties` (`rp_sha256`). Matching files are skipped.
+  - The `drive.file` scope only sees files that rawpicker uploaded. Files added by other tools or by hand are not found, so they can upload again.
+  - After each upload, rawpicker compares the Drive `sha256Checksum` with the local hash. A mismatch is reported as failed. Drive does not always return a checksum. In that case rawpicker compares the size and reports the file as unverified.
+- **Setup**
+  1. In Google Cloud Console, create a project and enable the **Google Drive API**.
+  2. Create an OAuth client of type **Desktop app** and download its JSON file.
+  3. In the dialog, click `Import Client JSON...`, then `Sign in with Google`.
+  4. If the dialog asks for `Re-authenticate`, sign in again to grant Drive access.
+- **Local data**
+  - The token, the imported client JSON, and the SHA-256 hash cache are stored under `<data dir>/rawpicker/gdrive/`. The token file is private to your user (`0o600` on Unix).
+  - rawpicker never writes files into your photo folders.
+
+---
+
 ## Project Layout & Binaries
 
 ### Binaries
@@ -148,6 +171,7 @@ See [`docs/dcp-library.md`](docs/dcp-library.md) for the full `index.tsv` librar
 | `src/meta/` (`tiff.rs`, `exif.rs`, `preview.rs`, `frame.rs`, `model.rs`, `quirks.rs`, `nikon/`) | Pure-Rust TIFF/EXIF/MakerNote (`AFInfo2`) parser, header-only thumbnail extractor, and Nikon AF grid mapping |
 | `src/dcp.rs`, `src/dcp_library.rs`, `src/cube_lut.rs`, `src/color.rs` | `.dcp` dual-illuminant parser/math, profile library index, `.cube` 3D LUT parser, and `sRGB / Display P3 / Adobe RGB` conversions |
 | `src/black_level_fix.rs`, `src/nef_writer.rs` | Nikon Z8/Z9 `-1` LSB notch detector/fixer and bit-exact lossless NEF Huffman codec & exporter |
+| `src/gdrive/` (`oauth.rs`, `api.rs`, `hash_cache.rs`, `plan.rs`, `worker.rs`) | Google Drive backup: `drive.file` OAuth, Drive v3 client, SHA-256 hash cache, backup planner, and upload worker |
 | `src/triage.rs`, `src/pureraw.rs` | External folder-keyed triage JSON store and DxO PureRAW 5 preset discovery & launcher |
 | `src/viewer/` (`zoom.rs`, `pyramid.rs`) | Continuous exponential zoom math, presets, and area-averaged CPU pyramid downsampling |
 | `src/sharpness.rs`, `src/synth.rs`, `src/focus_synth.rs`, `src/gpu.rs`, `src/tiles.rs`, `src/shader.wgsl` | v1 sharpness reference, synthetic scene/validation generators, and CLI benchmark/tile utilities |
