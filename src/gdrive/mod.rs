@@ -1,13 +1,13 @@
 //! Google Drive backup support (OAuth, Drive v3 REST client, and backup planner).
 
 pub mod api;
-pub mod ledger;
+pub mod hash_cache;
 pub mod oauth;
 pub mod plan;
 pub mod worker;
 
 pub use api::{ApiError, GDriveClient, RemoteFile, StorageQuota};
-pub use ledger::{Ledger, LedgerEntry, LoadReport, RecordState};
+pub use hash_cache::{CacheKey, CacheValue, DateSource, FileDigest, HashCache, LoadReport};
 pub use oauth::{
     account_status_from_paths, client_secret_path, delete_token, ensure_valid_token,
     load_client_config, load_saved_account_status, load_token, parse_id_token_claims,
@@ -16,8 +16,9 @@ pub use oauth::{
     DRIVE_FILE_SCOPE, GDRIVE_SCOPES,
 };
 pub use plan::{
-    build_backup_plan, filter_files_by_scope, BackupPlan, BackupPlanRequest, BackupScope,
-    PlanProgressCallback, PlannedFile, PlannedFileStatus,
+    build_backup_plan, classify_file, filter_files_by_scope, remote_folder_for, storage_warning_for,
+    summarize_plan, BackupPlan, BackupPlanRequest, BackupScope, PlanProgressCallback, PlannedFile,
+    PlannedFileStatus, UNKNOWN_DATE_FOLDER,
 };
 pub use worker::{
     execute_backup_plan, import_client_secret_file, BackupRunSummary, GPhotosWorkerEvent,
