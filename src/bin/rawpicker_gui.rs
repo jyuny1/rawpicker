@@ -476,8 +476,7 @@ fn send_gdrive_event(
     ctx: &egui::Context,
     evt: GDriveWorkerEvent,
 ) {
-    // A send error means the receiver was dropped (the app is closing or a newer task replaced it).
-    let _ = tx.send(evt);
+    let _ = tx.send(evt); // Receiver dropped: the app is closing or a newer task replaced it.
     ctx.request_repaint();
 }
 

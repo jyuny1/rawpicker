@@ -558,8 +558,11 @@ impl GDriveClient {
             let q = build_sha256_or_query(chunk);
             let mut page_token: Option<String> = None;
             loop {
-                let mut params: Vec<(&str, &str)> =
-                    vec![("q", q.as_str()), ("fields", LIST_FIELDS), ("pageSize", "100")];
+                let mut params: Vec<(&str, &str)> = vec![
+                    ("q", q.as_str()),
+                    ("fields", LIST_FIELDS),
+                    ("pageSize", "100"),
+                ];
                 if let Some(t) = page_token.as_deref() {
                     params.push(("pageToken", t));
                 }
@@ -751,7 +754,9 @@ mod tests {
 
     #[test]
     fn test_backoff_schedule() {
-        let secs: Vec<u64> = (0..MAX_RETRIES).map(|i| backoff_delay(i).as_secs()).collect();
+        let secs: Vec<u64> = (0..MAX_RETRIES)
+            .map(|i| backoff_delay(i).as_secs())
+            .collect();
         assert_eq!(secs, vec![1, 2, 4, 8, 16]);
         assert_eq!(backoff_delay(99).as_secs(), 16);
     }
@@ -791,7 +796,8 @@ mod tests {
 
     #[test]
     fn test_parse_file_list_page() {
-        let json = r#"{"nextPageToken":"tok","files":[{"id":"a","appProperties":{"rp_sha256":"h"}}]}"#;
+        let json =
+            r#"{"nextPageToken":"tok","files":[{"id":"a","appProperties":{"rp_sha256":"h"}}]}"#;
         let list: FileList = serde_json::from_str(json).expect("list");
         assert_eq!(list.next_page_token.as_deref(), Some("tok"));
         assert_eq!(list.files.len(), 1);
@@ -840,7 +846,10 @@ mod tests {
             content_type_for(Path::new("DSC_0001.jpg")),
             "application/octet-stream"
         );
-        assert_eq!(content_type_for(Path::new("noext")), "application/octet-stream");
+        assert_eq!(
+            content_type_for(Path::new("noext")),
+            "application/octet-stream"
+        );
     }
 
     #[test]
@@ -868,8 +877,9 @@ mod tests {
         let res: Result<(), ApiError> = client.with_retries(&never, || {
             Err(AttemptError::Status {
                 status: 403,
-                body: r#"{"error":{"message":"full","errors":[{"reason":"storageQuotaExceeded"}]}}"#
-                    .to_string(),
+                body:
+                    r#"{"error":{"message":"full","errors":[{"reason":"storageQuotaExceeded"}]}}"#
+                        .to_string(),
             })
         });
         assert_eq!(res, Err(ApiError::StorageQuotaExceeded));
