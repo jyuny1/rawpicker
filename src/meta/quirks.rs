@@ -37,10 +37,9 @@ pub struct CameraCaps {
     pub af_regions: bool,
 }
 
-/// Returns [`CameraCaps`] for the given camera `make` and `model` (case-insensitive).
-pub fn caps_for(make: &str, model: &str) -> CameraCaps {
-    let vendor = vendor_from_make(make);
-    let is_z8_z9 = is_nikon_z8_or_z9(make, model);
+/// Returns [`CameraCaps`] for the resolved [`Vendor`] and camera `model` (case-insensitive).
+pub fn caps_for_vendor_model(vendor: Vendor, model: &str) -> CameraCaps {
+    let is_z8_z9 = is_nikon_z8_or_z9_for_vendor(vendor, model);
     CameraCaps {
         vendor,
         black_level_notch_fix: is_z8_z9,
@@ -49,6 +48,11 @@ pub fn caps_for(make: &str, model: &str) -> CameraCaps {
         has_camera_focus_result: vendor == Vendor::Nikon,
         af_regions: matches!(vendor, Vendor::Nikon | Vendor::Sony),
     }
+}
+
+/// Returns [`CameraCaps`] for the given camera `make` and `model` (case-insensitive).
+pub fn caps_for(make: &str, model: &str) -> CameraCaps {
+    caps_for_vendor_model(vendor_from_make(make), model)
 }
 
 /// Per-camera behavioral flags resolved from make and model strings.
@@ -72,13 +76,17 @@ pub fn quirks_for(make: &str, model: &str) -> CameraQuirks {
     }
 }
 
-fn is_nikon_z8_or_z9(make: &str, model: &str) -> bool {
-    if !make.to_ascii_lowercase().contains("nikon") {
+fn is_nikon_z8_or_z9_for_vendor(vendor: Vendor, model: &str) -> bool {
+    if vendor != Vendor::Nikon {
         return false;
     }
     let upper = model.trim().to_ascii_uppercase();
     let normalized = upper.strip_prefix("NIKON ").unwrap_or(&upper).trim();
     matches!(normalized, "Z 8" | "Z8" | "Z 9" | "Z9")
+}
+
+fn is_nikon_z8_or_z9(make: &str, model: &str) -> bool {
+    is_nikon_z8_or_z9_for_vendor(vendor_from_make(make), model)
 }
 
 #[cfg(test)]
@@ -186,5 +194,37 @@ mod tests {
 
         let canon = caps_for("Canon", "EOS R5");
         assert_eq!(canon, CameraCaps::default());
+    }
+
+    #[test]
+    fn caps_for_vendor_model_preserves_nikon_caps() {
+        assert_eq!(
+            caps_for_vendor_model(Vendor::Nikon, "NIKON Z 8"),
+            CameraCaps {
+                vendor: Vendor::Nikon,
+                black_level_notch_fix: true,
+                lossless_nef_writer: true,
+                picture_control_lut: true,
+                has_camera_focus_result: true,
+                af_regions: true,
+            }
+        );
+
+        assert_eq!(
+            caps_for_vendor_model(Vendor::Nikon, "D300S"),
+            CameraCaps {
+                vendor: Vendor::Nikon,
+                black_level_notch_fix: false,
+                lossless_nef_writer: false,
+                picture_control_lut: true,
+                has_camera_focus_result: true,
+                af_regions: true,
+            }
+        );
+
+        assert_eq!(
+            caps_for_vendor_model(Vendor::Other, "NIKON Z 8"),
+            CameraCaps::default()
+        );
     }
 }

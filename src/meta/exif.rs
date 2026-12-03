@@ -5,7 +5,7 @@ use crate::meta::frame::af_box_to_norm;
 use crate::meta::model::{AfPrecision, AfRegion, AfRegionRole};
 use crate::meta::nikon::af_grids::{grid_for_model, point51_label, point51_rect};
 use crate::meta::nikon::afinfo2::NikonAfRaw;
-use crate::meta::nikon::{parse_nikon_makernote, FocusMode, FocusResult, NikonExifSummary};
+use crate::meta::nikon::{parse_nikon_makernote, FocusResult, NikonExifSummary};
 use crate::meta::quirks::{vendor_from_make, Vendor};
 use crate::meta::sony::parse_sony_makernote;
 use crate::meta::tiff::{IfdEntry, TiffReader, TAG_EXIF_IFD, TAG_ORIENTATION};
@@ -308,7 +308,7 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::nikon::{AfAreaMode, AfBox};
+    use crate::meta::nikon::{AfAreaMode, AfBox, FocusMode};
     use crate::meta::preview::extract_largest_jpeg;
     use crate::meta::test_util::{
         build_af_info2_v0400, build_ifd, build_synthetic_nef, build_synthetic_nef_with_model,

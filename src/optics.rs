@@ -292,20 +292,49 @@ pub fn sharpness_band_phone(n_eff: f64, sensor_w_mm: f64) -> SharpnessBand {
 /// magnification `m`.
 #[inline]
 pub fn balanced_dof_mm(n_eff: f64, m: f64, medium: Medium) -> f64 {
-    medium.refractive_index() * 4.88 * LAMBDA_GREEN_MM * n_eff * n_eff / (m * m)
+    if !n_eff.is_finite() || !m.is_finite() || n_eff <= 0.0 || m <= 0.0 {
+        return 0.0;
+    }
+    let val = medium.refractive_index() * 4.88 * LAMBDA_GREEN_MM * n_eff * n_eff / (m * m);
+    if val.is_finite() {
+        val
+    } else {
+        0.0
+    }
 }
 
 /// Diffraction-balanced optimal effective aperture `N_eff` for a target `dof_mm` and
 /// magnification `m`.
 #[inline]
 pub fn optimal_n_eff_for_dof(dof_mm: f64, m: f64, medium: Medium) -> f64 {
-    (1.0 / (4.88 * LAMBDA_GREEN_MM * medium.refractive_index())).sqrt() * m * dof_mm.sqrt()
+    if !dof_mm.is_finite() || !m.is_finite() || dof_mm <= 0.0 || m <= 0.0 {
+        return 0.0;
+    }
+    let val =
+        (1.0 / (4.88 * LAMBDA_GREEN_MM * medium.refractive_index())).sqrt() * m * dof_mm.sqrt();
+    if val.is_finite() {
+        val
+    } else {
+        0.0
+    }
 }
 
 /// Signed exposure-stop difference `2 * log2(shot_n_eff / target_n_eff)`.
 #[inline]
 pub fn stop_delta(shot_n_eff: f64, target_n_eff: f64) -> f64 {
-    2.0 * (shot_n_eff / target_n_eff).log2()
+    if !shot_n_eff.is_finite()
+        || !target_n_eff.is_finite()
+        || shot_n_eff <= 0.0
+        || target_n_eff <= 0.0
+    {
+        return 0.0;
+    }
+    let val = 2.0 * (shot_n_eff / target_n_eff).log2();
+    if val.is_finite() {
+        val
+    } else {
+        0.0
+    }
 }
 
 /// Computes the complete optical and diffraction readout for a frame.
@@ -589,5 +618,18 @@ mod tests {
         // Nikon D750 is FF while D7500 is APS-C
         assert!((infer_sensor_width_mm(None, None, Some("NIKON D750")) - 35.9).abs() < 0.01);
         assert!((infer_sensor_width_mm(None, None, Some("NIKON D7500")) - 23.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn optics_helpers_guard_non_positive_and_non_finite_inputs() {
+        let bad_vals = [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        for &bad in &bad_vals {
+            assert_eq!(balanced_dof_mm(bad, 1.0, Medium::Air), 0.0);
+            assert_eq!(balanced_dof_mm(8.0, bad, Medium::Underwater), 0.0);
+            assert_eq!(optimal_n_eff_for_dof(bad, 1.0, Medium::Air), 0.0);
+            assert_eq!(optimal_n_eff_for_dof(1.0, bad, Medium::Underwater), 0.0);
+            assert_eq!(stop_delta(bad, 8.0), 0.0);
+            assert_eq!(stop_delta(8.0, bad), 0.0);
+        }
     }
 }

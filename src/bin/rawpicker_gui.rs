@@ -42,8 +42,8 @@ use rawpicker::triage::{
 };
 use rawpicker::viewer;
 use rawpicker::meta::{
-    self, caps_for, frame as meta_frame, vendor_from_make, AfAreaMode, AfPrecision, AfRegion,
-    AfRegionRole, CameraCaps, FocusMode, FocusResult, NikonExifSummary, Vendor,
+    self, caps_for_vendor_model, frame as meta_frame, vendor_from_make, AfAreaMode, AfPrecision,
+    AfRegion, AfRegionRole, CameraCaps, FocusMode, FocusResult, NikonExifSummary, Vendor,
 };
 
 const CACHE_CAPACITY: usize = 8;
@@ -1976,8 +1976,8 @@ impl RawPickerApp {
 
     fn record_exif_caps(&mut self, idx: usize, exif: &NikonExifSummary) {
         if idx < self.file_caps.len() && self.file_caps[idx].is_none() {
-            let caps = caps_for(
-                exif.camera_make.as_deref().unwrap_or(""),
+            let caps = caps_for_vendor_model(
+                exif.vendor,
                 exif.camera_model.as_deref().unwrap_or(""),
             );
             self.file_caps[idx] = Some(caps);
@@ -1993,8 +1993,8 @@ impl RawPickerApp {
 
     fn current_caps(&self) -> Option<CameraCaps> {
         if let Some(photo) = self.current_photo() {
-            return Some(caps_for(
-                photo.exif.camera_make.as_deref().unwrap_or(""),
+            return Some(caps_for_vendor_model(
+                photo.exif.vendor,
                 photo.exif.camera_model.as_deref().unwrap_or(""),
             ));
         }
@@ -4409,8 +4409,8 @@ impl RawPickerApp {
             return;
         };
 
-        let photo_caps = caps_for(
-            photo.exif.camera_make.as_deref().unwrap_or(""),
+        let photo_caps = caps_for_vendor_model(
+            photo.exif.vendor,
             photo.exif.camera_model.as_deref().unwrap_or(""),
         );
         let sensor_image_w = photo
@@ -5925,8 +5925,8 @@ fn draw_af_box_overlay(
         }
     }
 
-    let caps = caps_for(
-        exif.camera_make.as_deref().unwrap_or(""),
+    let caps = caps_for_vendor_model(
+        exif.vendor,
         exif.camera_model.as_deref().unwrap_or(""),
     );
     let mode_text = format_focus_mode(exif);
@@ -6295,8 +6295,8 @@ fn is_z8_or_z9_header(path: &Path) -> bool {
     let Ok(exif) = meta::parse_nikon_metadata(&buf[..read_total]) else {
         return false;
     };
-    caps_for(
-        exif.camera_make.as_deref().unwrap_or(""),
+    caps_for_vendor_model(
+        exif.vendor,
         exif.camera_model.as_deref().unwrap_or(""),
     )
     .black_level_notch_fix
@@ -7135,8 +7135,8 @@ fn resolve_cube_for_exif(
     exif: &NikonExifSummary,
     cube_cache: &mut HashMap<PathBuf, CubeLut>,
 ) -> Option<CubeLut> {
-    let caps = caps_for(
-        exif.camera_make.as_deref().unwrap_or(""),
+    let caps = caps_for_vendor_model(
+        exif.vendor,
         exif.camera_model.as_deref().unwrap_or(""),
     );
     if !caps.picture_control_lut {
