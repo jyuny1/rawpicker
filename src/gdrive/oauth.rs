@@ -14,16 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::gphotos::gphotos_data_dir;
+use crate::gdrive::gdrive_data_dir;
 
-/// OAuth 2.0 scopes requested for Google Photos backup and app-created album management.
-pub const GPHOTOS_SCOPES: &[&str] = &[
-    "https://www.googleapis.com/auth/photoslibrary.appendonly",
-    "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata",
-    "https://www.googleapis.com/auth/photoslibrary.edit.appcreateddata",
-    "openid",
-    "email",
-];
+/// The only Drive scope rawpicker requests: access to files created by this app.
+pub const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+
+/// OAuth 2.0 scopes requested for Google Drive backup.
+pub const GDRIVE_SCOPES: &[&str] = &[DRIVE_FILE_SCOPE, "openid", "email"];
 
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const TOKEN_REFRESH_SKEW_SECS: u64 = 60;
@@ -55,14 +52,16 @@ impl fmt::Debug for InstalledClientConfig {
 
 /// Claims parsed from the OIDC `id_token` JWT payload.
 ///
-/// Used strictly to isolate local ledgers per Google account and display the email in UI.
+/// Used strictly to identify the Google account and display the email in UI.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct IdTokenClaims {
     pub sub: String,
     pub email: Option<String>,
 }
 
-/// Persisted OAuth token set stored at `gphotos_data_dir()/token.json`.
+/// Persisted OAuth token set stored at `gdrive_data_dir()/token.json`.
+///
+/// `scope` holds the space-separated scope string granted by Google.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredToken {
     pub access_token: String,
@@ -101,6 +100,8 @@ pub struct AccountStatus {
     pub expires_at_unix: Option<u64>,
     pub is_expired: bool,
     pub can_refresh: bool,
+    /// True when the saved token does not grant `drive.file` and the user must sign in again.
+    pub needs_reauth: bool,
 }
 
 #[derive(Deserialize)]
@@ -121,12 +122,12 @@ struct OAuthErrorBody {
 
 /// Returns the default path to `client_secret.json`.
 pub fn client_secret_path() -> Result<PathBuf, String> {
-    Ok(gphotos_data_dir()?.join("client_secret.json"))
+    Ok(gdrive_data_dir()?.join("client_secret.json"))
 }
 
 /// Returns the default path to `token.json`.
 pub fn token_path() -> Result<PathBuf, String> {
-    Ok(gphotos_data_dir()?.join("token.json"))
+    Ok(gdrive_data_dir()?.join("token.json"))
 }
 
 /// Loads the Google Cloud Desktop OAuth client configuration JSON.
@@ -422,7 +423,7 @@ pub fn ensure_valid_token(
     Ok(token.access_token.clone())
 }
 
-/// Saves `token` atomically to `gphotos_data_dir()/token.json` (with mode `0o600` on Unix).
+/// Saves `token` atomically to `gdrive_data_dir()/token.json` (with mode `0o600` on Unix).
 pub fn save_token(token: &StoredToken) -> Result<(), String> {
     let path = token_path()?;
     save_token_to_path(&path, token)
@@ -483,7 +484,7 @@ pub fn save_token_to_path(path: &Path, token: &StoredToken) -> Result<(), String
     Ok(())
 }
 
-/// Loads the saved token from `gphotos_data_dir()/token.json`, returning `Ok(None)` if absent.
+/// Loads the saved token from `gdrive_data_dir()/token.json`, returning `Ok(None)` if absent.
 pub fn load_token() -> Result<Option<StoredToken>, String> {
     let path = token_path()?;
     load_token_from_path(&path)
@@ -512,6 +513,11 @@ pub fn delete_token() -> Result<(), String> {
     }
 }
 
+/// Returns true when the space-separated `scope` string contains the `drive.file` scope.
+pub fn scope_grants_drive_file(scope: Option<&str>) -> bool {
+    scope.is_some_and(|s| s.split_whitespace().any(|part| part == DRIVE_FILE_SCOPE))
+}
+
 /// Loads non-secret account status (email, sub, expiry) from the default storage location.
 pub fn load_saved_account_status() -> Result<AccountStatus, String> {
     let client_path = client_secret_path()?;
@@ -528,6 +534,7 @@ pub fn account_status_from_paths(
     let has_client_config = load_client_config(Some(client_path)).is_ok();
     match load_token_from_path(tok_path)? {
         Some(token) => Ok(AccountStatus {
+            needs_reauth: !scope_grants_drive_file(token.scope.as_deref()),
             signed_in: true,
             has_client_config,
             account_sub: Some(token.account_sub),
@@ -547,6 +554,7 @@ pub fn account_status_from_paths(
             expires_at_unix: None,
             is_expired: false,
             can_refresh: false,
+            needs_reauth: false,
         }),
     }
 }
@@ -564,7 +572,7 @@ fn build_authorization_url(
     state: &str,
     code_challenge: &str,
 ) -> String {
-    let scope_str = GPHOTOS_SCOPES.join(" ");
+    let scope_str = GDRIVE_SCOPES.join(" ");
     let query = encode_form_params(&[
         ("client_id", config.client_id.as_str()),
         ("redirect_uri", redirect_uri),
@@ -1023,7 +1031,7 @@ mod tests {
             refresh_token: Some("1//refresh".to_string()),
             expires_at_unix: 2_000_000_000,
             token_type: "Bearer".to_string(),
-            scope: Some("openid email".to_string()),
+            scope: Some(format!("openid email {DRIVE_FILE_SCOPE}")),
             account_sub: "sub-123".to_string(),
             account_email: Some("photo@example.com".to_string()),
         };
@@ -1046,12 +1054,37 @@ mod tests {
         assert_eq!(status.account_email.as_deref(), Some("photo@example.com"));
         assert!(!status.is_expired);
         assert!(status.can_refresh);
+        assert!(!status.needs_reauth);
 
         let expired_status = account_status_from_paths(&client_file, &token_file, 2_000_000_000)
             .expect("expired status");
         assert!(expired_status.is_expired);
 
+        let old_scope_token = StoredToken {
+            scope: Some("openid email https://www.googleapis.com/auth/photoslibrary.appendonly".to_string()),
+            ..token.clone()
+        };
+        save_token_to_path(&token_file, &old_scope_token).expect("save old-scope token");
+        let reauth_status = account_status_from_paths(&client_file, &token_file, 1_900_000_000)
+            .expect("reauth status");
+        assert!(reauth_status.signed_in);
+        assert!(reauth_status.needs_reauth);
+
         let _ = fs::remove_file(&client_file);
         let _ = fs::remove_file(&token_file);
+    }
+
+    #[test]
+    fn test_scopes_and_scope_check() {
+        assert_eq!(
+            GDRIVE_SCOPES,
+            &["https://www.googleapis.com/auth/drive.file", "openid", "email"]
+        );
+        assert!(scope_grants_drive_file(Some(
+            "openid email https://www.googleapis.com/auth/drive.file"
+        )));
+        assert!(!scope_grants_drive_file(Some("openid email")));
+        assert!(!scope_grants_drive_file(Some("https://www.googleapis.com/auth/drive.file.extra")));
+        assert!(!scope_grants_drive_file(None));
     }
 }

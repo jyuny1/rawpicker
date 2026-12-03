@@ -9,7 +9,7 @@ pub mod dcp_library;
 pub mod focus;
 pub mod focus_gpu;
 pub mod focus_synth;
-pub mod gphotos;
+pub mod gdrive;
 pub mod meta;
 pub mod nef_writer;
 pub mod pureraw;

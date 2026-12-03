@@ -1,4 +1,4 @@
-//! Google Photos backup support (OAuth, REST API client, JSONL ledger, and backup planner).
+//! Google Drive backup support (OAuth, Drive v3 REST client, and backup planner).
 
 pub mod api;
 pub mod ledger;
@@ -6,16 +6,14 @@ pub mod oauth;
 pub mod plan;
 pub mod worker;
 
-pub use api::{
-    AlbumInfo, ApiError, BatchCreateItemResult, GPhotosClient, NewUploadItem,
-    DAILY_QUOTA_REQUESTS, MAX_ALBUM_ITEMS, MAX_BATCH_CREATE_ITEMS,
-};
+pub use api::{ApiError, GDriveClient, RemoteFile, StorageQuota};
 pub use ledger::{Ledger, LedgerEntry, LoadReport, RecordState};
 pub use oauth::{
     account_status_from_paths, client_secret_path, delete_token, ensure_valid_token,
     load_client_config, load_saved_account_status, load_token, parse_id_token_claims,
     pkce_s256_challenge, refresh_access_token, run_installed_app_oauth, save_token, token_path,
-    AccountStatus, IdTokenClaims, InstalledClientConfig, StoredToken, GPHOTOS_SCOPES,
+    scope_grants_drive_file, AccountStatus, IdTokenClaims, InstalledClientConfig, StoredToken,
+    DRIVE_FILE_SCOPE, GDRIVE_SCOPES,
 };
 pub use plan::{
     build_backup_plan, filter_files_by_scope, BackupPlan, BackupPlanRequest, BackupScope,
@@ -23,7 +21,7 @@ pub use plan::{
 };
 pub use worker::{
     execute_backup_plan, import_client_secret_file, BackupRunSummary, GPhotosWorkerEvent,
-};
+}; // TODO(section C): rename to GDriveWorkerEvent.
 
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -32,13 +30,13 @@ use std::path::{Path, PathBuf};
 
 const SHA256_BUF_SIZE: usize = 1024 * 1024;
 
-/// Returns the external application data directory for Google Photos config, tokens, and ledger.
+/// Returns the external application data directory for Google Drive config, tokens, and caches.
 ///
 /// Never points inside photo folders.
-pub fn gphotos_data_dir() -> Result<PathBuf, String> {
+pub fn gdrive_data_dir() -> Result<PathBuf, String> {
     let base = crate::triage::data_base_dir()
         .ok_or_else(|| "Unable to determine application data directory".to_string())?;
-    Ok(base.join("rawpicker").join("gphotos"))
+    Ok(base.join("rawpicker").join("gdrive"))
 }
 
 /// Computes the streaming SHA-256 digest (lowercase 64-char hex) and byte length of `path`.
@@ -89,7 +87,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!(
-            "rawpicker_gphotos_mod_{name}_{}_{}.bin",
+            "rawpicker_gdrive_mod_{name}_{}_{}.bin",
             std::process::id(),
             nanos
         ))
