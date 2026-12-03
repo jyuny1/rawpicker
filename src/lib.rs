@@ -6,6 +6,7 @@ pub mod color;
 pub mod cube_lut;
 pub mod dcp;
 pub mod dcp_library;
+pub mod export_jpg;
 pub mod focus;
 pub mod focus_gpu;
 pub mod focus_synth;

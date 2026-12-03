@@ -12,9 +12,11 @@
 //! bit-exact verified in memory before writing.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+use sha2::{Digest, Sha256};
 
 use crate::black_level_fix::{self, BlackLevelFixResult};
 
@@ -1197,6 +1199,81 @@ pub fn export_fixed_nef_file(
     black_level: u16,
     force_export_if_clean: bool,
 ) -> Result<NefExportReport, String> {
+    export_fixed_nef_file_inner(src_path, out_path, black_level, force_export_if_clean, false)
+        .map(|(report, _)| report)
+}
+
+/// Compute the SHA-256 digest of a file using a streaming buffered reader.
+pub fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
+    let file = File::open(path)
+        .map_err(|e| format!("Failed to open '{}' for hashing: {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read '{}' for hashing: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Read `path` back from disk and check that its SHA-256 equals `expected`.
+pub fn verify_written_nef_sha256(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
+    let actual = sha256_file(path)?;
+    if &actual != expected {
+        return Err(format!(
+            "SHA-256 mismatch for '{}': expected {}, read back {}",
+            path.display(),
+            hex_lower(expected),
+            hex_lower(&actual)
+        ));
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Like [`export_fixed_nef_file`], optionally verifying the written file.
+///
+/// The fourth argument is forwarded unchanged to `export_fixed_nef_file` as
+/// `force_export_if_clean`. The output file is always created or truncated.
+///
+/// When `verify_checksum` is true and a file was written, the SHA-256 of the
+/// in-memory output bytes is compared with the SHA-256 read back from disk.
+/// A mismatch returns `Err`. On success the digest is returned in `Some`.
+pub fn export_fixed_nef_file_verified(
+    src_path: &Path,
+    out_path: &Path,
+    black_level: u16,
+    overwrite: bool,
+    verify_checksum: bool,
+) -> Result<(NefExportReport, Option<[u8; 32]>), String> {
+    let (report, expected) =
+        export_fixed_nef_file_inner(src_path, out_path, black_level, overwrite, verify_checksum)?;
+    if let Some(expected) = expected.as_ref() {
+        verify_written_nef_sha256(out_path, expected)?;
+    }
+    Ok((report, expected))
+}
+
+fn export_fixed_nef_file_inner(
+    src_path: &Path,
+    out_path: &Path,
+    black_level: u16,
+    force_export_if_clean: bool,
+    hash_output: bool,
+) -> Result<(NefExportReport, Option<[u8; 32]>), String> {
     let t0 = Instant::now();
 
     if paths_refer_to_same_file(src_path, out_path) {
@@ -1209,7 +1286,11 @@ pub fn export_fixed_nef_file(
     let (maybe_out, fix_result, orig_strip_bytes, new_strip_bytes) =
         build_fixed_nef_bytes(&orig_nef_bytes, black_level, force_export_if_clean)?;
 
+    let mut out_digest: Option<[u8; 32]> = None;
     let (written, out_file_bytes) = if let Some(out_bytes) = maybe_out {
+        if hash_output {
+            out_digest = Some(Sha256::digest(&out_bytes).into());
+        }
         let mut file = File::create(out_path)
             .map_err(|e| format!("Failed to create '{}': {e}", out_path.display()))?;
         file.write_all(&out_bytes)
@@ -1221,7 +1302,7 @@ pub fn export_fixed_nef_file(
         (false, 0)
     };
 
-    Ok(NefExportReport {
+    let report = NefExportReport {
         written,
         out_path: out_path.to_path_buf(),
         fix_result,
@@ -1229,7 +1310,8 @@ pub fn export_fixed_nef_file(
         new_strip_bytes,
         out_file_bytes,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+    };
+    Ok((report, out_digest))
 }
 
 #[cfg(test)]
@@ -1644,6 +1726,120 @@ mod tests {
             err.contains("unsupported BitsPerSample 10"),
             "unexpected error: {err}"
         );
+    }
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rawpicker_nef_writer_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sha256_file_matches_known_vectors() {
+        let dir = unique_tmp_dir("sha_vectors");
+        let empty = dir.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            hex_lower(&sha256_file(&empty).unwrap()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let abc = dir.join("abc.bin");
+        fs::write(&abc, b"abc").unwrap();
+        assert_eq!(
+            hex_lower(&sha256_file(&abc).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Larger than the internal read buffer to exercise streaming.
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let big_path = dir.join("big.bin");
+        fs::write(&big_path, &big).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&big).into();
+        assert_eq!(sha256_file(&big_path).unwrap(), expected);
+        assert!(sha256_file(&dir.join("missing.bin")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_written_nef_sha256_detects_corruption() {
+        let dir = unique_tmp_dir("sha_verify");
+        let p = dir.join("f.bin");
+        fs::write(&p, b"hello world").unwrap();
+        let good: [u8; 32] = Sha256::digest(b"hello world").into();
+        verify_written_nef_sha256(&p, &good).unwrap();
+        fs::write(&p, b"hello worl").unwrap();
+        let err = verify_written_nef_sha256(&p, &good).unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_fixed_nef_file_verified_checks_written_bytes() {
+        let width = 32usize;
+        let height = 32usize;
+        let initial_predictors = [[1008, 1008], [1008, 1008]];
+        // Values stay far above the black-level notch window, so no fix applies.
+        let mut pixels = vec![0u16; width * height];
+        for (i, px) in pixels.iter_mut().enumerate() {
+            *px = 2000 + (i as u16 % 13);
+        }
+        let (nef_bytes, _) = build_synthetic_lossless_nef(
+            width,
+            height,
+            14,
+            COMPRESSION_NIKON_LOSSLESS,
+            5,
+            initial_predictors,
+            &pixels,
+            0,
+        );
+        let dir = unique_tmp_dir("verified_export");
+        let src = dir.join("src.nef");
+        fs::write(&src, &nef_bytes).unwrap();
+
+        // Forced export, no verification => no digest.
+        let out_a = dir.join("a.nef");
+        let (rep_a, digest_a) =
+            export_fixed_nef_file_verified(&src, &out_a, BLACK_LEVEL_DEFAULT, true, false).unwrap();
+        assert!(rep_a.written);
+        assert!(digest_a.is_none());
+
+        // Forced export with verification => digest equals on-disk hash.
+        let out_b = dir.join("b.nef");
+        let (rep_b, digest_b) =
+            export_fixed_nef_file_verified(&src, &out_b, BLACK_LEVEL_DEFAULT, true, true).unwrap();
+        assert!(rep_b.written);
+        let digest_b = digest_b.expect("digest expected when verifying");
+        assert_eq!(digest_b, sha256_file(&out_b).unwrap());
+        assert_eq!(fs::read(&out_b).unwrap(), fs::read(&out_a).unwrap());
+        assert_eq!(rep_b.out_file_bytes as u64, fs::metadata(&out_b).unwrap().len());
+        verify_written_nef_sha256(&out_b, &digest_b).unwrap();
+
+        // Truncating the output must now fail verification.
+        let mut truncated = fs::read(&out_b).unwrap();
+        truncated.truncate(truncated.len() - 1);
+        fs::write(&out_b, &truncated).unwrap();
+        assert!(verify_written_nef_sha256(&out_b, &digest_b).is_err());
+
+        // Clean file, not forced => nothing written, no digest.
+        let out_c = dir.join("c.nef");
+        let (rep_c, digest_c) =
+            export_fixed_nef_file_verified(&src, &out_c, BLACK_LEVEL_DEFAULT, false, true).unwrap();
+        assert!(!rep_c.written);
+        assert!(digest_c.is_none());
+        assert!(!out_c.exists());
+
+        // Same-path refusal is preserved.
+        assert!(
+            export_fixed_nef_file_verified(&src, &src, BLACK_LEVEL_DEFAULT, true, true).is_err()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
