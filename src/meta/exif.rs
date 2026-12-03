@@ -6,7 +6,9 @@ use crate::meta::model::{AfPrecision, AfRegion, AfRegionRole};
 use crate::meta::nikon::af_grids::{grid_for_model, point51_label, point51_rect};
 use crate::meta::nikon::afinfo2::NikonAfRaw;
 use crate::meta::nikon::{parse_nikon_makernote, FocusMode, FocusResult, NikonExifSummary};
-use crate::meta::tiff::{TiffReader, TAG_EXIF_IFD, TAG_ORIENTATION};
+use crate::meta::quirks::{vendor_from_make, Vendor};
+use crate::meta::sony::parse_sony_makernote;
+use crate::meta::tiff::{IfdEntry, TiffReader, TAG_EXIF_IFD, TAG_ORIENTATION};
 
 pub(crate) const TAG_MAKE: u16 = 0x010F;
 pub(crate) const TAG_MODEL: u16 = 0x0110;
@@ -19,6 +21,7 @@ pub(crate) const TAG_CREATE_DATE: u16 = 0x9004;
 pub(crate) const TAG_FOCAL_LENGTH: u16 = 0x920A;
 pub(crate) const TAG_MAKER_NOTE: u16 = 0x927C;
 pub(crate) const TAG_COLOR_SPACE: u16 = 0xA001;
+pub(crate) const TAG_FOCAL_LENGTH_35MM: u16 = 0xA405;
 pub(crate) const TAG_LENS_MODEL: u16 = 0xA434;
 
 /// Extracts `"YYYY-MM-DD"` from an EXIF ASCII date/time string (`"YYYY:MM:DD HH:MM:SS"` or `"YYYY:MM:DD"`),
@@ -56,26 +59,7 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
     let reader = TiffReader::parse(nef_bytes)?;
     let (ifd0_entries, _) = reader.read_ifd(reader.ifd0_offset)?;
 
-    let mut summary = NikonExifSummary {
-        camera_make: None,
-        camera_model: None,
-        focus_mode: FocusMode::Unknown(String::new()),
-        af_area_mode: None,
-        af_box: None,
-        af_regions: Vec::new(),
-        focus_result: FocusResult::Unknown(0xFF),
-        orientation: 1,
-        f_number: None,
-        exposure_time: None,
-        iso: None,
-        focal_length_mm: None,
-        lens_model: None,
-        color_space: ColorSpace::Srgb,
-        picture_control_name: None,
-        picture_control_base: None,
-        capture_date: None,
-        capture_datetime_raw: None,
-    };
+    let mut summary = NikonExifSummary::default();
 
     let mut exif_ifd_offset: Option<u32> = None;
     let mut raw_date_time: Option<String> = None;
@@ -117,12 +101,15 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
         }
     }
 
+    summary.vendor = vendor_from_make(summary.camera_make.as_deref().unwrap_or(""));
+
     let mut af_raw: Option<NikonAfRaw> = None;
 
     if let Some(exif_off) = exif_ifd_offset {
         let (exif_entries, _) = reader.read_ifd(exif_off)?;
         let mut mn_color_space: Option<ColorSpace> = None;
         let mut exif_color_space: Option<ColorSpace> = None;
+        let mut maker_note_entry: Option<&IfdEntry<'_>> = None;
 
         for entry in &exif_entries {
             match entry.tag {
@@ -164,6 +151,13 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                         }
                     }
                 }
+                TAG_FOCAL_LENGTH_35MM => {
+                    if let Some(val) = reader.entry_u32(entry) {
+                        if val > 0 {
+                            summary.focal_length_35mm = Some(val as f32);
+                        }
+                    }
+                }
                 TAG_LENS_MODEL => {
                     if let Some(model) = reader.entry_ascii(entry) {
                         if !model.is_empty() {
@@ -181,6 +175,15 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                     }
                 }
                 TAG_MAKER_NOTE => {
+                    maker_note_entry = Some(entry);
+                }
+                _ => {}
+            }
+        }
+
+        match summary.vendor {
+            Vendor::Nikon => {
+                if let Some(entry) = maker_note_entry {
                     if let Some(mn_bytes) = reader.entry_bytes(entry) {
                         let (cs, raw) = parse_nikon_makernote(mn_bytes, &mut summary);
                         mn_color_space = cs;
@@ -189,7 +192,23 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                         }
                     }
                 }
-                _ => {}
+            }
+            Vendor::Sony => {
+                summary.focus_result = FocusResult::NotRecorded;
+                if let Some(entry) = maker_note_entry {
+                    let total_bytes = TiffReader::type_size(entry.field_type)
+                        .and_then(|s| (entry.count as usize).checked_mul(s));
+                    if total_bytes.is_some_and(|t| t > 4) {
+                        if let Some(maker_value_offset) =
+                            reader.endian.read_u32(entry.value_or_offset)
+                        {
+                            parse_sony_makernote(&reader, maker_value_offset, &mut summary);
+                        }
+                    }
+                }
+            }
+            Vendor::Other => {
+                summary.focus_result = FocusResult::NotRecorded;
             }
         }
 

@@ -9,6 +9,7 @@ pub use afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 use crate::color::ColorSpace;
 use crate::meta::frame::af_box_to_norm;
 use crate::meta::model::{AfPrecision, AfRegion, AfRegionRole};
+use crate::meta::quirks::Vendor;
 use crate::meta::tiff::TiffReader;
 use afinfo2::{parse_af_info2_v0100, parse_af_info2_v0400, NikonAfRaw};
 
@@ -45,6 +46,7 @@ pub struct AfBox {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NikonExifSummary {
+    pub vendor: Vendor,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub focus_mode: FocusMode,
@@ -57,12 +59,52 @@ pub struct NikonExifSummary {
     pub exposure_time: Option<(u32, u32)>,
     pub iso: Option<u32>,
     pub focal_length_mm: Option<f64>,
+    pub focal_length_35mm: Option<f32>,
     pub lens_model: Option<String>,
     pub color_space: ColorSpace,
     pub picture_control_name: Option<String>,
     pub picture_control_base: Option<String>,
+    pub creative_style: Option<String>,
+    pub af_tracking: Option<&'static str>,
+    pub focus_frame_dims: Option<(u32, u32)>,
+    pub sony_focus_position2: Option<u8>,
+    pub sony_f_number_2: Option<f32>,
+    pub focus_distance_m: Option<f32>,
     pub capture_date: Option<String>,
     pub capture_datetime_raw: Option<String>,
+}
+
+impl Default for NikonExifSummary {
+    fn default() -> Self {
+        Self {
+            vendor: Vendor::Other,
+            camera_make: None,
+            camera_model: None,
+            focus_mode: FocusMode::Unknown(String::new()),
+            af_area_mode: None,
+            af_box: None,
+            af_regions: Vec::new(),
+            focus_result: FocusResult::NotRecorded,
+            orientation: 1,
+            f_number: None,
+            exposure_time: None,
+            iso: None,
+            focal_length_mm: None,
+            focal_length_35mm: None,
+            lens_model: None,
+            color_space: ColorSpace::Srgb,
+            picture_control_name: None,
+            picture_control_base: None,
+            creative_style: None,
+            af_tracking: None,
+            focus_frame_dims: None,
+            sony_focus_position2: None,
+            sony_f_number_2: None,
+            focus_distance_m: None,
+            capture_date: None,
+            capture_datetime_raw: None,
+        }
+    }
 }
 
 fn parse_focus_mode_str(raw: &str) -> FocusMode {
@@ -432,26 +474,7 @@ mod tests {
             true,
             short_base,
         );
-        let mut summary = NikonExifSummary {
-            camera_make: None,
-            camera_model: None,
-            focus_mode: FocusMode::Unknown(String::new()),
-            af_area_mode: None,
-            af_box: None,
-            af_regions: Vec::new(),
-            focus_result: FocusResult::Unknown(0xFF),
-            orientation: 1,
-            f_number: None,
-            exposure_time: None,
-            iso: None,
-            focal_length_mm: None,
-            lens_model: None,
-            color_space: ColorSpace::Srgb,
-            picture_control_name: None,
-            picture_control_base: None,
-            capture_date: None,
-            capture_datetime_raw: None,
-        };
+        let mut summary = NikonExifSummary::default();
         parse_nikon_makernote(&mn_short, &mut summary);
         assert_eq!(summary.picture_control_name, None);
         assert_eq!(summary.picture_control_base, None);

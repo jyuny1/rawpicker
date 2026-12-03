@@ -35,14 +35,15 @@ use rawpicker::gdrive::{
     BackupRunSummary, BackupScope, GDriveClient, GDriveWorkerEvent,
 };
 use rawpicker::nef_writer::{self, NefExportReport};
+use rawpicker::optics::{self, Medium as OpticsMedium, SharpnessBand};
 use rawpicker::pureraw::{self, PureRawPreset};
 use rawpicker::triage::{
     load_folder_triage, save_folder_triage, FolderTriageState, TriageMark,
 };
 use rawpicker::viewer;
 use rawpicker::meta::{
-    self, frame as meta_frame, AfAreaMode, AfPrecision, AfRegion, AfRegionRole, FocusMode,
-    FocusResult, NikonExifSummary,
+    self, caps_for, frame as meta_frame, vendor_from_make, AfAreaMode, AfPrecision, AfRegion,
+    AfRegionRole, CameraCaps, FocusMode, FocusResult, NikonExifSummary, Vendor,
 };
 
 const CACHE_CAPACITY: usize = 8;
@@ -702,6 +703,7 @@ struct RawPickerApp {
     thumb_req_tx: mpsc::Sender<ThumbBatchRequest>,
     thumb_evt_rx: mpsc::Receiver<ThumbEvent>,
     header_tags: Vec<Option<HeaderRawTags>>,
+    file_caps: Vec<Option<CameraCaps>>,
     analyzed_badges: HashMap<PathBuf, PhotoBadge>,
 
     triage_state: FolderTriageState,
@@ -737,6 +739,7 @@ struct RawPickerApp {
     dcp_choice_by_model: HashMap<String, Option<PathBuf>>,
     dcp_list_cache: HashMap<(String, String), Vec<PathBuf>>,
     black_level_fix_enabled: bool,
+    optics_medium: OpticsMedium,
     display_color_space: ColorSpace,
     color_tex_seq: u64,
     show_af_box: bool,
@@ -829,6 +832,7 @@ impl RawPickerApp {
             thumb_req_tx,
             thumb_evt_rx,
             header_tags: Vec::new(),
+            file_caps: Vec::new(),
             analyzed_badges: HashMap::new(),
             triage_state: FolderTriageState::default(),
             triage_filter: TriageFilter::All,
@@ -859,6 +863,7 @@ impl RawPickerApp {
             dcp_choice_by_model: HashMap::new(),
             dcp_list_cache: HashMap::new(),
             black_level_fix_enabled: true,
+            optics_medium: OpticsMedium::Underwater,
             display_color_space: ColorSpace::Srgb,
             color_tex_seq: 0,
             show_af_box: true,
@@ -891,7 +896,7 @@ impl RawPickerApp {
             self.save_current_triage();
         }
         self.cancel_batch_analysis();
-        match scan_nef_files(&folder) {
+        match scan_raw_files(&folder) {
             Ok(files) => {
                 let restored_triage = load_folder_triage(&folder);
                 self.folder = Some(folder);
@@ -932,12 +937,14 @@ impl RawPickerApp {
                 self.thumb_sources = (0..self.files.len()).map(|_| None).collect();
                 self.thumb_dirty = vec![false; self.files.len()];
                 self.header_tags = vec![None; self.files.len()];
+                self.file_caps = vec![None; self.files.len()];
                 self.thumbs_done = 0;
 
                 if self.files.is_empty() {
                     self.selected_idx = None;
                     self.last_nav_at = Instant::now();
-                    self.status_error = Some("No .NEF files found in folder.".to_string());
+                    self.status_error =
+                        Some("No supported RAW (.NEF / .ARW) files found in folder.".to_string());
                     return;
                 }
 
@@ -1375,11 +1382,11 @@ impl RawPickerApp {
         }
         self.pureraw_export_to_app_confirmed = false;
 
-        if !self.fix_bl_before_pureraw {
+        if !(self.fix_bl_before_pureraw && self.any_picked_or_folder_has_bl_fix()) {
             match pureraw::launch_pureraw_batch(&exe, &preset, &picked) {
                 Ok(_) => {
                     self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
-                        "Sent {} picked NEFs to PureRAW 5 ({})",
+                        "Sent {} picked RAWs to PureRAW 5 ({})",
                         picked.len(),
                         preset.name
                     )));
@@ -1400,7 +1407,7 @@ impl RawPickerApp {
             move |final_paths, fixed_count, reused_count| {
                 pureraw::launch_pureraw_batch(&exe, &preset, final_paths).map(|_| {
                     format!(
-                        "Sent {total} NEFs to PureRAW 5 ({fixed_count} BL-fixed, {reused_count} original)"
+                        "Sent {total} RAWs to PureRAW 5 ({fixed_count} BL-fixed, {reused_count} original)"
                     )
                 })
             },
@@ -1419,11 +1426,11 @@ impl RawPickerApp {
             return;
         };
 
-        if !self.fix_bl_before_pureraw {
+        if !(self.fix_bl_before_pureraw && self.any_picked_or_folder_has_bl_fix()) {
             match pureraw::launch_pureraw_ui(&exe, &picked) {
                 Ok(_) => {
                     self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
-                        "Opened {} picked NEFs in PureRAW 5 UI",
+                        "Opened {} picked RAWs in PureRAW 5 UI",
                         picked.len()
                     )));
                 }
@@ -1442,7 +1449,7 @@ impl RawPickerApp {
             move |final_paths, fixed_count, reused_count| {
                 pureraw::launch_pureraw_ui(&exe, final_paths).map(|_| {
                     format!(
-                        "Opened {total} NEFs in PureRAW 5 UI ({fixed_count} BL-fixed, {reused_count} original)"
+                        "Opened {total} RAWs in PureRAW 5 UI ({fixed_count} BL-fixed, {reused_count} original)"
                     )
                 })
             },
@@ -1458,7 +1465,7 @@ impl RawPickerApp {
             return;
         }
         let mut dialog =
-            rfd::FileDialog::new().set_title("Choose destination folder for picked NEFs");
+            rfd::FileDialog::new().set_title("Choose destination folder for picked RAWs");
         if let Some(ref cur) = self.folder {
             dialog = dialog.set_directory(cur);
         }
@@ -1504,7 +1511,7 @@ impl RawPickerApp {
                 }
             }
             let _ = tx.send(PureRawActionEvent::Finished(Ok(format!(
-                "Copied {total} picked NEFs to {}",
+                "Copied {total} picked RAWs to {}",
                 dest_dir.display()
             ))));
             ctx_clone.request_repaint();
@@ -1967,6 +1974,54 @@ impl RawPickerApp {
         }
     }
 
+    fn record_exif_caps(&mut self, idx: usize, exif: &NikonExifSummary) {
+        if idx < self.file_caps.len() && self.file_caps[idx].is_none() {
+            let caps = caps_for(
+                exif.camera_make.as_deref().unwrap_or(""),
+                exif.camera_model.as_deref().unwrap_or(""),
+            );
+            self.file_caps[idx] = Some(caps);
+        }
+    }
+
+    fn folder_has_bl_fix_camera(&self) -> bool {
+        self.file_caps
+            .iter()
+            .flatten()
+            .any(|c| c.black_level_notch_fix)
+    }
+
+    fn current_caps(&self) -> Option<CameraCaps> {
+        if let Some(photo) = self.current_photo() {
+            return Some(caps_for(
+                photo.exif.camera_make.as_deref().unwrap_or(""),
+                photo.exif.camera_model.as_deref().unwrap_or(""),
+            ));
+        }
+        self.selected_idx
+            .and_then(|i| self.file_caps.get(i).copied().flatten())
+    }
+
+    fn any_picked_or_folder_has_bl_fix(&self) -> bool {
+        let mut any_picked = false;
+        let mut any_picked_known = false;
+        for (i, path) in self.files.iter().enumerate() {
+            if self.mark_for_path(path) == TriageMark::Picked {
+                any_picked = true;
+                if let Some(Some(caps)) = self.file_caps.get(i) {
+                    any_picked_known = true;
+                    if caps.black_level_notch_fix {
+                        return true;
+                    }
+                }
+            }
+        }
+        if any_picked && any_picked_known {
+            return false;
+        }
+        self.folder_has_bl_fix_camera()
+    }
+
     fn drain_thumb_events(&mut self, ctx: &egui::Context) {
         while let Ok(evt) = self.thumb_evt_rx.try_recv() {
             match evt {
@@ -1988,6 +2043,7 @@ impl RawPickerApp {
                         if index < self.header_tags.len() {
                             self.header_tags[index] = Some(header_tags_from_exif(ex));
                         }
+                        self.record_exif_caps(index, ex);
                     }
                 }
             }
@@ -2054,7 +2110,14 @@ impl RawPickerApp {
         }
         self.upload_dirty_thumbs(ctx);
         if self.display_source == DisplaySource::GpuRaw {
-            self.request_redevelop_raw();
+            let needs_jpeg_fallback = self
+                .current_photo()
+                .is_some_and(|p| p.analysis.is_none() && p.analysis_error.is_some());
+            if needs_jpeg_fallback {
+                self.request_load_embedded_jpeg();
+            } else {
+                self.request_redevelop_raw();
+            }
         } else if self.view_mode == ViewMode::Single {
             self.request_load_embedded_jpeg();
         }
@@ -2077,6 +2140,7 @@ impl RawPickerApp {
                         if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
                             self.header_tags[idx] = Some(header_tags_from_exif(&payload.exif));
                         }
+                        self.record_exif_caps(idx, &payload.exif);
                     }
 
                     let seq = self.color_tex_seq;
@@ -2456,6 +2520,7 @@ impl RawPickerApp {
                             if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
                                 self.header_tags[idx] = Some(header_tags_from_exif(&exif));
                             }
+                            self.record_exif_caps(idx, &exif);
                         }
                     }
                 }
@@ -2484,6 +2549,7 @@ impl RawPickerApp {
             if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
                 self.header_tags[idx] = Some(header_tags_from_exif(&payload.exif));
             }
+            self.record_exif_caps(idx, &payload.exif);
         }
 
         let seq = self.color_tex_seq;
@@ -3580,13 +3646,20 @@ impl eframe::App for RawPickerApp {
                     self.on_display_color_space_changed(ctx);
                 }
 
-                ui.separator();
-                if ui
-                    .checkbox(&mut self.black_level_fix_enabled, "BL fix")
-                    .on_hover_text("Nikon Z 8 / Z 9 black-level -1 LSB notch fix")
-                    .changed()
-                {
-                    self.on_black_level_fix_toggled();
+                let show_bl_toolbar = if in_single {
+                    self.current_caps().is_some_and(|c| c.black_level_notch_fix)
+                } else {
+                    self.folder_has_bl_fix_camera()
+                };
+                if show_bl_toolbar {
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.black_level_fix_enabled, "BL fix")
+                        .on_hover_text("Nikon Z 8 / Z 9 black-level -1 LSB notch fix")
+                        .changed()
+                    {
+                        self.on_black_level_fix_toggled();
+                    }
                 }
 
                 if in_single {
@@ -3682,26 +3755,31 @@ impl eframe::App for RawPickerApp {
                                 }
                             }
                         }
-                        ui.label("LUT:");
-                        let prev_lut = self.raw_use_cube_lut;
-                        let lut_label = if self.raw_use_cube_lut {
-                            "Auto (NX)"
-                        } else {
-                            "Off"
-                        };
-                        egui::ComboBox::from_id_salt("raw_lut_mode")
-                            .width(96.0)
-                            .selected_text(lut_label)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.raw_use_cube_lut,
-                                    true,
-                                    "Auto (NX)",
-                                );
-                                ui.selectable_value(&mut self.raw_use_cube_lut, false, "Off");
-                            });
-                        if self.raw_use_cube_lut != prev_lut {
-                            redevelop = true;
+                        let show_lut_combo = self
+                            .current_caps()
+                            .is_none_or(|c| c.picture_control_lut);
+                        if show_lut_combo {
+                            ui.label("LUT:");
+                            let prev_lut = self.raw_use_cube_lut;
+                            let lut_label = if self.raw_use_cube_lut {
+                                "Auto (NX)"
+                            } else {
+                                "Off"
+                            };
+                            egui::ComboBox::from_id_salt("raw_lut_mode")
+                                .width(96.0)
+                                .selected_text(lut_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.raw_use_cube_lut,
+                                        true,
+                                        "Auto (NX)",
+                                    );
+                                    ui.selectable_value(&mut self.raw_use_cube_lut, false, "Off");
+                                });
+                            if self.raw_use_cube_lut != prev_lut {
+                                redevelop = true;
+                            }
                         }
                         ui.label("EV:");
                         let ev_resp = ui.add(
@@ -3787,7 +3865,7 @@ impl RawPickerApp {
     fn render_filmstrip(&mut self, ui: &mut egui::Ui) {
         if self.files.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.weak("No NEF files loaded");
+                ui.weak("No RAW files loaded");
             });
             return;
         }
@@ -3904,10 +3982,12 @@ impl RawPickerApp {
             if self.pureraw_preset_idx != prev_preset_idx {
                 self.pureraw_export_to_app_confirmed = false;
             }
-            ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
-                .on_hover_text(
-                    "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
-                );
+            if self.any_picked_or_folder_has_bl_fix() {
+                ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
+                    .on_hover_text(
+                        "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
+                    );
+            }
 
             let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
             let smart_blocked = batch_supported
@@ -3972,7 +4052,7 @@ impl RawPickerApp {
                 if ui
                     .add_enabled(
                         picked_count > 0 && !self.pureraw_action_in_progress,
-                        egui::Button::new(format!("Copy Picked NEFs... ({picked_count})")),
+                        egui::Button::new(format!("Copy Picked RAWs... ({picked_count})")),
                     )
                     .clicked()
                 {
@@ -4011,10 +4091,12 @@ impl RawPickerApp {
                     self.pureraw_export_to_app_confirmed = false;
                 }
 
-                ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
-                    .on_hover_text(
-                        "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
-                    );
+                if self.any_picked_or_folder_has_bl_fix() {
+                    ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
+                        .on_hover_text(
+                            "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
+                        );
+                }
 
                 let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
                 let smart_blocked = batch_supported
@@ -4076,7 +4158,7 @@ impl RawPickerApp {
                 if ui
                     .add_enabled(
                         picked_count > 0 && !self.pureraw_action_in_progress,
-                        egui::Button::new(format!("Copy Picked NEFs... ({picked_count})")),
+                        egui::Button::new(format!("Copy Picked RAWs... ({picked_count})")),
                     )
                     .clicked()
                 {
@@ -4132,9 +4214,9 @@ impl RawPickerApp {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space((viewport_rect.height() * 0.35).max(20.0));
-                    ui.heading("rawpicker - Nikon Z8 Focus Culling");
+                    ui.heading("rawpicker - RAW Focus Culling");
                     ui.add_space(8.0);
-                    ui.weak("Open a folder of .NEF files or pass a path as CLI argument 1.");
+                    ui.weak("Open a folder of RAW (.NEF / .ARW) files or pass a path as CLI argument 1.");
                     ui.add_space(12.0);
                     if ui.button("Open Folder...").clicked() {
                         self.open_folder_dialog();
@@ -4311,6 +4393,7 @@ impl RawPickerApp {
     }
 
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
+        let mut next_medium = self.optics_medium;
         let Some(photo) = self.current_photo() else {
             ui.add_space(16.0);
             ui.heading("Inspector");
@@ -4318,13 +4401,29 @@ impl RawPickerApp {
             if self.loading_preview {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Loading NEF preview...");
+                    ui.label("Loading RAW preview...");
                 });
             } else {
-                ui.weak("Open a folder or pass a NEF path on the command line.");
+                ui.weak("Open a folder or pass a RAW path on the command line.");
             }
             return;
         };
+
+        let photo_caps = caps_for(
+            photo.exif.camera_make.as_deref().unwrap_or(""),
+            photo.exif.camera_model.as_deref().unwrap_or(""),
+        );
+        let sensor_image_w = photo
+            .analysis
+            .as_ref()
+            .map(|a| a.crop_rect.2)
+            .or_else(|| photo.exif.focus_frame_dims.map(|(fw, _)| fw as usize))
+            .unwrap_or(photo.orig_w);
+        let optics_report = optics::analyze_optics_from_exif(
+            &photo.exif,
+            sensor_image_w,
+            next_medium,
+        );
 
         let filename = photo
             .path
@@ -4350,7 +4449,11 @@ impl RawPickerApp {
         ui.small(color_line);
 
         let view_line = match self.display_source {
-            DisplaySource::EmbeddedJpeg => "View: Embedded JPEG (Picture Control)".to_string(),
+            DisplaySource::EmbeddedJpeg => match photo_caps.vendor {
+                Vendor::Nikon => "View: Embedded JPEG (Picture Control)".to_string(),
+                Vendor::Sony => "View: Embedded JPEG (Creative Style)".to_string(),
+                Vendor::Other => "View: Embedded JPEG".to_string(),
+            },
             DisplaySource::GpuRaw => match photo.raw_preview {
                 Some(ref rp) => {
                     let mode_tag = match rp.active_color_mode {
@@ -4367,7 +4470,13 @@ impl RawPickerApp {
                     )
                 }
                 None => {
-                    if photo.analysis_error.is_some() {
+                    if photo
+                        .analysis_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("showing embedded JPEG"))
+                    {
+                        "View: Embedded JPEG (RAW fallback)".to_string()
+                    } else if photo.analysis_error.is_some() {
                         "View: GPU 14-bit RAW (unavailable)".to_string()
                     } else {
                         "View: GPU 14-bit RAW (developing...)".to_string()
@@ -4426,15 +4535,14 @@ impl RawPickerApp {
                             format!("Profile: Linear Matrix ({err})")
                         }
                     } else if let Some(ref dcp_name) = photo.dcp_profile_name {
-                        match photo
-                            .exif
-                            .picture_control_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            Some(pc_name) if !pc_name.eq_ignore_ascii_case(dcp_name) => {
-                                format!("Profile: {dcp_name} (DCP · {pc_name})")
+                        let look_tag = if photo_caps.vendor == Vendor::Sony {
+                            photo.exif.creative_style.as_deref()
+                        } else {
+                            photo.exif.picture_control_name.as_deref()
+                        };
+                        match look_tag.map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(look) if !look.eq_ignore_ascii_case(dcp_name) => {
+                                format!("Profile: {dcp_name} (DCP · {look})")
                             }
                             _ => format!("Profile: {dcp_name} (DCP)"),
                         }
@@ -4483,10 +4591,131 @@ impl RawPickerApp {
                 ui.strong("EXIF");
                 ui.add_space(4.0);
                 ui.label(format_exif_line(&photo.exif));
+                if let Some(ref opt) = optics_report {
+                    let mut summary_parts = vec![format!(
+                        "N_eff f/{:.1} ({})",
+                        opt.effective_f_number,
+                        opt.effective_source.short_tag()
+                    )];
+                    if let Some(m) = opt.magnification {
+                        summary_parts.push(format!("m\u{2248}{m:.2}"));
+                    } else if opt.is_infinity {
+                        summary_parts.push("\u{221e}".to_string());
+                    }
+                    if let Some(apx) = opt.airy_disk_px {
+                        summary_parts.push(format!("Airy {apx:.1} px"));
+                    }
+                    if let Some(band) = opt.sharpness_100pct {
+                        summary_parts.push(format!("100%: {}", band.label()));
+                    }
+                    let line = summary_parts.join(" \u{00b7} ");
+                    let col = opt
+                        .sharpness_100pct
+                        .map(sharpness_band_color)
+                        .unwrap_or_else(|| sharpness_band_color(opt.sharpness_4k));
+                    ui.small(egui::RichText::new(line).color(col));
+
+                    egui::CollapsingHeader::new("Optics & Diffraction")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak("Medium:");
+                                if ui
+                                    .selectable_label(
+                                        next_medium == OpticsMedium::Underwater,
+                                        "Underwater (n=1.333)",
+                                    )
+                                    .clicked()
+                                {
+                                    next_medium = OpticsMedium::Underwater;
+                                }
+                                if ui
+                                    .selectable_label(next_medium == OpticsMedium::Air, "Air")
+                                    .clicked()
+                                {
+                                    next_medium = OpticsMedium::Air;
+                                }
+                            });
+
+                            let mut info_parts = Vec::new();
+                            if let Some(pitch) = opt.pixel_pitch_um {
+                                info_parts.push(format!("p \u{2248} {pitch:.2} \u{00b5}m"));
+                            }
+                            if let Some(nom) = opt.nominal_f_number {
+                                if (nom - opt.effective_f_number).abs() > 0.05 {
+                                    info_parts.push(format!("N f/{nom:.1}"));
+                                }
+                            }
+                            if opt.is_infinity {
+                                info_parts.push("FocusDist \u{221e}".to_string());
+                            } else if let Some(dist) = opt.focus_distance_m {
+                                info_parts.push(format!("FocusDist \u{2248} {dist:.2} m"));
+                            }
+                            if !info_parts.is_empty() {
+                                ui.small(info_parts.join(" \u{00b7} "));
+                            }
+
+                            if let Some(dof) = opt.shot_balanced_dof_mm {
+                                ui.small(format!(
+                                    "Balanced DoF at f/{:.1}: {dof:.2} mm",
+                                    opt.effective_f_number
+                                ));
+                            }
+
+                            if !opt.dof_tiers.is_empty() {
+                                for tier in &opt.dof_tiers {
+                                    ui.small(format!(
+                                        "DoF {:.1} mm \u{2192} f/{:.1} ({:+.1} EV)",
+                                        tier.dof_mm,
+                                        tier.optimal_n_eff,
+                                        tier.stop_delta_from_shot
+                                    ));
+                                }
+                            }
+
+                            if let Some(th) = opt.body_thresholds {
+                                ui.small(format!(
+                                    "100% Onset f/{:.1} / Slight f/{:.1} / Soft f/{:.1}",
+                                    th.onset_n_eff, th.slight_n_eff, th.soft_n_eff
+                                ));
+                            }
+
+                            ui.small(format!(
+                                "4K: {} \u{00b7} Phone/IG: {}",
+                                opt.sharpness_4k.label(),
+                                opt.sharpness_phone.label()
+                            ));
+                        });
+                }
                 if let Some(ref lens) = photo.exif.lens_model {
                     ui.weak(lens);
                 } else {
                     ui.weak("Lens: Unknown");
+                }
+                if photo_caps.vendor == Vendor::Nikon {
+                    let pc = photo
+                        .exif
+                        .picture_control_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            photo
+                                .exif
+                                .picture_control_base
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(pc_name) = pc {
+                        ui.small(format!("Picture Control: {pc_name}"));
+                    }
+                } else if photo_caps.vendor == Vendor::Sony {
+                    if let Some(ref cs) = photo.exif.creative_style {
+                        if !cs.trim().is_empty() {
+                            ui.small(format!("Creative Style: {}", cs.trim()));
+                        }
+                    }
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -4500,37 +4729,41 @@ impl RawPickerApp {
                         );
                     } else {
                         let mode_str = format_focus_mode(&photo.exif);
-                        draw_pill(
-                            ui,
-                            &mode_str,
-                            egui::Color32::from_rgb(22, 42, 48),
-                            egui::Color32::from_rgb(140, 220, 235),
-                        );
+                        if !mode_str.is_empty() {
+                            draw_pill(
+                                ui,
+                                &mode_str,
+                                egui::Color32::from_rgb(22, 42, 48),
+                                egui::Color32::from_rgb(140, 220, 235),
+                            );
+                        }
                     }
 
-                    let (res_label, res_bg, res_fg) = match photo.exif.focus_result {
-                        FocusResult::Focus => (
-                            "Cam: Focus",
-                            egui::Color32::from_rgb(12, 48, 32),
-                            egui::Color32::from_rgb(0, 230, 140),
-                        ),
-                        FocusResult::OutOfFocus => (
-                            "Cam: OOF",
-                            egui::Color32::from_rgb(55, 22, 16),
-                            egui::Color32::from_rgb(255, 95, 60),
-                        ),
-                        FocusResult::NotRecorded => (
-                            "Cam: n/a",
-                            egui::Color32::from_gray(42),
-                            egui::Color32::from_gray(175),
-                        ),
-                        FocusResult::Unknown(_) => (
-                            "Cam: Unknown",
-                            egui::Color32::from_rgb(48, 42, 14),
-                            egui::Color32::from_rgb(255, 220, 60),
-                        ),
-                    };
-                    draw_pill(ui, res_label, res_bg, res_fg);
+                    if photo_caps.has_camera_focus_result {
+                        let (res_label, res_bg, res_fg) = match photo.exif.focus_result {
+                            FocusResult::Focus => (
+                                "Cam: Focus",
+                                egui::Color32::from_rgb(12, 48, 32),
+                                egui::Color32::from_rgb(0, 230, 140),
+                            ),
+                            FocusResult::OutOfFocus => (
+                                "Cam: OOF",
+                                egui::Color32::from_rgb(55, 22, 16),
+                                egui::Color32::from_rgb(255, 95, 60),
+                            ),
+                            FocusResult::NotRecorded => (
+                                "Cam: n/a",
+                                egui::Color32::from_gray(42),
+                                egui::Color32::from_gray(175),
+                            ),
+                            FocusResult::Unknown(_) => (
+                                "Cam: Unknown",
+                                egui::Color32::from_rgb(48, 42, 14),
+                                egui::Color32::from_rgb(255, 220, 60),
+                            ),
+                        };
+                        draw_pill(ui, res_label, res_bg, res_fg);
+                    }
                 });
             });
 
@@ -4613,10 +4846,17 @@ impl RawPickerApp {
                 if let Some(ref metrics) = photo.analysis {
                     render_metrics_grid(ui, metrics, photo.preview_ms);
                 } else if let Some(ref err) = photo.analysis_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 110, 90),
-                        format!("Analysis error: {err}"),
-                    );
+                    if err.contains("showing embedded JPEG") {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(245, 185, 65),
+                            err,
+                        );
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 110, 90),
+                            format!("Analysis error: {err}"),
+                        );
+                    }
                     ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
                 } else {
                     ui.horizontal(|ui| {
@@ -4627,9 +4867,8 @@ impl RawPickerApp {
                 }
             });
 
-        ui.add_space(10.0);
-
-        // Black Level Fix & Export card
+        // Black Level Fix & Export card (Nikon Z8/Z9 lossless NEF writer only)
+        let mut export_clicked = false;
         let export_src_path = photo.path.clone();
         let export_black_level = photo
             .analysis
@@ -4637,48 +4876,53 @@ impl RawPickerApp {
             .map(|a| a.black_level)
             .unwrap_or(black_level_fix::BLACK_LEVEL_DEFAULT);
 
-        let mut export_clicked = false;
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.strong("Black Level Fix");
-                ui.add_space(4.0);
+        if photo_caps.lossless_nef_writer {
+            ui.add_space(10.0);
 
-                if let Some(ref metrics) = photo.analysis {
-                    render_black_level_fix_status(ui, metrics);
-                } else if !self.black_level_fix_enabled {
-                    ui.colored_label(egui::Color32::from_gray(145), "Black level fix: off");
-                } else {
-                    ui.colored_label(egui::Color32::from_gray(145), "Black level fix: pending");
-                }
-
-                ui.add_space(6.0);
-                export_clicked = ui
-                    .add_enabled(
-                        !self.export_in_progress,
-                        egui::Button::new("Export Fixed NEF..."),
-                    )
-                    .clicked();
-
-                if let Some(ref status) = self.export_status {
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.strong("Black Level Fix");
                     ui.add_space(4.0);
-                    match status {
-                        ExportStatus::Running => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Exporting fixed NEF...");
-                            });
-                        }
-                        ExportStatus::Success(msg) => {
-                            ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
-                        }
-                        ExportStatus::Error(err) => {
-                            ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
+
+                    if let Some(ref metrics) = photo.analysis {
+                        render_black_level_fix_status(ui, metrics);
+                    } else if !self.black_level_fix_enabled {
+                        ui.colored_label(egui::Color32::from_gray(145), "Black level fix: off");
+                    } else {
+                        ui.colored_label(egui::Color32::from_gray(145), "Black level fix: pending");
+                    }
+
+                    ui.add_space(6.0);
+                    export_clicked = ui
+                        .add_enabled(
+                            !self.export_in_progress,
+                            egui::Button::new("Export Fixed NEF..."),
+                        )
+                        .clicked();
+
+                    if let Some(ref status) = self.export_status {
+                        ui.add_space(4.0);
+                        match status {
+                            ExportStatus::Running => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Exporting fixed NEF...");
+                                });
+                            }
+                            ExportStatus::Success(msg) => {
+                                ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
+                            }
+                            ExportStatus::Error(err) => {
+                                ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
+                            }
                         }
                     }
-                }
-            });
+                });
+        }
+
+        self.optics_medium = next_medium;
 
         if export_clicked {
             self.start_export_dialog(ui.ctx(), &export_src_path, export_black_level);
@@ -4762,9 +5006,9 @@ impl RawPickerApp {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space((viewport_rect.height() * 0.35).max(20.0));
-                    ui.heading("rawpicker - Nikon Z8 Focus Culling");
+                    ui.heading("rawpicker - RAW Focus Culling");
                     ui.add_space(8.0);
-                    ui.weak("Open a folder of .NEF files or pass a path as CLI argument 1.");
+                    ui.weak("Open a folder of RAW (.NEF / .ARW) files or pass a path as CLI argument 1.");
                     ui.add_space(12.0);
                     if ui.button("Open Folder...").clicked() {
                         self.open_folder_dialog();
@@ -5463,6 +5707,17 @@ fn focus_result_color(result: FocusResult) -> egui::Color32 {
     }
 }
 
+fn sharpness_band_color(band: SharpnessBand) -> egui::Color32 {
+    match band {
+        SharpnessBand::Clear => egui::Color32::from_rgb(0, 230, 140),
+        SharpnessBand::SlightSoftening => egui::Color32::from_rgb(160, 225, 95),
+        SharpnessBand::StartingToSoften => egui::Color32::from_rgb(255, 220, 60),
+        SharpnessBand::Soft => egui::Color32::from_rgb(255, 160, 60),
+        SharpnessBand::ObviouslySoft => egui::Color32::from_rgb(255, 105, 65),
+        SharpnessBand::Severe => egui::Color32::from_rgb(255, 70, 70),
+    }
+}
+
 fn draw_corner_brackets(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -5670,30 +5925,44 @@ fn draw_af_box_overlay(
         }
     }
 
-    let mode_text = format_focus_mode(exif);
-    let res_text = match exif.focus_result {
-        FocusResult::Focus => "Focus",
-        FocusResult::OutOfFocus => "OOF",
-        FocusResult::NotRecorded => "n/a",
-        FocusResult::Unknown(_) => "?",
-    };
-    let label = format!("{mode_text} | {res_text}");
-
-    let place_below = rect.top() - viewport_rect.top() < 28.0;
-    let (pos, anchor) = if place_below {
-        (egui::pos2(rect.left(), rect.bottom() + 6.0), egui::Align2::LEFT_TOP)
-    } else {
-        (egui::pos2(rect.left(), rect.top() - 6.0), egui::Align2::LEFT_BOTTOM)
-    };
-    draw_text_pill(
-        painter,
-        pos,
-        anchor,
-        &label,
-        egui::Color32::from_rgba_unmultiplied(12, 14, 18, 205),
-        color,
-        egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+    let caps = caps_for(
+        exif.camera_make.as_deref().unwrap_or(""),
+        exif.camera_model.as_deref().unwrap_or(""),
     );
+    let mode_text = format_focus_mode(exif);
+    let label = if caps.has_camera_focus_result {
+        let res_text = match exif.focus_result {
+            FocusResult::Focus => "Focus",
+            FocusResult::OutOfFocus => "OOF",
+            FocusResult::NotRecorded => "n/a",
+            FocusResult::Unknown(_) => "?",
+        };
+        if mode_text.is_empty() {
+            res_text.to_string()
+        } else {
+            format!("{mode_text} | {res_text}")
+        }
+    } else {
+        mode_text
+    };
+
+    if !label.is_empty() {
+        let place_below = rect.top() - viewport_rect.top() < 28.0;
+        let (pos, anchor) = if place_below {
+            (egui::pos2(rect.left(), rect.bottom() + 6.0), egui::Align2::LEFT_TOP)
+        } else {
+            (egui::pos2(rect.left(), rect.top() - 6.0), egui::Align2::LEFT_BOTTOM)
+        };
+        draw_text_pill(
+            painter,
+            pos,
+            anchor,
+            &label,
+            egui::Color32::from_rgba_unmultiplied(12, 14, 18, 205),
+            color,
+            egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+        );
+    }
 }
 
 fn draw_af_grid_overlay(
@@ -5913,16 +6182,28 @@ fn af_box_center_norm(photo: &CachedPhoto) -> Option<egui::Pos2> {
 
 fn format_focus_mode(exif: &NikonExifSummary) -> String {
     let base = match &exif.focus_mode {
-        FocusMode::AfS => "AF-S",
-        FocusMode::AfC => "AF-C",
-        FocusMode::Manual => "MF",
-        FocusMode::Unknown(s) if s.is_empty() => "AF",
-        FocusMode::Unknown(s) => s.as_str(),
+        FocusMode::AfS => Some("AF-S"),
+        FocusMode::AfC => Some("AF-C"),
+        FocusMode::Manual => Some("MF"),
+        FocusMode::Unknown(s) if s.trim().is_empty() => None,
+        FocusMode::Unknown(s) => Some(s.trim()),
     };
-    match exif.af_area_mode {
-        Some(area) => format!("{base} | {}", area.short_label()),
-        None => base.to_string(),
+    let area = exif.af_area_mode.map(|a| a.short_label());
+    let mut out = match (base, area) {
+        (Some(b), Some(a)) => format!("{b} | {a}"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(a)) => a,
+        (None, None) => String::new(),
+    };
+    if let Some(trk) = exif.af_tracking {
+        if out.is_empty() {
+            out = trk.to_string();
+        } else {
+            out.push_str(" \u{00b7} ");
+            out.push_str(trk);
+        }
     }
+    out
 }
 
 fn format_exif_line(exif: &NikonExifSummary) -> String {
@@ -5991,8 +6272,15 @@ fn preset_dropdown_label(preset: &PureRawPreset) -> String {
 
 fn is_z8_or_z9_header(path: &Path) -> bool {
     use std::io::Read as _;
+    let is_nef = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("nef"));
+    if !is_nef {
+        return false;
+    }
     let Ok(mut file) = fs::File::open(path) else {
-        return true;
+        return false;
     };
     let mut buf = vec![0u8; 384 * 1024];
     let mut read_total = 0usize;
@@ -6001,16 +6289,17 @@ fn is_z8_or_z9_header(path: &Path) -> bool {
             Ok(0) => break,
             Ok(n) => read_total += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return true,
+            Err(_) => return false,
         }
     }
     let Ok(exif) = meta::parse_nikon_metadata(&buf[..read_total]) else {
-        return true;
+        return false;
     };
-    black_level_fix::is_nikon_z8_or_z9(
+    caps_for(
         exif.camera_make.as_deref().unwrap_or(""),
         exif.camera_model.as_deref().unwrap_or(""),
     )
+    .black_level_notch_fix
 }
 
 fn paths_refer_to_same_file_simple(a: &Path, b: &Path) -> bool {
@@ -6062,6 +6351,21 @@ fn af_area_mode_pill(mode: AfAreaMode) -> Option<&'static str> {
         | AfAreaMode::ContrastDetectFacePriority
         | AfAreaMode::ContrastDetectSubjectTracking => Some("Auto"),
         AfAreaMode::ContrastDetect => Some("CD"),
+        AfAreaMode::Sony(s) => {
+            if s.starts_with("Tracking") {
+                Some("Trk")
+            } else if s.contains("Spot") {
+                Some("Spot")
+            } else if s.contains("Zone") {
+                Some("Zone")
+            } else if s.contains("Wide") {
+                Some("W")
+            } else if s.contains("Center") {
+                Some("C")
+            } else {
+                Some("AF")
+            }
+        }
         AfAreaMode::Unknown(_) => None,
     }
 }
@@ -6732,12 +7036,15 @@ fn resolve_auto_dcp(
         return (None, None, None);
     };
     let make = exif.camera_make.as_deref().unwrap_or("");
-    let Some(dcp_path) = dcp::find_camera_dcp(
-        make,
-        model,
-        exif.picture_control_name.as_deref(),
-        exif.picture_control_base.as_deref(),
-    ) else {
+    let (pc_name, pc_base) = if vendor_from_make(make) == Vendor::Sony {
+        (None, exif.creative_style.as_deref())
+    } else {
+        (
+            exif.picture_control_name.as_deref(),
+            exif.picture_control_base.as_deref(),
+        )
+    };
+    let Some(dcp_path) = dcp::find_camera_dcp(make, model, pc_name, pc_base) else {
         return (None, None, None);
     };
     match load_dcp_cached(&dcp_path, dcp_cache) {
@@ -6828,6 +7135,13 @@ fn resolve_cube_for_exif(
     exif: &NikonExifSummary,
     cube_cache: &mut HashMap<PathBuf, CubeLut>,
 ) -> Option<CubeLut> {
+    let caps = caps_for(
+        exif.camera_make.as_deref().unwrap_or(""),
+        exif.camera_model.as_deref().unwrap_or(""),
+    );
+    if !caps.picture_control_lut {
+        return None;
+    }
     let cube_path = cube_lut::find_picture_control_cube(
         exif.picture_control_name.as_deref(),
         exif.picture_control_base.as_deref(),
@@ -6940,7 +7254,7 @@ fn decode_jpeg_pyramid_for_path(
     let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
     let exif = meta::parse_nikon_metadata(&bytes)?;
     let jpg_bytes = meta::extract_largest_jpeg(&bytes)
-        .ok_or_else(|| "No embedded JPEG preview found in NEF.".to_string())?;
+        .ok_or_else(|| "No embedded JPEG preview found in RAW.".to_string())?;
     let (orig_w, orig_h, rgb_full) = decode_jpeg_to_rgb(jpg_bytes)?;
     let (oriented_w, oriented_h, levels) =
         build_jpeg_pyramid_levels(&rgb_full, orig_w, orig_h, exif.orientation);
@@ -6963,7 +7277,7 @@ fn decode_and_send_embedded_jpeg(
         let _ = evt_tx.send(WorkerEvent::PreviewError {
             job_id,
             path: path.to_path_buf(),
-            message: "No embedded JPEG preview found in NEF.".to_string(),
+            message: "No embedded JPEG preview found in RAW.".to_string(),
         });
         egui_ctx.request_repaint();
         return false;
@@ -7369,7 +7683,7 @@ fn worker_loop(
                             let _ = evt_tx.send(WorkerEvent::PreviewError {
                                 job_id,
                                 path,
-                                message: format!("NEF metadata error: {e}"),
+                                message: format!("RAW metadata error: {e}"),
                             });
                             egui_ctx.request_repaint();
                             continue;
@@ -7673,7 +7987,7 @@ fn worker_loop(
                             let _ = evt_tx.send(WorkerEvent::PreviewError {
                                 job_id,
                                 path,
-                                message: format!("NEF metadata error: {e}"),
+                                message: format!("RAW metadata error: {e}"),
                             });
                             egui_ctx.request_repaint();
                             continue;
@@ -8881,6 +9195,11 @@ fn upload_path_to_gpu_for_develop(
     let width = raw.width;
     let height = raw.height;
     let cpp = raw.cpp;
+    if cpp != 1 {
+        return Err(format!(
+            "Unsupported RAW channel layout (cpp={cpp}); showing embedded JPEG"
+        ));
+    }
     let clean_make = raw.camera.clean_make.clone();
     let clean_model = raw.camera.clean_model.clone();
     let layout = detect_bayer_layout(&raw.camera.cfa)?;
@@ -8897,9 +9216,6 @@ fn upload_path_to_gpu_for_develop(
             return Err("Expected RawImageData::Integer(u16), got Float".to_string());
         }
     };
-    if cpp != 1 {
-        return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
-    }
     if black_level_fix_enabled
         && rawpicker::meta::quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
     {
@@ -8999,6 +9315,11 @@ fn decode_raw_for_analysis(
     let width = raw.width;
     let height = raw.height;
     let cpp = raw.cpp;
+    if cpp != 1 {
+        return Err(format!(
+            "Unsupported RAW channel layout (cpp={cpp}); showing embedded JPEG"
+        ));
+    }
     let clean_make = raw.camera.clean_make.clone();
     let clean_model = raw.camera.clean_model.clone();
     let layout = detect_bayer_layout(&raw.camera.cfa)?;
@@ -9016,9 +9337,6 @@ fn decode_raw_for_analysis(
             return Err("Expected RawImageData::Integer(u16), got Float".to_string());
         }
     };
-    if cpp != 1 {
-        return Err(format!("Expected cpp=1 Bayer data, got cpp={cpp}"));
-    }
 
     let black_level =
         black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
@@ -9091,6 +9409,46 @@ fn analyze_decoded_raw(
     // Never pass an AF box when FocusMode::Manual
     let focus_af_box = if exif.focus_mode == FocusMode::Manual {
         None
+    } else if exif.vendor == Vendor::Sony {
+        let dims_ok = exif
+            .focus_frame_dims
+            .is_none_or(|(fw, fh)| (fw as usize, fh as usize) == (crop_rect.2, crop_rect.3));
+        if !dims_ok {
+            None
+        } else {
+            exif.af_box.map(|ab| {
+                let sx = if ab.af_image_w > 0 {
+                    crop_rect.2 as f64 / ab.af_image_w as f64
+                } else {
+                    1.0
+                };
+                let sy = if ab.af_image_h > 0 {
+                    crop_rect.3 as f64 / ab.af_image_h as f64
+                } else {
+                    1.0
+                };
+                let cx = ab.x as f64 * sx;
+                let cy = ab.y as f64 * sy;
+                let w = ab.w as f64 * sx;
+                let h = ab.h as f64 * sy;
+                if w < 192.0 || h < 192.0 {
+                    let crop_w = crop_rect.2 as f64;
+                    let crop_h = crop_rect.3 as f64;
+                    let ew = w.max(192.0).min(crop_w);
+                    let eh = h.max(192.0).min(crop_h);
+                    let x0 = (cx - ew * 0.5).clamp(0.0, (crop_w - ew).max(0.0));
+                    let y0 = (cy - eh * 0.5).clamp(0.0, (crop_h - eh).max(0.0));
+                    focus::AfBox {
+                        cx: x0 + ew * 0.5,
+                        cy: y0 + eh * 0.5,
+                        w: ew,
+                        h: eh,
+                    }
+                } else {
+                    focus::AfBox { cx, cy, w, h }
+                }
+            })
+        }
     } else {
         exif.af_box.map(|ab| {
             let sx = if ab.af_image_w > 0 {
@@ -9263,22 +9621,24 @@ fn quantile_opt(sorted: &[f64], q: f64) -> Option<f64> {
     Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
 }
 
-fn is_nef_file(path: &Path) -> bool {
+fn is_supported_raw_file(path: &Path) -> bool {
     path.is_file()
         && path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("nef"))
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("nef") || ext.eq_ignore_ascii_case("arw")
+            })
 }
 
-fn scan_nef_files(folder: &Path) -> Result<Vec<PathBuf>, String> {
+fn scan_raw_files(folder: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = fs::read_dir(folder)
         .map_err(|e| format!("Failed to read folder '{}': {e}", folder.display()))?;
     let mut files = Vec::new();
     for entry_res in entries {
         if let Ok(entry) = entry_res {
             let path = entry.path();
-            if is_nef_file(&path) {
+            if is_supported_raw_file(&path) {
                 files.push(path);
             }
         }
@@ -9337,7 +9697,7 @@ fn main() {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_title("rawpicker — Nikon Z8 Focus Culling"),
+            .with_title("rawpicker — RAW Focus Culling"),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
                 eframe::egui_wgpu::WgpuSetupCreateNew {

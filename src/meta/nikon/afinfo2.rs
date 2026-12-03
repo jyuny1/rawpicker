@@ -43,6 +43,7 @@ pub enum AfAreaMode {
     WideCustom,
     AutoArea,
     Tracking3D,
+    Sony(&'static str),
     Unknown(u8),
 }
 
@@ -85,6 +86,7 @@ impl AfAreaMode {
             Self::WideCustom => Some("Wide-area AF (C1/C2)"),
             Self::AutoArea => Some("Auto-area AF"),
             Self::Tracking3D => Some("3D-tracking"),
+            Self::Sony(s) => Some(*s),
             Self::Unknown(_) => Some("Unknown"),
             Self::DynamicPoints(_)
             | Self::DynamicPoints3D(_)
@@ -92,6 +94,10 @@ impl AfAreaMode {
             | Self::SubjectTrackingPoints(_)
             | Self::FacePriorityPoints(_) => None,
         }
+    }
+
+    pub fn label(&self) -> String {
+        self.display_label()
     }
 
     pub fn display_label(&self) -> String {

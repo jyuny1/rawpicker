@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::color::ColorSpace;
 use crate::dcp_library::{is_dcp_file_name, DcpLibraryIndex};
+use crate::meta::quirks::{vendor_from_make, Vendor};
 
 const MAX_IFD_ENTRIES: usize = 512;
 const MAX_LOOK_TABLE_FLOATS: usize = 4_194_304;
@@ -996,6 +997,41 @@ fn picture_control_look_name(picture_control_base: Option<&str>) -> &'static str
     }
 }
 
+fn sony_creative_style_suffixes(creative_style: Option<&str>) -> &'static [&'static str] {
+    let Some(raw) = creative_style else {
+        return &[" camera st.dcp", " camera standard.dcp"];
+    };
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "STANDARD" | "ST" => &[" camera st.dcp", " camera standard.dcp"],
+        "NEUTRAL" | "NT" => &[" camera nt.dcp", " camera neutral.dcp"],
+        "VIVID" | "VV" => &[" camera vv.dcp", " camera vivid.dcp"],
+        "VIVID2" | "VV2" => &[" camera vv2.dcp", " camera vivid 2.dcp"],
+        "FL" => &[" camera fl.dcp"],
+        "IN" => &[" camera in.dcp"],
+        "SH" => &[" camera sh.dcp"],
+        "PT" | "PORTRAIT" => &[" camera pt.dcp", " camera portrait.dcp"],
+        "BW" | "B&W" | "MONOCHROME" => &[" camera bw.dcp", " camera monochrome.dcp"],
+        "LANDSCAPE" => &[" camera landscape.dcp"],
+        "DEEP" => &[" camera deep.dcp"],
+        "LIGHT" => &[" camera light.dcp"],
+        "CLEAR" => &[" camera clear.dcp"],
+        _ => &[" camera st.dcp", " camera standard.dcp"],
+    }
+}
+
+fn push_dcp_suffix_variants(out: &mut Vec<String>, suffix_lower: &str) {
+    if let Some(stem) = suffix_lower.strip_suffix(".dcp") {
+        let v4 = format!("{stem} v4.dcp");
+        if !out.contains(&v4) {
+            out.push(v4);
+        }
+    }
+    let plain = suffix_lower.to_string();
+    if !out.contains(&plain) {
+        out.push(plain);
+    }
+}
+
 fn collect_dcps_from_dir(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1162,15 +1198,24 @@ pub fn find_camera_dcp_in_root(
         return None;
     }
 
-    let look = picture_control_look_name(picture_control_base);
-    let mut suffixes = Vec::with_capacity(5);
-    suffixes.push(format!(" camera {look} v4.dcp").to_ascii_lowercase());
-    suffixes.push(format!(" camera {look}.dcp").to_ascii_lowercase());
-    if look != "Standard" {
-        suffixes.push(" camera standard v4.dcp".to_string());
-        suffixes.push(" camera standard.dcp".to_string());
+    let mut suffixes = Vec::with_capacity(8);
+    if vendor_from_make(make) == Vendor::Sony {
+        for &cand in sony_creative_style_suffixes(picture_control_base) {
+            push_dcp_suffix_variants(&mut suffixes, cand);
+        }
+        push_dcp_suffix_variants(&mut suffixes, " camera standard.dcp");
+        push_dcp_suffix_variants(&mut suffixes, " camera st.dcp");
+        suffixes.push(" adobe standard.dcp".to_string());
+    } else {
+        let look = picture_control_look_name(picture_control_base);
+        suffixes.push(format!(" camera {look} v4.dcp").to_ascii_lowercase());
+        suffixes.push(format!(" camera {look}.dcp").to_ascii_lowercase());
+        if look != "Standard" {
+            suffixes.push(" camera standard v4.dcp".to_string());
+            suffixes.push(" camera standard.dcp".to_string());
+        }
+        suffixes.push(" adobe standard.dcp".to_string());
     }
-    suffixes.push(" adobe standard.dcp".to_string());
 
     for suffix in &suffixes {
         if let Some(found) = find_dcp_by_suffix_case_insensitive(&files, suffix) {
@@ -1757,6 +1802,72 @@ mod tests {
                 "find_file_case_insensitive must reject '{bad_pc}'"
             );
         }
+    }
+
+    #[test]
+    fn test_sony_creative_style_dual_candidate_matching() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "rawpicker_dcp_sony_lookup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+
+        let a7rv_dir = root.join("Sony").join("ILCE-7RM5");
+        let a7s3_dir = root.join("Sony").join("ILCE-7SM3");
+        fs::create_dir_all(&a7rv_dir).unwrap();
+        fs::create_dir_all(&a7s3_dir).unwrap();
+
+        fs::write(a7rv_dir.join("Sony ILCE-7RM5 Camera NT.dcp"), b"").unwrap();
+        fs::write(a7rv_dir.join("Sony ILCE-7RM5 Camera Neutral.dcp"), b"").unwrap();
+        fs::write(a7rv_dir.join("Sony ILCE-7RM5 Camera FL v4.dcp"), b"").unwrap();
+        fs::write(a7rv_dir.join("Sony ILCE-7RM5 Camera ST.dcp"), b"").unwrap();
+        fs::write(a7rv_dir.join("Sony ILCE-7RM5 Adobe Standard.dcp"), b"").unwrap();
+
+        fs::write(a7s3_dir.join("Sony ILCE-7SM3 Camera Neutral.dcp"), b"").unwrap();
+        fs::write(a7s3_dir.join("Sony ILCE-7SM3 Camera Standard.dcp"), b"").unwrap();
+
+        fs::write(
+            root.join("index.tsv"),
+            "# UniqueCameraModel\tVendor/Model\nSony ILCE-7RM5\tSony/ILCE-7RM5\nSony ILCE-7SM3\tSony/ILCE-7SM3\n",
+        )
+        .unwrap();
+
+        // Abbreviation ("Camera NT.dcp") preferred over long name ("Camera Neutral.dcp") when both exist
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "SONY", "ILCE-7RM5", None, Some("Neutral")),
+            Some(a7rv_dir.join("Sony ILCE-7RM5 Camera NT.dcp"))
+        );
+        // Long name fallback when abbreviation does not exist
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "SONY", "ILCE-7SM3", None, Some("Neutral")),
+            Some(a7s3_dir.join("Sony ILCE-7SM3 Camera Neutral.dcp"))
+        );
+        // v4 preferred for FL
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "SONY", "ILCE-7RM5", None, Some("FL")),
+            Some(a7rv_dir.join("Sony ILCE-7RM5 Camera FL v4.dcp"))
+        );
+        // Unknown CreativeStyle falls back to Camera ST / Camera Standard
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "SONY", "ILCE-7RM5", None, Some("CustomLook")),
+            Some(a7rv_dir.join("Sony ILCE-7RM5 Camera ST.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "SONY", "ILCE-7SM3", None, Some("FL")),
+            Some(a7s3_dir.join("Sony ILCE-7SM3 Camera Standard.dcp"))
+        );
     }
 
     #[test]

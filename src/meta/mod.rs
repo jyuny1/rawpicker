@@ -15,6 +15,7 @@ pub mod model;
 pub mod nikon;
 pub mod preview;
 pub mod quirks;
+pub mod sony;
 pub mod tiff;
 
 pub use exif::parse_nikon_metadata;
@@ -23,6 +24,8 @@ pub use model::{AfPrecision, AfRegion, AfRegionRole, NormRect};
 pub use nikon::af_grids::{grid_for_model, point51_label, point51_rect, AfGridId};
 pub use nikon::afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 pub use nikon::{AfBox, FocusMode, FocusResult, NikonExifSummary};
+pub type RawExifSummary = NikonExifSummary;
+pub use quirks::{caps_for, vendor_from_make, CameraCaps, Vendor};
 pub use preview::{
     extract_largest_jpeg, extract_thumbnail_and_metadata_from_file,
     extract_thumbnail_jpeg_from_bytes, extract_thumbnail_jpeg_from_file,

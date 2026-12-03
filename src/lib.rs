@@ -12,6 +12,7 @@ pub mod focus_synth;
 pub mod gdrive;
 pub mod meta;
 pub mod nef_writer;
+pub mod optics;
 pub mod pureraw;
 pub mod sharpness;
 pub mod synth;

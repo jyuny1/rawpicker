@@ -1,5 +1,56 @@
 //! Per-model behavior flags. Add new camera-specific behavior here, not as ad-hoc model checks at call sites. Metadata parsing is dispatched by data format version (see meta::nikon), not by model.
 
+/// Camera manufacturer resolved from EXIF `Make`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Vendor {
+    #[default]
+    Other,
+    Nikon,
+    Sony,
+}
+
+/// Resolves [`Vendor`] from a camera `make` string (case-insensitive).
+pub fn vendor_from_make(make: &str) -> Vendor {
+    let lower = make.to_ascii_lowercase();
+    if lower.contains("nikon") {
+        Vendor::Nikon
+    } else if lower.contains("sony") {
+        Vendor::Sony
+    } else {
+        Vendor::Other
+    }
+}
+
+/// Per-camera capability flags resolved from make and model strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CameraCaps {
+    pub vendor: Vendor,
+    /// Apply the Nikon Z 8 / Z 9 `-1` LSB black-level histogram notch fix.
+    pub black_level_notch_fix: bool,
+    /// Camera uses lossless-compressed NEF output supported by the NEF writer.
+    pub lossless_nef_writer: bool,
+    /// Supports Nikon NX Studio Picture Control `.cube` LUT matching.
+    pub picture_control_lut: bool,
+    /// MakerNote records camera in-focus / out-of-focus result.
+    pub has_camera_focus_result: bool,
+    /// Supports vendor AF box / grid region decoding.
+    pub af_regions: bool,
+}
+
+/// Returns [`CameraCaps`] for the given camera `make` and `model` (case-insensitive).
+pub fn caps_for(make: &str, model: &str) -> CameraCaps {
+    let vendor = vendor_from_make(make);
+    let is_z8_z9 = is_nikon_z8_or_z9(make, model);
+    CameraCaps {
+        vendor,
+        black_level_notch_fix: is_z8_z9,
+        lossless_nef_writer: is_z8_z9,
+        picture_control_lut: vendor == Vendor::Nikon,
+        has_camera_focus_result: vendor == Vendor::Nikon,
+        af_regions: matches!(vendor, Vendor::Nikon | Vendor::Sony),
+    }
+}
+
 /// Per-camera behavioral flags resolved from make and model strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CameraQuirks {
@@ -74,5 +125,66 @@ mod tests {
         assert_eq!(quirks_for("", ""), none);
         assert_eq!(quirks_for("Nikon", ""), none);
         assert_eq!(quirks_for("", "Z 8"), none);
+    }
+
+    #[test]
+    fn vendor_from_make_resolves_vendors() {
+        assert_eq!(vendor_from_make("NIKON CORPORATION"), Vendor::Nikon);
+        assert_eq!(vendor_from_make("Nikon"), Vendor::Nikon);
+        assert_eq!(vendor_from_make("SONY"), Vendor::Sony);
+        assert_eq!(vendor_from_make("Sony Corporation"), Vendor::Sony);
+        assert_eq!(vendor_from_make("Canon"), Vendor::Other);
+        assert_eq!(vendor_from_make(""), Vendor::Other);
+    }
+
+    #[test]
+    fn caps_for_models() {
+        let z8 = caps_for("NIKON CORPORATION", "NIKON Z 8");
+        assert_eq!(
+            z8,
+            CameraCaps {
+                vendor: Vendor::Nikon,
+                black_level_notch_fix: true,
+                lossless_nef_writer: true,
+                picture_control_lut: true,
+                has_camera_focus_result: true,
+                af_regions: true,
+            }
+        );
+
+        let z9 = caps_for("Nikon", "Z9");
+        assert_eq!(z9, z8);
+
+        let d300s = caps_for("NIKON CORPORATION", "NIKON D300S");
+        assert_eq!(
+            d300s,
+            CameraCaps {
+                vendor: Vendor::Nikon,
+                black_level_notch_fix: false,
+                lossless_nef_writer: false,
+                picture_control_lut: true,
+                has_camera_focus_result: true,
+                af_regions: true,
+            }
+        );
+
+        let a7rv = caps_for("SONY", "ILCE-7RM5");
+        assert_eq!(
+            a7rv,
+            CameraCaps {
+                vendor: Vendor::Sony,
+                black_level_notch_fix: false,
+                lossless_nef_writer: false,
+                picture_control_lut: false,
+                has_camera_focus_result: false,
+                af_regions: true,
+            }
+        );
+
+        let a7s3 = caps_for("SONY", "ILCE-7SM3");
+        assert_eq!(a7s3, a7rv);
+
+        let canon = caps_for("Canon", "EOS R5");
+        assert_eq!(canon, CameraCaps::default());
     }
 }

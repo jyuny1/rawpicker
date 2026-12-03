@@ -229,12 +229,13 @@ pub fn build_sha256_or_query(hashes: &[String]) -> String {
 
 /// Returns the MIME type used for uploads of `path`.
 pub fn content_type_for(path: &Path) -> &'static str {
-    let is_nef = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("nef"));
-    if is_nef {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "application/octet-stream";
+    };
+    if ext.eq_ignore_ascii_case("nef") {
         "image/x-nikon-nef"
+    } else if ext.eq_ignore_ascii_case("arw") {
+        "image/x-sony-arw"
     } else {
         "application/octet-stream"
     }
@@ -841,6 +842,14 @@ mod tests {
         assert_eq!(
             content_type_for(Path::new("DSC_0001.nef")),
             "image/x-nikon-nef"
+        );
+        assert_eq!(
+            content_type_for(Path::new("/a/DSC09047.ARW")),
+            "image/x-sony-arw"
+        );
+        assert_eq!(
+            content_type_for(Path::new("DSC01381.arw")),
+            "image/x-sony-arw"
         );
         assert_eq!(
             content_type_for(Path::new("DSC_0001.jpg")),
