@@ -23,9 +23,7 @@ use rawpicker::black_level_fix::{self, BlackLevelFixResult};
 use rawpicker::color::{self, ColorSpace};
 use rawpicker::cube_lut::{self, CubeLut};
 use rawpicker::dcp::{self, DcpProfile};
-use rawpicker::focus::{
-    self, BayerLayout, FocusParams, NoiseFitKind, Order, ReferenceStats, RegionState,
-};
+use rawpicker::focus::{self, BayerLayout, FocusParams, Order, ReferenceStats, RegionState};
 use rawpicker::focus_gpu::{
     DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams,
 };
@@ -47,7 +45,6 @@ use rawpicker::meta::{
 };
 
 const CACHE_CAPACITY: usize = 8;
-const LOUPE_SIZE: usize = 512;
 const SIDE_PANEL_WIDTH: f32 = 316.0;
 const BOTTOM_PANEL_HEIGHT: f32 = 120.0;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
@@ -210,23 +207,9 @@ struct HeatmapCell {
 struct AnalysisMetrics {
     af_state: RegionState,
     af_ln_r: Option<f64>,
-    af_p75_state: RegionState,
-    af_p75_ln_r: Option<f64>,
-    se_cov: Option<f64>,
-    sigma_jk: Option<f64>,
-    se_tot: Option<f64>,
-    af_clipped_frac: f64,
     af_clipped_warn: bool,
-    in_focus_cells: usize,
-    noise_fit_kind: NoiseFitKind,
     low_snr: bool,
-    noise_model_suspect: bool,
-    af_overlap: bool,
-    analysis_ms: f64,
     pub used_gpu: bool,
-    pub gpu_adapter: Option<String>,
-    pub gpu_compute_ms: Option<f64>,
-    pub gpu_upload_ms: Option<f64>,
     black_level: u16,
     black_level_fix_enabled: bool,
     black_level_fix: Option<BlackLevelFixResult>,
@@ -294,9 +277,6 @@ struct PreviewPayload {
     path: PathBuf,
     exif: NikonExifSummary,
     pyramid: PyramidBundle,
-    loupe_rgba: Vec<u8>,
-    loupe_size: [usize; 2],
-    loupe_af_rect_norm: Option<egui::Rect>,
     orig_w: usize,
     orig_h: usize,
     oriented_w: usize,
@@ -316,8 +296,6 @@ struct RawDirectPayload {
     path: PathBuf,
     exif: NikonExifSummary,
     pyramid: PyramidBundle,
-    raw_loupe: Option<egui::ColorImage>,
-    loupe_af_rect_norm: Option<egui::Rect>,
     develop_ms: f64,
     exposure_ev: f32,
     color_space: ColorSpace,
@@ -343,8 +321,6 @@ enum WorkerEvent {
         job_id: u64,
         path: PathBuf,
         pyramid: PyramidBundle,
-        loupe_image: Option<egui::ColorImage>,
-        loupe_af_rect_norm: Option<egui::Rect>,
         develop_ms: f64,
         exposure_ev: f32,
         color_space: ColorSpace,
@@ -621,15 +597,11 @@ impl PyramidTextures {
 struct JpegPreview {
     pyramid: PyramidTextures,
     color_space: ColorSpace,
-    #[allow(dead_code)]
-    loupe_tex: egui::TextureHandle,
     reduced_resolution: bool,
 }
 
 struct RawPreview {
     pyramid: PyramidTextures,
-    #[allow(dead_code)]
-    loupe_tex: Option<egui::TextureHandle>,
     develop_ms: f64,
     exposure_ev: f32,
     color_space: ColorSpace,
@@ -649,7 +621,6 @@ struct CachedPhoto {
     cube_lut_name: Option<String>,
     dcp_profile_name: Option<String>,
     dcp_error: Option<String>,
-    loupe_af_rect_norm: Option<egui::Rect>,
     orig_w: usize,
     orig_h: usize,
     oriented_w: usize,
@@ -2153,22 +2124,10 @@ impl RawPickerApp {
                         payload.exif.color_space,
                         self.display_color_space,
                     );
-                    let loupe_image = build_color_image_from_rgba(
-                        payload.loupe_size,
-                        &payload.loupe_rgba,
-                        payload.exif.color_space,
-                        self.display_color_space,
-                    );
-                    let loupe_tex = ctx.load_texture(
-                        format!("{name_prefix}_loupe"),
-                        loupe_image,
-                        egui::TextureOptions::LINEAR,
-                    );
 
                     let jpeg_preview = JpegPreview {
                         pyramid,
                         color_space: self.display_color_space,
-                        loupe_tex,
                         reduced_resolution,
                     };
 
@@ -2179,9 +2138,6 @@ impl RawPickerApp {
 
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         entry.jpeg_preview = Some(jpeg_preview);
-                        if entry.loupe_af_rect_norm.is_none() {
-                            entry.loupe_af_rect_norm = payload.loupe_af_rect_norm;
-                        }
                         entry.orig_w = payload.orig_w;
                         entry.orig_h = payload.orig_h;
                         entry.oriented_w = payload.oriented_w;
@@ -2197,7 +2153,6 @@ impl RawPickerApp {
                             cube_lut_name: None,
                             dcp_profile_name: None,
                             dcp_error: None,
-                            loupe_af_rect_norm: payload.loupe_af_rect_norm,
                             orig_w: payload.orig_w,
                             orig_h: payload.orig_h,
                             oriented_w: payload.oriented_w,
@@ -2244,8 +2199,6 @@ impl RawPickerApp {
                     job_id,
                     path,
                     pyramid: bundle,
-                    loupe_image,
-                    loupe_af_rect_norm,
                     develop_ms,
                     exposure_ev,
                     color_space,
@@ -2280,16 +2233,8 @@ impl RawPickerApp {
                             color_space,
                             color_space,
                         );
-                        let loupe_tex = loupe_image.map(|li| {
-                            ctx.load_texture(
-                                format!("{name_prefix}_loupe"),
-                                li,
-                                egui::TextureOptions::LINEAR,
-                            )
-                        });
                         entry.raw_preview = Some(RawPreview {
                             pyramid,
-                            loupe_tex,
                             develop_ms,
                             exposure_ev,
                             color_space,
@@ -2303,9 +2248,6 @@ impl RawPickerApp {
                         entry.cube_lut_name = cube_lut_name;
                         entry.dcp_profile_name = dcp_profile_name;
                         entry.dcp_error = dcp_error;
-                        if entry.loupe_af_rect_norm.is_none() {
-                            entry.loupe_af_rect_norm = loupe_af_rect_norm;
-                        }
                         self.level_req_key = None;
                     }
                     self.evict_non_current_oversized();
@@ -2562,16 +2504,8 @@ impl RawPickerApp {
             payload.color_space,
             payload.color_space,
         );
-        let loupe_tex = payload.raw_loupe.map(|li| {
-            ctx.load_texture(
-                format!("{name_prefix}_loupe"),
-                li,
-                egui::TextureOptions::LINEAR,
-            )
-        });
         let raw_preview = RawPreview {
             pyramid,
-            loupe_tex,
             develop_ms: payload.develop_ms,
             exposure_ev: payload.exposure_ev,
             color_space: payload.color_space,
@@ -2600,7 +2534,6 @@ impl RawPickerApp {
             cube_lut_name: payload.cube_lut_name,
             dcp_profile_name: payload.dcp_profile_name,
             dcp_error: payload.dcp_error,
-            loupe_af_rect_norm: payload.loupe_af_rect_norm,
             orig_w: payload.orig_w,
             orig_h: payload.orig_h,
             oriented_w: payload.oriented_w,
@@ -4832,16 +4765,16 @@ impl RawPickerApp {
 
         ui.add_space(8.0);
 
-        // v1.2 Focus Metrics card
+        // Focus Sharpness card
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.strong("v1.2 Focus Metrics (Order G)");
+                ui.strong("Focus Sharpness");
                 ui.add_space(6.0);
 
                 if let Some(ref metrics) = photo.analysis {
-                    render_metrics_grid(ui, metrics, photo.preview_ms);
+                    render_focus_sharpness_card(ui, metrics);
                 } else if let Some(ref err) = photo.analysis_error {
                     if err.contains("showing embedded JPEG") {
                         ui.colored_label(
@@ -5481,119 +5414,61 @@ impl RawPickerApp {
     }
 }
 
-fn render_metrics_grid(ui: &mut egui::Ui, m: &AnalysisMetrics, preview_ms: f64) {
-    egui::Grid::new("v12_metrics_grid")
-        .num_columns(2)
-        .spacing([12.0, 6.0])
-        .show(ui, |ui| {
-            ui.weak("AF lnR +/- SE_tot");
-            let lnr_str = match (m.af_state, m.af_ln_r, m.se_tot) {
-                (RegionState::Detected, Some(v), Some(se)) => format!("{v:.3} +/- {se:.3}"),
-                (RegionState::Detected, Some(v), None) => format!("{v:.3} +/- NA"),
-                _ => m.af_state.label().to_string(),
-            };
-            ui.monospace(lnr_str);
-            ui.end_row();
+fn render_focus_sharpness_card(ui: &mut egui::Ui, m: &AnalysisMetrics) {
+    const SHARPNESS_TIP: &str =
+        "AF-region focus sharpness score (lnR; higher = sharper, matches Grid View badge).";
 
-            if m.se_cov.is_some() || m.sigma_jk.is_some() {
-                ui.weak("SE_cov / sigma_jk");
-                let cov_s = m
-                    .se_cov
-                    .map(|v| format!("{v:.3}"))
-                    .unwrap_or_else(|| "NA".to_string());
-                let jk_s = m
-                    .sigma_jk
-                    .map(|v| format!("{v:.3}"))
-                    .unwrap_or_else(|| "NA".to_string());
-                ui.monospace(format!("{cov_s} / {jk_s}"));
-                ui.end_row();
-            }
-
-            ui.weak("AF p75 lnR");
-            let p75_str = match (m.af_p75_state, m.af_p75_ln_r) {
-                (RegionState::Detected, Some(v)) => format!("{v:.3}"),
-                _ => m.af_p75_state.label().to_string(),
-            };
-            ui.monospace(p75_str);
-            ui.end_row();
-
-            ui.weak("AF Clipping");
-            ui.horizontal(|ui| {
-                let pct = m.af_clipped_frac * 100.0;
-                ui.monospace(format!("{pct:.2}%"));
-                if m.af_clipped_warn {
-                    draw_pill(
-                        ui,
-                        "CLIP WARN",
-                        egui::Color32::from_rgb(65, 22, 12),
-                        egui::Color32::from_rgb(255, 95, 60),
-                    );
+    ui.horizontal(|ui| {
+        ui.label("Sharpness").on_hover_text(SHARPNESS_TIP);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            match (m.af_state, m.af_ln_r) {
+                (RegionState::Detected, Some(v)) => {
+                    ui.label(
+                        egui::RichText::new(format!("{v:.2}"))
+                            .monospace()
+                            .strong()
+                            .size(16.0)
+                            .color(egui::Color32::from_rgb(0, 235, 175)),
+                    )
+                    .on_hover_text(SHARPNESS_TIP);
                 }
-            });
-            ui.end_row();
-
-            ui.weak("In-focus cells");
-            let overlap_s = if m.af_overlap { "AF overlap" } else { "no AF overlap" };
-            ui.monospace(format!("{} ({overlap_s})", m.in_focus_cells));
-            ui.end_row();
-
-            ui.weak("Noise fit");
-            ui.monospace(m.noise_fit_kind.label());
-            ui.end_row();
-
-            ui.weak("Timings");
-            ui.vertical(|ui| {
-                ui.monospace(format!("{:.0} / {:.0} ms", preview_ms, m.analysis_ms));
-                ui.horizontal_wrapped(|ui| {
-                    if m.used_gpu {
-                        let tooltip = match (&m.gpu_adapter, m.gpu_upload_ms, m.gpu_compute_ms) {
-                            (Some(adapter), Some(up), Some(comp)) => {
-                                format!("{adapter}\nupload {up:.1} ms | compute {comp:.1} ms")
-                            }
-                            (Some(adapter), _, _) => adapter.clone(),
-                            (None, _, _) => "GPU compute active".to_string(),
-                        };
-                        draw_pill_tooltip(
-                            ui,
-                            "GPU",
-                            egui::Color32::from_rgb(12, 48, 32),
-                            egui::Color32::from_rgb(0, 230, 140),
-                            Some(&tooltip),
-                        );
-                        if let Some(comp_ms) = m.gpu_compute_ms {
-                            ui.monospace(format!("compute {comp_ms:.1} ms"));
-                        }
-                    } else {
-                        draw_pill_tooltip(
-                            ui,
-                            "CPU fallback",
-                            egui::Color32::from_rgb(48, 42, 14),
-                            egui::Color32::from_rgb(255, 220, 60),
-                            Some("GPU engine unavailable or failed; using CPU path"),
-                        );
-                    }
-                });
-            });
-            ui.end_row();
+                _ => {
+                    let status = match m.af_state {
+                        RegionState::NotDetected | RegionState::Detected => "Not detected",
+                        state => state.label(),
+                    };
+                    ui.label(
+                        egui::RichText::new(status).color(egui::Color32::from_gray(165)),
+                    )
+                    .on_hover_text(SHARPNESS_TIP);
+                }
+            }
         });
+    });
 
-    if m.low_snr || m.noise_model_suspect {
+    ui.small(
+        egui::RichText::new("AF-region score (higher = sharper)")
+            .color(egui::Color32::from_gray(145)),
+    )
+    .on_hover_text(SHARPNESS_TIP);
+
+    if m.af_clipped_warn || m.low_snr {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
+            if m.af_clipped_warn {
+                draw_pill(
+                    ui,
+                    "Clipped",
+                    egui::Color32::from_rgb(65, 22, 12),
+                    egui::Color32::from_rgb(255, 95, 60),
+                );
+            }
             if m.low_snr {
                 draw_pill(
                     ui,
-                    "LOW SNR",
+                    "Low signal",
                     egui::Color32::from_rgb(60, 42, 10),
                     egui::Color32::from_rgb(255, 195, 55),
-                );
-            }
-            if m.noise_model_suspect {
-                draw_pill(
-                    ui,
-                    "NOISE MODEL SUSPECT",
-                    egui::Color32::from_rgb(65, 20, 14),
-                    egui::Color32::from_rgb(255, 100, 75),
                 );
             }
         });
@@ -7325,8 +7200,6 @@ fn decode_and_send_embedded_jpeg(
         build_jpeg_pyramid_levels(&rgb_full, orig_w, orig_h, exif.orientation);
     let min_send_level = if eager_full_res { 0 } else { 1 };
     let pyramid_bundle = build_pyramid_bundle_from_levels(&levels, max_texture_side, min_send_level);
-    let (loupe_rgba, loupe_size, loupe_af_rect_norm) =
-        build_loupe_rgba(&rgb_full, orig_w, orig_h, exif);
     let preview_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
 
     *resident_pyramid = Some(ResidentPyramid {
@@ -7347,9 +7220,6 @@ fn decode_and_send_embedded_jpeg(
         path: path.to_path_buf(),
         exif: exif.clone(),
         pyramid: pyramid_bundle,
-        loupe_rgba,
-        loupe_size,
-        loupe_af_rect_norm,
         orig_w,
         orig_h,
         oriented_w,
@@ -7795,8 +7665,6 @@ fn worker_loop(
                                                     max_texture_side,
                                                     min_send_level,
                                                 );
-                                                let (raw_loupe, loupe_af_rect_norm) =
-                                                    build_raw_loupe_image_and_rect(&dev_out, &exif);
                                                 let orig_w = dev_out.width.max(1);
                                                 let orig_h = dev_out.height.max(1);
                                                 let (oriented_w, oriented_h) =
@@ -7819,8 +7687,6 @@ fn worker_loop(
                                                         path,
                                                         exif,
                                                         pyramid: pyramid_bundle,
-                                                        raw_loupe,
-                                                        loupe_af_rect_norm,
                                                         develop_ms: dev_out.develop_ms,
                                                         exposure_ev,
                                                         color_space: dst_color_space,
@@ -8104,8 +7970,6 @@ fn worker_loop(
                                 max_texture_side,
                                 min_send_level,
                             );
-                            let (loupe_image, loupe_af_rect_norm) =
-                                build_raw_loupe_image_and_rect(&dev_out, &exif);
                             resident_pyramid = Some(ResidentPyramid {
                                 path: path.clone(),
                                 display_source: DisplaySource::GpuRaw,
@@ -8122,8 +7986,6 @@ fn worker_loop(
                                 job_id,
                                 path,
                                 pyramid: pyramid_bundle,
-                                loupe_image,
-                                loupe_af_rect_norm,
                                 develop_ms: dev_out.develop_ms,
                                 exposure_ev,
                                 color_space: dst_color_space,
@@ -8519,7 +8381,6 @@ fn worker_loop(
                         egui_ctx.request_repaint();
                         continue;
                     };
-                    let t_analysis = Instant::now();
                     let Ok(decoded) = decode_raw_for_analysis(&bytes, black_level_fix_enabled)
                     else {
                         let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
@@ -8556,7 +8417,6 @@ fn worker_loop(
                         &focus_params,
                         gpu_engine.as_mut(),
                         black_level_fix_enabled,
-                        t_analysis,
                     ) else {
                         resident_photo = None;
                         let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
@@ -8619,8 +8479,6 @@ fn worker_loop(
                     let levels = build_raw_pyramid_levels(&dev_out, exif.orientation);
                     let pyramid_bundle =
                         build_pyramid_bundle_from_levels(&levels, max_texture_side, 1);
-                    let (raw_loupe, loupe_af_rect_norm) =
-                        build_raw_loupe_image_and_rect(&dev_out, &exif);
                     let orig_w = dev_out.width.max(1);
                     let orig_h = dev_out.height.max(1);
                     let (oriented_w, oriented_h) =
@@ -8630,8 +8488,6 @@ fn worker_loop(
                         path,
                         exif,
                         pyramid: pyramid_bundle,
-                        raw_loupe,
-                        loupe_af_rect_norm,
                         develop_ms: dev_out.develop_ms,
                         exposure_ev,
                         color_space: dst_color_space,
@@ -8698,7 +8554,6 @@ fn worker_loop(
                             if let Ok(exif) = meta::parse_nikon_metadata(&bytes) {
                                 parsed_exif = Some(exif.clone());
                                 if let Ok(ref ref_stats) = ref_stats_res {
-                                    let t_analysis = Instant::now();
                                     if let Ok(decoded) =
                                         decode_raw_for_analysis(&bytes, black_level_fix_enabled)
                                     {
@@ -8712,7 +8567,6 @@ fn worker_loop(
                                             &focus_params,
                                             gpu_engine.as_mut(),
                                             black_level_fix_enabled,
-                                            t_analysis,
                                         ) {
                                             if metrics.used_gpu {
                                                 resident_photo = Some((
@@ -9009,199 +8863,6 @@ fn build_color_image_from_rgba(
     }
 }
 
-fn build_loupe_rgba(
-    rgb_full: &[u8],
-    w: usize,
-    h: usize,
-    exif: &NikonExifSummary,
-) -> (Vec<u8>, [usize; 2], Option<egui::Rect>) {
-    let lw = LOUPE_SIZE.min(w).max(1);
-    let lh = LOUPE_SIZE.min(h).max(1);
-
-    let (cx, cy, af_box_orig) = if exif.focus_mode != FocusMode::Manual {
-        if let Some(ab) = exif.af_box {
-            let sx = if ab.af_image_w > 0 {
-                w as f32 / ab.af_image_w as f32
-            } else {
-                1.0
-            };
-            let sy = if ab.af_image_h > 0 {
-                h as f32 / ab.af_image_h as f32
-            } else {
-                1.0
-            };
-            let acx = ab.x as f32 * sx;
-            let acy = ab.y as f32 * sy;
-            let aw = (ab.w as f32 * sx).max(4.0);
-            let ah = (ab.h as f32 * sy).max(4.0);
-            (
-                acx.round().clamp(0.0, (w - 1) as f32) as usize,
-                acy.round().clamp(0.0, (h - 1) as f32) as usize,
-                Some(egui::Rect::from_center_size(
-                    egui::pos2(acx, acy),
-                    egui::vec2(aw, ah),
-                )),
-            )
-        } else if let Some(region) = primary_or_selected_af_region(exif) {
-            let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(&region.rect, w as f32, h as f32);
-            let acx = (x0 + x1) * 0.5;
-            let acy = (y0 + y1) * 0.5;
-            let aw = (x1 - x0).max(4.0);
-            let ah = (y1 - y0).max(4.0);
-            (
-                acx.round().clamp(0.0, (w - 1) as f32) as usize,
-                acy.round().clamp(0.0, (h - 1) as f32) as usize,
-                Some(egui::Rect::from_center_size(
-                    egui::pos2(acx, acy),
-                    egui::vec2(aw, ah),
-                )),
-            )
-        } else {
-            (w / 2, h / 2, None)
-        }
-    } else {
-        (w / 2, h / 2, None)
-    };
-
-    let x0 = cx.saturating_sub(lw / 2).min(w.saturating_sub(lw));
-    let y0 = cy.saturating_sub(lh / 2).min(h.saturating_sub(lh));
-
-    let mut crop = vec![0u8; lw * lh * 3];
-    for row in 0..lh {
-        let src_start = ((y0 + row) * w + x0) * 3;
-        let dst_start = row * lw * 3;
-        crop[dst_start..dst_start + lw * 3]
-            .copy_from_slice(&rgb_full[src_start..src_start + lw * 3]);
-    }
-
-    let (olw, olh, oriented_crop) = orient_rgb_buffer(&crop, lw, lh, exif.orientation);
-    let rgba = rgb_to_rgba(&oriented_crop);
-
-    let loupe_af_norm = af_box_orig.and_then(|ab_rect| {
-        let local = egui::Rect::from_min_max(
-            egui::pos2(
-                (ab_rect.min.x - x0 as f32).clamp(0.0, lw as f32),
-                (ab_rect.min.y - y0 as f32).clamp(0.0, lh as f32),
-            ),
-            egui::pos2(
-                (ab_rect.max.x - x0 as f32).clamp(0.0, lw as f32),
-                (ab_rect.max.y - y0 as f32).clamp(0.0, lh as f32),
-            ),
-        );
-        if local.width() <= 0.0 || local.height() <= 0.0 {
-            return None;
-        }
-        let oriented = orient_rect(exif.orientation, lw as f32, lh as f32, local);
-        Some(egui::Rect::from_min_max(
-            egui::pos2(oriented.min.x / olw.max(1) as f32, oriented.min.y / olh.max(1) as f32),
-            egui::pos2(oriented.max.x / olw.max(1) as f32, oriented.max.y / olh.max(1) as f32),
-        ))
-    });
-
-    (rgba, [olw, olh], loupe_af_norm)
-}
-
-fn build_raw_loupe_image_and_rect(
-    dev_out: &RawDevelopOutput,
-    exif: &NikonExifSummary,
-) -> (Option<egui::ColorImage>, Option<egui::Rect>) {
-    let w = dev_out.width;
-    let h = dev_out.height;
-    if w == 0 || h == 0 {
-        return (None, None);
-    }
-    let lw = LOUPE_SIZE.min(w).max(1);
-    let lh = LOUPE_SIZE.min(h).max(1);
-
-    let (cx, cy, af_box_orig) = if exif.focus_mode != FocusMode::Manual {
-        if let Some(ab) = exif.af_box {
-            let sx = if ab.af_image_w > 0 {
-                w as f32 / ab.af_image_w as f32
-            } else {
-                1.0
-            };
-            let sy = if ab.af_image_h > 0 {
-                h as f32 / ab.af_image_h as f32
-            } else {
-                1.0
-            };
-            let acx = ab.x as f32 * sx;
-            let acy = ab.y as f32 * sy;
-            let aw = (ab.w as f32 * sx).max(4.0);
-            let ah = (ab.h as f32 * sy).max(4.0);
-            (
-                acx.round().clamp(0.0, (w - 1) as f32) as usize,
-                acy.round().clamp(0.0, (h - 1) as f32) as usize,
-                Some(egui::Rect::from_center_size(
-                    egui::pos2(acx, acy),
-                    egui::vec2(aw, ah),
-                )),
-            )
-        } else if let Some(region) = primary_or_selected_af_region(exif) {
-            let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(&region.rect, w as f32, h as f32);
-            let acx = (x0 + x1) * 0.5;
-            let acy = (y0 + y1) * 0.5;
-            let aw = (x1 - x0).max(4.0);
-            let ah = (y1 - y0).max(4.0);
-            (
-                acx.round().clamp(0.0, (w - 1) as f32) as usize,
-                acy.round().clamp(0.0, (h - 1) as f32) as usize,
-                Some(egui::Rect::from_center_size(
-                    egui::pos2(acx, acy),
-                    egui::vec2(aw, ah),
-                )),
-            )
-        } else {
-            (w / 2, h / 2, None)
-        }
-    } else {
-        (w / 2, h / 2, None)
-    };
-
-    let x0 = cx.saturating_sub(lw / 2).min(w.saturating_sub(lw));
-    let y0 = cy.saturating_sub(lh / 2).min(h.saturating_sub(lh));
-
-    let mut crop = vec![0u8; lw * lh * 4];
-    for row in 0..lh {
-        let src_start = ((y0 + row) * w + x0) * 4;
-        let dst_start = row * lw * 4;
-        crop[dst_start..dst_start + lw * 4]
-            .copy_from_slice(&dev_out.rgba[src_start..src_start + lw * 4]);
-    }
-
-    let (olw, olh, oriented_crop) = orient_rgba_buffer(&crop, lw, lh, exif.orientation);
-    let img = egui::ColorImage::from_rgba_unmultiplied([olw, olh], &oriented_crop);
-
-    let loupe_af_norm = af_box_orig.and_then(|ab_rect| {
-        let local = egui::Rect::from_min_max(
-            egui::pos2(
-                (ab_rect.min.x - x0 as f32).clamp(0.0, lw as f32),
-                (ab_rect.min.y - y0 as f32).clamp(0.0, lh as f32),
-            ),
-            egui::pos2(
-                (ab_rect.max.x - x0 as f32).clamp(0.0, lw as f32),
-                (ab_rect.max.y - y0 as f32).clamp(0.0, lh as f32),
-            ),
-        );
-        if local.width() <= 0.0 || local.height() <= 0.0 {
-            return None;
-        }
-        let oriented = orient_rect(exif.orientation, lw as f32, lh as f32, local);
-        Some(egui::Rect::from_min_max(
-            egui::pos2(
-                oriented.min.x / olw.max(1) as f32,
-                oriented.min.y / olh.max(1) as f32,
-            ),
-            egui::pos2(
-                oriented.max.x / olw.max(1) as f32,
-                oriented.max.y / olh.max(1) as f32,
-            ),
-        ))
-    });
-
-    (Some(img), loupe_af_norm)
-}
-
 fn upload_path_to_gpu_for_develop(
     path: &Path,
     engine: &mut FocusGpuEngine,
@@ -9414,7 +9075,6 @@ fn analyze_decoded_raw(
     params: &FocusParams,
     gpu_engine: Option<&mut FocusGpuEngine>,
     black_level_fix_enabled: bool,
-    t0: Instant,
 ) -> Result<AnalysisMetrics, String> {
     let DecodedRawForAnalysis {
         data,
@@ -9496,9 +9156,6 @@ fn analyze_decoded_raw(
     };
 
     let mut used_gpu = false;
-    let mut gpu_adapter: Option<String> = None;
-    let mut gpu_compute_ms: Option<f64> = None;
-    let mut gpu_upload_ms: Option<f64> = None;
 
     let an = if let Some(engine) = gpu_engine {
         match engine.analyze_image_u16(
@@ -9513,11 +9170,8 @@ fn analyze_decoded_raw(
             ref_stats,
             params,
         ) {
-            Ok((analysis, timing)) => {
+            Ok((analysis, _timing)) => {
                 used_gpu = true;
-                gpu_adapter = Some(engine.adapter_info());
-                gpu_compute_ms = Some(timing.compute_ms);
-                gpu_upload_ms = Some(timing.upload_ms);
                 engine.set_last_develop_params(dev_params);
                 analysis
             }
@@ -9578,28 +9232,12 @@ fn analyze_decoded_raw(
     let heatmap_p50 = quantile_opt(&gated_ln_r, 0.50);
     let heatmap_top = fr.peak_ln_r.or_else(|| quantile_opt(&gated_ln_r, 0.95));
 
-    let analysis_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
     Ok(AnalysisMetrics {
         af_state: af.aggregate.state,
         af_ln_r: af.aggregate.ln_r,
-        af_p75_state: af.p75_state,
-        af_p75_ln_r: af.p75_ln_r,
-        se_cov: af.aggregate.se_lnr_cov,
-        sigma_jk: af.sigma_jk,
-        se_tot: af.se_tot_photo,
-        af_clipped_frac: af.aggregate.clipped_frac,
         af_clipped_warn: af.af_clipped_warn,
-        in_focus_cells: fr.in_focus_cells,
-        noise_fit_kind: an.noise_fit.kind,
         low_snr: af.low_snr,
-        noise_model_suspect: an.gate.noise_model_suspect,
-        af_overlap: fr.af_overlap,
-        analysis_ms,
         used_gpu,
-        gpu_adapter,
-        gpu_compute_ms,
-        gpu_upload_ms,
         black_level,
         black_level_fix_enabled,
         black_level_fix,
@@ -9619,7 +9257,6 @@ fn run_stage2_analysis(
     gpu_engine: Option<&mut FocusGpuEngine>,
     black_level_fix_enabled: bool,
 ) -> Result<AnalysisMetrics, String> {
-    let t0 = Instant::now();
     let decoded = decode_raw_for_analysis(bytes, black_level_fix_enabled)?;
     analyze_decoded_raw(
         decoded,
@@ -9628,7 +9265,6 @@ fn run_stage2_analysis(
         params,
         gpu_engine,
         black_level_fix_enabled,
-        t0,
     )
 }
 

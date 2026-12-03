@@ -431,7 +431,8 @@ pub fn compute_aperture_verdict(
     sharpness_100pct: Option<SharpnessBand>,
     sharpness_4k: SharpnessBand,
 ) -> ApertureVerdict {
-    let Some(m) = magnification.filter(|&m| !is_infinity && m >= MACRO_VERDICT_MIN_MAGNIFICATION)
+    let Some(m) = magnification
+        .filter(|&m| !is_infinity && m.is_finite() && m >= MACRO_VERDICT_MIN_MAGNIFICATION)
     else {
         return ApertureVerdict::DiffractionOnly {
             band: sharpness_100pct.unwrap_or(sharpness_4k),
@@ -1000,5 +1001,38 @@ mod tests {
             }
         );
         assert_eq!(nikon.verdict.pill_label(), "Slight diff.");
+    }
+
+    #[test]
+    fn verdict_non_finite_magnification_falls_back_to_diffraction_only() {
+        let inf_verdict = compute_aperture_verdict(
+            11.0,
+            Some(f64::INFINITY),
+            false,
+            Medium::Underwater,
+            Some(SharpnessBand::SlightSoftening),
+            SharpnessBand::Clear,
+        );
+        assert_eq!(
+            inf_verdict,
+            ApertureVerdict::DiffractionOnly {
+                band: SharpnessBand::SlightSoftening
+            }
+        );
+
+        let nan_verdict = compute_aperture_verdict(
+            11.0,
+            Some(f64::NAN),
+            false,
+            Medium::Underwater,
+            None,
+            SharpnessBand::Clear,
+        );
+        assert_eq!(
+            nan_verdict,
+            ApertureVerdict::DiffractionOnly {
+                band: SharpnessBand::Clear
+            }
+        );
     }
 }
