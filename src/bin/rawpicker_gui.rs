@@ -25,7 +25,7 @@ use rawpicker::cube_lut::{self, CubeLut};
 use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::focus::{self, BayerLayout, FocusParams, Order, ReferenceStats, RegionState};
 use rawpicker::focus_gpu::{
-    DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams,
+    DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams, ToneAdjustments,
 };
 use rawpicker::gdrive::{
     execute_backup_plan, import_client_secret_file, load_client_config, load_saved_account_status,
@@ -150,6 +150,7 @@ enum WorkerCmd {
         path: PathBuf,
         display_source: DisplaySource,
         exposure_ev: f32,
+        tone: ToneAdjustments,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -161,6 +162,7 @@ enum WorkerCmd {
         job_id: u64,
         path: PathBuf,
         exposure_ev: f32,
+        tone: ToneAdjustments,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -179,6 +181,7 @@ enum WorkerCmd {
         display_source: DisplaySource,
         min_level: usize,
         exposure_ev: f32,
+        tone: ToneAdjustments,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -195,6 +198,7 @@ enum WorkerCmd {
         job_id: u64,
         path: PathBuf,
         exposure_ev: f32,
+        tone: ToneAdjustments,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -251,6 +255,26 @@ struct PyramidBundle {
     fallback: Option<([usize; 2], Vec<u8>)>,
 }
 
+fn tone_bits(t: ToneAdjustments) -> [u32; 5] {
+    [
+        t.contrast.to_bits(),
+        t.highlights.to_bits(),
+        t.shadows.to_bits(),
+        t.whites.to_bits(),
+        t.blacks.to_bits(),
+    ]
+}
+
+fn tone_from_bits(b: [u32; 5]) -> ToneAdjustments {
+    ToneAdjustments {
+        contrast: f32::from_bits(b[0]),
+        highlights: f32::from_bits(b[1]),
+        shadows: f32::from_bits(b[2]),
+        whites: f32::from_bits(b[3]),
+        blacks: f32::from_bits(b[4]),
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ExactScaleKey {
     path: PathBuf,
@@ -259,6 +283,7 @@ struct ExactScaleKey {
     target_h: usize,
     color_space: ColorSpace,
     exposure_ev_bits: u32,
+    tone_bits: [u32; 5],
     show_clip: bool,
     color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
@@ -315,6 +340,7 @@ struct RawDirectPayload {
     pyramid: PyramidBundle,
     develop_ms: f64,
     exposure_ev: f32,
+    tone: ToneAdjustments,
     color_space: ColorSpace,
     show_clip: bool,
     requested_color_mode: DevelopColorMode,
@@ -340,6 +366,7 @@ enum WorkerEvent {
         pyramid: PyramidBundle,
         develop_ms: f64,
         exposure_ev: f32,
+        tone: ToneAdjustments,
         color_space: ColorSpace,
         show_clip: bool,
         requested_color_mode: DevelopColorMode,
@@ -356,6 +383,7 @@ enum WorkerEvent {
         display_source: DisplaySource,
         color_space: ColorSpace,
         exposure_ev: f32,
+        tone: ToneAdjustments,
         show_clip: bool,
         requested_color_mode: DevelopColorMode,
         dcp_override: Option<PathBuf>,
@@ -610,6 +638,7 @@ struct RawPreview {
     pyramid: PyramidTextures,
     develop_ms: f64,
     exposure_ev: f32,
+    tone: ToneAdjustments,
     color_space: ColorSpace,
     show_clip: bool,
     requested_color_mode: DevelopColorMode,
@@ -709,6 +738,7 @@ struct RawPickerApp {
 
     display_source: DisplaySource,
     raw_exposure_ev: f32,
+    raw_tone: ToneAdjustments,
     raw_show_clip: bool,
     raw_use_dcp: bool,
     raw_use_cube_lut: bool,
@@ -827,6 +857,7 @@ impl RawPickerApp {
             status_error: None,
             display_source: DisplaySource::GpuRaw,
             raw_exposure_ev: 0.0,
+            raw_tone: ToneAdjustments::default(),
             raw_show_clip: false,
             raw_use_dcp: false,
             raw_use_cube_lut: true,
@@ -1484,6 +1515,7 @@ impl RawPickerApp {
                     && item.analysis.as_ref().is_some_and(|a| a.used_gpu)
                     && !item.raw_preview.as_ref().is_some_and(|rp| {
                         (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
+                            && tone_bits(rp.tone) == tone_bits(self.raw_tone)
                             && rp.color_space == self.display_color_space
                             && rp.show_clip == self.raw_show_clip
                             && rp.requested_color_mode == desired_color_mode
@@ -1519,6 +1551,7 @@ impl RawPickerApp {
                 path,
                 display_source: self.display_source,
                 exposure_ev: self.raw_exposure_ev,
+                tone: self.raw_tone,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 color_mode: self.effective_color_mode(),
@@ -1600,6 +1633,7 @@ impl RawPickerApp {
                 path,
                 display_source: self.display_source,
                 exposure_ev: self.raw_exposure_ev,
+                tone: self.raw_tone,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 color_mode: self.effective_color_mode(),
@@ -1631,6 +1665,7 @@ impl RawPickerApp {
             job_id,
             path,
             exposure_ev: self.raw_exposure_ev,
+                tone: self.raw_tone,
             dst_color_space: self.display_color_space,
             show_clip: self.raw_show_clip,
             color_mode: self.effective_color_mode(),
@@ -1676,6 +1711,7 @@ impl RawPickerApp {
                     photo.analysis.as_ref().is_some_and(|a| a.used_gpu)
                         && !photo.raw_preview.as_ref().is_some_and(|rp| {
                             (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
+                                && tone_bits(rp.tone) == tone_bits(self.raw_tone)
                                 && rp.color_space == self.display_color_space
                                 && rp.show_clip == self.raw_show_clip
                                 && rp.requested_color_mode == desired_color_mode
@@ -1981,6 +2017,7 @@ impl RawPickerApp {
                     pyramid: bundle,
                     develop_ms,
                     exposure_ev,
+                    tone,
                     color_space,
                     show_clip,
                     requested_color_mode,
@@ -2017,6 +2054,7 @@ impl RawPickerApp {
                             pyramid,
                             develop_ms,
                             exposure_ev,
+                            tone,
                             color_space,
                             show_clip,
                             requested_color_mode,
@@ -2038,6 +2076,7 @@ impl RawPickerApp {
                     display_source,
                     color_space,
                     exposure_ev,
+                    tone,
                     show_clip,
                     requested_color_mode,
                     dcp_override,
@@ -2079,6 +2118,7 @@ impl RawPickerApp {
                                 if black_level_fix_enabled == self.black_level_fix_enabled {
                                     if let Some(ref mut rp) = entry.raw_preview {
                                         if (rp.exposure_ev - exposure_ev).abs() <= 1e-4
+                                            && tone_bits(rp.tone) == tone_bits(tone)
                                             && rp.color_space == color_space
                                             && rp.show_clip == show_clip
                                             && rp.requested_color_mode == requested_color_mode
@@ -2291,6 +2331,7 @@ impl RawPickerApp {
             pyramid,
             develop_ms: payload.develop_ms,
             exposure_ev: payload.exposure_ev,
+            tone: payload.tone,
             color_space: payload.color_space,
             show_clip: payload.show_clip,
             requested_color_mode: payload.requested_color_mode,
@@ -2394,6 +2435,7 @@ impl RawPickerApp {
                 job_id,
                 path: target_path.clone(),
                 exposure_ev: self.raw_exposure_ev,
+                tone: self.raw_tone,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 color_mode: self.effective_color_mode(),
@@ -4256,72 +4298,198 @@ impl RawPickerApp {
 
                     let (v_bg, v_fg) = verdict_pill_colors(opt.verdict);
                     ui.horizontal(|ui| {
-                        ui.strong("Optics (UW)");
+                        ui.strong("Optics Performance");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             draw_pill(ui, &opt.verdict.pill_label(), v_bg, v_fg);
                         });
                     });
                     ui.add_space(4.0);
 
-                    // Row 1: N_eff + Target range (macro) or Limit (diffraction-only)
+                    let has_macro_dist = !opt.is_infinity
+                        && opt
+                            .magnification
+                            .is_some_and(|m| m >= optics::MACRO_VERDICT_MIN_MAGNIFICATION);
+
                     let source_tag = match opt.effective_source {
                         optics::EffectiveApertureSource::EstimatedFromMagnification => " (est)",
                         optics::EffectiveApertureSource::NominalOnly => " (nom)",
                         optics::EffectiveApertureSource::NikonExif
                         | optics::EffectiveApertureSource::SonyFNumber2 => "",
                     };
-                    let n_eff_text = format!("N_eff f/{:.1}{source_tag}", opt.effective_f_number);
-                    let target_text = if let Some((tmin, tmax)) = opt.verdict.target_range() {
-                        Some(format!("Target f/{tmin:.1}-{tmax:.1}"))
-                    } else {
-                        opt.body_thresholds
-                            .map(|th| format!("Limit f/{:.1}", th.onset_n_eff))
-                    };
                     ui.horizontal(|ui| {
-                        ui.small(n_eff_text);
-                        if let Some(t) = target_text {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.small(t);
-                                },
+                        ui.small(
+                            egui::RichText::new(if has_macro_dist {
+                                "Effective Aperture"
+                            } else {
+                                "Aperture vs. Diffraction Limit"
+                            })
+                            .color(egui::Color32::from_gray(155)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.small(
+                                egui::RichText::new(format!(
+                                    "f/{:.1}{source_tag}",
+                                    opt.effective_f_number
+                                ))
+                                .monospace()
+                                .strong()
+                                .color(v_fg),
                             );
+                        });
+                    });
+
+                    // Visual log-scale aperture range bar (f/2.0 .. f/16)
+                    let bar_w = ui.available_width().max(120.0);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, 16.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    let track_y = bar_rect.center().y;
+                    let track_rect = egui::Rect::from_min_max(
+                        egui::pos2(bar_rect.left(), track_y - 3.0),
+                        egui::pos2(bar_rect.right(), track_y + 3.0),
+                    );
+                    painter.rect_filled(
+                        track_rect,
+                        egui::CornerRadius::same(3),
+                        egui::Color32::from_rgb(38, 44, 48),
+                    );
+                    let f_min = 2.0_f64;
+                    let f_max = 16.0_f64;
+                    let map_f = |f: f64| -> f32 {
+                        let t = ((f.clamp(f_min, f_max).ln() - f_min.ln())
+                            / (f_max.ln() - f_min.ln())) as f32;
+                        bar_rect.left() + t * bar_rect.width()
+                    };
+                    if let Some((tmin, tmax)) = opt.verdict.target_range() {
+                        let x0 = map_f(tmin);
+                        let x1 = map_f(tmax).max(x0 + 4.0);
+                        let band_rect = egui::Rect::from_min_max(
+                            egui::pos2(x0, track_y - 3.0),
+                            egui::pos2(x1, track_y + 3.0),
+                        );
+                        painter.rect_filled(
+                            band_rect,
+                            egui::CornerRadius::same(3),
+                            egui::Color32::from_rgb(16, 185, 129),
+                        );
+                    } else if let Some(th) = opt.body_thresholds {
+                        let x1 = map_f(th.onset_n_eff);
+                        let band_rect = egui::Rect::from_min_max(
+                            egui::pos2(bar_rect.left(), track_y - 3.0),
+                            egui::pos2(x1, track_y + 3.0),
+                        );
+                        painter.rect_filled(
+                            band_rect,
+                            egui::CornerRadius::same(3),
+                            egui::Color32::from_rgb(16, 185, 129),
+                        );
+                    }
+                    let cur_x = map_f(opt.effective_f_number);
+                    painter.circle_filled(
+                        egui::pos2(cur_x, track_y),
+                        5.0,
+                        v_fg,
+                    );
+                    painter.circle_stroke(
+                        egui::pos2(cur_x, track_y),
+                        5.0,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(15, 19, 22)),
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.small(
+                            egui::RichText::new("f/2.0")
+                                .monospace()
+                                .color(egui::Color32::from_gray(120)),
+                        );
+                        if let Some((tmin, tmax)) = opt.verdict.target_range() {
+                            ui.small(
+                                egui::RichText::new(format!("  Target f/{tmin:.1}-{tmax:.1}"))
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(16, 185, 129)),
+                            );
+                        } else if let Some(th) = opt.body_thresholds {
+                            ui.small(
+                                egui::RichText::new(format!("  Onset f/{:.1}", th.onset_n_eff))
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(16, 185, 129)),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.small(
+                                egui::RichText::new("f/16")
+                                    .monospace()
+                                    .color(egui::Color32::from_gray(120)),
+                            );
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 3 compact dark metric tiles
+                    let tiles: [(&str, String, egui::Color32); 3] = if has_macro_dist {
+                        let dist_str = opt
+                            .focus_distance_m
+                            .map(|d| format!("{d:.2} m"))
+                            .unwrap_or_else(|| "--".to_string());
+                        let mag_str = opt
+                            .magnification
+                            .filter(|&m| m > 1e-4)
+                            .map(|m| format!("1:{:.1}", 1.0 / m))
+                            .unwrap_or_else(|| "--".to_string());
+                        let dof_str = opt
+                            .shot_balanced_dof_mm
+                            .map(|d| format!("{d:.2} mm"))
+                            .unwrap_or_else(|| "--".to_string());
+                        [
+                            ("Focus Dist", dist_str, egui::Color32::from_gray(235)),
+                            ("Magnif.", mag_str, egui::Color32::from_gray(235)),
+                            ("DoF", dof_str, egui::Color32::from_gray(235)),
+                        ]
+                    } else {
+                        let airy_str = opt
+                            .airy_disk_px
+                            .map(|p| format!("{p:.1} px"))
+                            .unwrap_or_else(|| "--".to_string());
+                        let (view100_str, view100_col) = opt
+                            .sharpness_100pct
+                            .map(|b| (b.label().to_string(), sharpness_band_color(b)))
+                            .unwrap_or_else(|| ("--".to_string(), egui::Color32::from_gray(180)));
+                        let k4_str = opt.sharpness_4k.label().to_string();
+                        let k4_col = sharpness_band_color(opt.sharpness_4k);
+                        [
+                            ("Airy Disk", airy_str, egui::Color32::from_gray(235)),
+                            ("100% View", view100_str, view100_col),
+                            ("4K Output", k4_str, k4_col),
+                        ]
+                    };
+
+                    ui.columns(3, |cols| {
+                        for (col, (lbl, val, val_col)) in cols.iter_mut().zip(tiles.iter()) {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(20, 24, 28))
+                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 52)))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(6, 5))
+                                .show(col, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.small(
+                                        egui::RichText::new(*lbl)
+                                            .size(10.0)
+                                            .color(egui::Color32::from_gray(140)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(val)
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(*val_col),
+                                    );
+                                });
                         }
                     });
 
-                    // Row 2: Magnification / Focus distance / DoF or diffraction-only reason
-                    let row2 = if opt.is_infinity {
-                        "Focus: inf (diffraction only)".to_string()
-                    } else if let Some(m) = opt.magnification {
-                        if m >= optics::MACRO_VERDICT_MIN_MAGNIFICATION {
-                            let dof = opt.shot_balanced_dof_mm.unwrap_or(0.0);
-                            if let Some(dist) = opt.focus_distance_m {
-                                format!("m {m:.2} ({dist:.2}m)  |  DoF {dof:.2} mm")
-                            } else {
-                                format!("m {m:.2}  |  DoF {dof:.2} mm")
-                            }
-                        } else {
-                            format!("Non-macro (m {m:.2}) - diffraction only")
-                        }
-                    } else {
-                        "No focus dist (diffraction only)".to_string()
-                    };
-                    ui.small(row2);
-
-                    // Row 3: 100% sharpness band + 4K sharpness band
-                    if let (Some(band), Some(apx)) = (opt.sharpness_100pct, opt.airy_disk_px) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.small(
-                                egui::RichText::new(format!("100%: {} ({apx:.1} px)", band.label()))
-                                    .color(sharpness_band_color(band)),
-                            );
-                            ui.small(format!("  |  4K: {}", opt.sharpness_4k.label()));
-                        });
-                    } else {
-                        ui.small(format!("4K: {}", opt.sharpness_4k.label()));
-                    }
-
+                    ui.add_space(4.0);
                     egui::CollapsingHeader::new("Details")
                         .default_open(false)
                         .show(ui, |ui| {
@@ -4394,6 +4562,129 @@ impl RawPickerApp {
                     ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
                 }
             });
+
+        // Tone card (6 live GPU sliders: Exposure + Contrast/Highlights/Shadows/Whites/Blacks)
+        ui.add_space(8.0);
+        let mut tone_changed = false;
+        let raw_active = self.display_source == DisplaySource::RawDirect;
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.strong("Tone");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let is_default = self.raw_exposure_ev.abs() <= 1e-4
+                            && self.raw_tone.is_identity();
+                        if ui
+                            .add_enabled(!is_default, egui::Button::new("Reset").small())
+                            .clicked()
+                        {
+                            self.raw_exposure_ev = 0.0;
+                            self.raw_tone = ToneAdjustments::default();
+                            tone_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                ui.add_enabled_ui(raw_active, |ui| {
+                    egui::Grid::new("tone_sliders_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.small("Exposure");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.raw_exposure_ev, -3.0..=3.0)
+                                        .step_by(0.05)
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                tone_changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.small("Contrast");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.raw_tone.contrast, -100.0..=100.0)
+                                        .step_by(1.0)
+                                        .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                tone_changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.small("Highlights");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.raw_tone.highlights,
+                                        -100.0..=100.0,
+                                    )
+                                    .step_by(1.0)
+                                    .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                tone_changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.small("Shadows");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.raw_tone.shadows, -100.0..=100.0)
+                                        .step_by(1.0)
+                                        .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                tone_changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.small("Whites");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.raw_tone.whites, -100.0..=100.0)
+                                        .step_by(1.0)
+                                        .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                tone_changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.small("Blacks");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.raw_tone.blacks, -100.0..=100.0)
+                                        .step_by(1.0)
+                                        .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                tone_changed = true;
+                            }
+                            ui.end_row();
+                        });
+                });
+                if !raw_active {
+                    ui.small(
+                        egui::RichText::new("Switch to RAW [R] for live Tone adjustments")
+                            .color(egui::Color32::from_gray(135)),
+                    );
+                }
+            });
+        if tone_changed && raw_active {
+            self.request_redevelop_raw();
+        }
 
         // Black Level Fix & Export card (Nikon Z8/Z9 lossless NEF writer only)
         let mut export_clicked = false;
@@ -4777,6 +5068,7 @@ impl RawPickerApp {
             DisplaySource::GpuRaw => {
                 if let Some(ref rp) = photo.raw_preview {
                     let rp_matches = (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
+                        && tone_bits(rp.tone) == tone_bits(self.raw_tone)
                         && rp.color_space == self.display_color_space
                         && rp.show_clip == self.raw_show_clip
                         && rp.requested_color_mode == desired_color_mode
@@ -4819,6 +5111,7 @@ impl RawPickerApp {
                     display_source: src,
                     min_level: req_min_level,
                     exposure_ev: self.raw_exposure_ev,
+                tone: self.raw_tone,
                     dst_color_space: self.display_color_space,
                     show_clip: self.raw_show_clip,
                     color_mode: desired_color_mode,
@@ -4843,6 +5136,7 @@ impl RawPickerApp {
                         target_h,
                         color_space: self.display_color_space,
                         exposure_ev_bits: 0,
+                        tone_bits: tone_bits(ToneAdjustments::default()),
                         show_clip: false,
                         color_mode: DevelopColorMode::Linear,
                         dcp_override: None,
@@ -4855,6 +5149,7 @@ impl RawPickerApp {
                         target_h,
                         color_space: self.display_color_space,
                         exposure_ev_bits: self.raw_exposure_ev.to_bits(),
+                        tone_bits: tone_bits(self.raw_tone),
                         show_clip: self.raw_show_clip,
                         color_mode: desired_color_mode,
                         dcp_override: desired_dcp_override,
@@ -5024,42 +5319,86 @@ impl RawPickerApp {
 }
 
 fn render_focus_sharpness_card(ui: &mut egui::Ui, m: &AnalysisMetrics) {
-    const SHARPNESS_TIP: &str =
-        "AF-region focus sharpness score (lnR; higher = sharper, matches Grid View badge).";
+    const SHARPNESS_TIP:
+        &str = "AF-region focus sharpness percentage mapped from linear-RAW lnR (higher = sharper).";
 
-    ui.horizontal(|ui| {
-        ui.label("Sharpness").on_hover_text(SHARPNESS_TIP);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            match (m.af_state, m.af_ln_r) {
-                (RegionState::Detected, Some(v)) => {
-                    ui.label(
-                        egui::RichText::new(format!("{v:.2}"))
-                            .monospace()
-                            .strong()
-                            .size(16.0)
-                            .color(egui::Color32::from_rgb(0, 235, 175)),
-                    )
-                    .on_hover_text(SHARPNESS_TIP);
-                }
-                _ => {
-                    let status = match m.af_state {
-                        RegionState::NotDetected | RegionState::Detected => "Not detected",
-                        state => state.label(),
-                    };
-                    ui.label(
-                        egui::RichText::new(status).color(egui::Color32::from_gray(165)),
-                    )
-                    .on_hover_text(SHARPNESS_TIP);
-                }
+    match (m.af_state, m.af_ln_r) {
+        (RegionState::Detected, Some(v)) => {
+            let pct = focus::sharpness_percent_from_ln_r(v as f32);
+            let grade = focus::sharpness_grade_from_percent(pct);
+            let (grade_label, grade_bg, grade_fg) = match grade {
+                focus::SharpnessGrade::Sharp => (
+                    "Sharp",
+                    egui::Color32::from_rgb(12, 54, 40),
+                    egui::Color32::from_rgb(16, 185, 129),
+                ),
+                focus::SharpnessGrade::Soft => (
+                    "Soft",
+                    egui::Color32::from_rgb(66, 46, 12),
+                    egui::Color32::from_rgb(245, 158, 11),
+                ),
+                focus::SharpnessGrade::Oof => (
+                    "OOF",
+                    egui::Color32::from_rgb(68, 22, 22),
+                    egui::Color32::from_rgb(239, 68, 68),
+                ),
+            };
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{pct}%"))
+                        .monospace()
+                        .strong()
+                        .size(18.0)
+                        .color(grade_fg),
+                )
+                .on_hover_text(format!("lnR = {v:+.2}"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_pill(ui, grade_label, grade_bg, grade_fg);
+                });
+            });
+
+            ui.add_space(4.0);
+            let bar_w = ui.available_width().max(100.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(
+                bar_rect,
+                egui::CornerRadius::same(3),
+                egui::Color32::from_rgb(38, 44, 48),
+            );
+            let fill_w = (bar_rect.width() * (pct as f32 / 100.0)).clamp(0.0, bar_rect.width());
+            if fill_w > 0.5 {
+                let fill_rect = egui::Rect::from_min_max(
+                    bar_rect.min,
+                    egui::pos2(bar_rect.left() + fill_w, bar_rect.bottom()),
+                );
+                painter.rect_filled(fill_rect, egui::CornerRadius::same(3), grade_fg);
             }
-        });
-    });
 
-    ui.small(
-        egui::RichText::new("AF-region score (higher = sharper)")
-            .color(egui::Color32::from_gray(145)),
-    )
-    .on_hover_text(SHARPNESS_TIP);
+            ui.add_space(4.0);
+            ui.small(
+                egui::RichText::new(format!("AF-region score · lnR {v:+.2}"))
+                    .monospace()
+                    .color(egui::Color32::from_gray(145)),
+            )
+            .on_hover_text(SHARPNESS_TIP);
+        }
+        _ => {
+            let status = match m.af_state {
+                RegionState::NotDetected | RegionState::Detected => "Not detected",
+                state => state.label(),
+            };
+            ui.horizontal(|ui| {
+                ui.label("Sharpness").on_hover_text(SHARPNESS_TIP);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(status).color(egui::Color32::from_gray(165)))
+                        .on_hover_text(SHARPNESS_TIP);
+                });
+            });
+        }
+    }
 
     if m.af_clipped_warn || m.low_snr {
         ui.add_space(6.0);
@@ -5297,9 +5636,52 @@ fn draw_af_box_overlay(
     rect: egui::Rect,
     exif: &NikonExifSummary,
 ) {
-    let color = focus_result_color(exif.focus_result);
     let min_dim = rect.width().min(rect.height());
+    let emerald = egui::Color32::from_rgb(16, 185, 129);
+    let nikon_red = egui::Color32::from_rgb(239, 68, 68);
+    let color = match exif.vendor {
+        Vendor::Sony => emerald,
+        Vendor::Nikon => match (exif.focus_mode, exif.af_area_mode) {
+            (
+                _,
+                Some(
+                    AfAreaMode::Tracking3D
+                    | AfAreaMode::DynamicPoints3D(_)
+                    | AfAreaMode::Dynamic3D
+                    | AfAreaMode::DynamicWide3D,
+                ),
+            ) => nikon_red,
+            (FocusMode::AfC, _) => nikon_red,
+            (FocusMode::AfS, _) => emerald,
+            _ => focus_result_color(exif.focus_result),
+        },
+        Vendor::Unknown => focus_result_color(exif.focus_result),
+    };
 
+    if exif.vendor == Vendor::Sony {
+        if exif.af_tracking.is_some() {
+            draw_corner_brackets(painter, rect, color, 2.25, 0.25);
+            let inset = (min_dim * 0.12).clamp(3.0, 6.0);
+            let inner = rect.shrink(inset);
+            if inner.width() > 6.0 && inner.height() > 6.0 {
+                draw_dashed_rect(painter, inner, color, 1.5);
+            }
+        } else if exif.focus_mode == FocusMode::AfC {
+            draw_corner_brackets(painter, rect, color, 2.25, 0.26);
+            let c = rect.center();
+            let half = (min_dim * 0.14).clamp(3.0, 8.0);
+            let stroke = egui::Stroke::new(1.5, color);
+            painter.line_segment([c - egui::vec2(half, 0.0), c + egui::vec2(half, 0.0)], stroke);
+            painter.line_segment([c - egui::vec2(0.0, half), c + egui::vec2(0.0, half)], stroke);
+        } else {
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(2.0, color),
+                egui::StrokeKind::Middle,
+            );
+        }
+    } else {
     match exif.af_area_mode {
         Some(AfAreaMode::Pinpoint) => {
             painter.rect_stroke(
@@ -5423,18 +5805,27 @@ fn draw_af_box_overlay(
             draw_corner_brackets(painter, rect, color, 2.25, 0.22);
         }
         Some(AfAreaMode::Single) | _ => {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(2.0, color),
-                egui::StrokeKind::Middle,
-            );
-            let inset = (min_dim * 0.08).clamp(2.0, 5.0);
-            let inner = rect.shrink(inset);
-            if inner.width() > 6.0 && inner.height() > 6.0 {
-                draw_corner_brackets(painter, inner, color, 1.75, 0.2);
+            if exif.vendor == Vendor::Nikon && exif.focus_mode == FocusMode::AfC {
+                draw_corner_brackets(painter, rect, color, 2.5, 0.26);
+            } else {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(2.0, color),
+                    egui::StrokeKind::Middle,
+                );
+                if exif.vendor == Vendor::Nikon && exif.focus_mode == FocusMode::AfS {
+                    painter.circle_filled(rect.center(), 2.5, color);
+                } else {
+                    let inset = (min_dim * 0.08).clamp(2.0, 5.0);
+                    let inner = rect.shrink(inset);
+                    if inner.width() > 6.0 && inner.height() > 6.0 {
+                        draw_corner_brackets(painter, inner, color, 1.75, 0.2);
+                    }
+                }
             }
         }
+    }
     }
 
     let caps = caps_for_vendor_model(
@@ -6633,6 +7024,7 @@ struct ResidentPyramid {
     exif: NikonExifSummary,
     color_space: ColorSpace,
     exposure_ev: f32,
+    tone: ToneAdjustments,
     show_clip: bool,
     requested_color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
@@ -6817,6 +7209,7 @@ fn decode_and_send_embedded_jpeg(
         exif: exif.clone(),
         color_space: exif.color_space,
         exposure_ev: 0.0,
+        tone: ToneAdjustments::default(),
         show_clip: false,
         requested_color_mode: DevelopColorMode::Linear,
         dcp_override: None,
@@ -6902,6 +7295,7 @@ fn enqueue_worker_cmd(
             job_id: new_id,
             ref path,
             exposure_ev: new_ev,
+            tone: new_tone,
             dst_color_space: new_cs,
             show_clip: new_clip,
             color_mode: new_mode,
@@ -6917,6 +7311,7 @@ fn enqueue_worker_cmd(
             if let Some(WorkerCmd::LoadPhoto {
                 display_source: cur_src,
                 exposure_ev: cur_ev,
+                tone: cur_tone,
                 dst_color_space: cur_cs,
                 show_clip: cur_clip,
                 color_mode: cur_mode,
@@ -6928,6 +7323,7 @@ fn enqueue_worker_cmd(
             {
                 *cur_src = DisplaySource::GpuRaw;
                 *cur_ev = new_ev;
+                *cur_tone = new_tone;
                 *cur_cs = new_cs;
                 *cur_clip = new_clip;
                 *cur_mode = new_mode;
@@ -6989,6 +7385,7 @@ fn enqueue_worker_cmd(
             display_source: new_src,
             min_level: new_min,
             exposure_ev: new_ev,
+            tone: new_tone,
             dst_color_space: new_cs,
             show_clip: new_clip,
             color_mode: new_mode,
@@ -7006,6 +7403,7 @@ fn enqueue_worker_cmd(
                     display_source,
                     min_level,
                     exposure_ev,
+                    tone,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -7016,6 +7414,7 @@ fn enqueue_worker_cmd(
                     if *job_id == new_id && p == path && *display_source == new_src {
                         *min_level = (*min_level).min(new_min);
                         *exposure_ev = new_ev;
+                        *tone = new_tone;
                         *dst_color_space = new_cs;
                         *show_clip = new_clip;
                         *color_mode = new_mode;
@@ -7037,6 +7436,7 @@ fn enqueue_worker_cmd(
             job_id,
             path,
             exposure_ev,
+            tone,
             dst_color_space,
             show_clip,
             color_mode,
@@ -7058,6 +7458,7 @@ fn enqueue_worker_cmd(
                     job_id,
                     path,
                     exposure_ev,
+                    tone,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -7101,6 +7502,7 @@ fn resident_pyramid_matches_request(
     path: &Path,
     display_source: DisplaySource,
     exposure_ev_bits: u32,
+    tone: ToneAdjustments,
     color_space: ColorSpace,
     show_clip: bool,
     color_mode: DevelopColorMode,
@@ -7114,6 +7516,7 @@ fn resident_pyramid_matches_request(
         DisplaySource::EmbeddedJpeg => true,
         DisplaySource::GpuRaw => {
             rp.exposure_ev.to_bits() == exposure_ev_bits
+                && tone_bits(rp.tone) == tone_bits(tone)
                 && rp.color_space == color_space
                 && rp.show_clip == show_clip
                 && rp.requested_color_mode == color_mode
@@ -7157,6 +7560,7 @@ fn worker_loop(
                     path,
                     display_source,
                     exposure_ev,
+                    tone,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -7258,8 +7662,9 @@ fn worker_loop(
                                 }
                                 if used_gpu {
                                     if let Some(ref mut engine) = gpu_engine {
-                                        if let Ok(dev_out) = engine.develop_resident_raw(
+                                        if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                                             exposure_ev,
+                                            tone,
                                             dst_color_space,
                                             show_clip,
                                             color_mode,
@@ -7284,6 +7689,7 @@ fn worker_loop(
                                                     exif: exif.clone(),
                                                     color_space: dst_color_space,
                                                     exposure_ev,
+                                                    tone,
                                                     show_clip,
                                                     requested_color_mode: color_mode,
                                                     dcp_override: resolved_dcp.dcp_override.clone(),
@@ -7298,6 +7704,7 @@ fn worker_loop(
                                                         pyramid: pyramid_bundle,
                                                         develop_ms: dev_out.develop_ms,
                                                         exposure_ev,
+                                                        tone,
                                                         color_space: dst_color_space,
                                                         show_clip,
                                                         requested_color_mode: color_mode,
@@ -7512,6 +7919,7 @@ fn worker_loop(
                     job_id,
                     path,
                     exposure_ev,
+                    tone,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -7565,8 +7973,9 @@ fn worker_loop(
                     engine.set_cube_lut(active_cube);
                     engine.set_dcp_profile(resolved_dcp.profile);
 
-                    if let Ok(dev_out) = engine.develop_resident_raw(
+                    if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                         exposure_ev,
+                        tone,
                         dst_color_space,
                         show_clip,
                         color_mode,
@@ -7585,6 +7994,7 @@ fn worker_loop(
                                 exif: exif.clone(),
                                 color_space: dst_color_space,
                                 exposure_ev,
+                                tone,
                                 show_clip,
                                 requested_color_mode: color_mode,
                                 dcp_override: resolved_dcp.dcp_override.clone(),
@@ -7597,6 +8007,7 @@ fn worker_loop(
                                 pyramid: pyramid_bundle,
                                 develop_ms: dev_out.develop_ms,
                                 exposure_ev,
+                                tone,
                                 color_space: dst_color_space,
                                 show_clip,
                                 requested_color_mode: color_mode,
@@ -7617,6 +8028,7 @@ fn worker_loop(
                     display_source,
                     min_level,
                     exposure_ev,
+                    tone,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -7638,6 +8050,7 @@ fn worker_loop(
                             &path,
                             display_source,
                             exposure_ev.to_bits(),
+                            tone,
                             dst_color_space,
                             show_clip,
                             color_mode,
@@ -7658,6 +8071,7 @@ fn worker_loop(
                                         color_space: exif.color_space,
                                         exif,
                                         exposure_ev: 0.0,
+                                        tone: ToneAdjustments::default(),
                                         show_clip: false,
                                         requested_color_mode: DevelopColorMode::Linear,
                                         dcp_override: None,
@@ -7701,8 +8115,9 @@ fn worker_loop(
                                         );
                                         engine.set_cube_lut(active_cube);
                                         engine.set_dcp_profile(resolved_dcp.profile);
-                                        if let Ok(dev_out) = engine.develop_resident_raw(
+                                        if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                                             exposure_ev,
+                                            tone,
                                             dst_color_space,
                                             show_clip,
                                             color_mode,
@@ -7717,6 +8132,7 @@ fn worker_loop(
                                                 exif,
                                                 color_space: dst_color_space,
                                                 exposure_ev,
+                                                tone,
                                                 show_clip,
                                                 requested_color_mode: color_mode,
                                                 dcp_override: resolved_dcp.dcp_override,
@@ -7744,6 +8160,7 @@ fn worker_loop(
                             &path,
                             display_source,
                             exposure_ev.to_bits(),
+                            tone,
                             dst_color_space,
                             show_clip,
                             color_mode,
@@ -7769,6 +8186,7 @@ fn worker_loop(
                                         display_source,
                                         color_space: rp.color_space,
                                         exposure_ev: rp.exposure_ev,
+                                        tone: rp.tone,
                                         show_clip: rp.show_clip,
                                         requested_color_mode: rp.requested_color_mode,
                                         dcp_override: rp.dcp_override.clone(),
@@ -7796,6 +8214,7 @@ fn worker_loop(
                             &key.path,
                             key.display_source,
                             key.exposure_ev_bits,
+                            tone_from_bits(key.tone_bits),
                             key.color_space,
                             key.show_clip,
                             key.color_mode,
@@ -7816,6 +8235,7 @@ fn worker_loop(
                                         color_space: exif.color_space,
                                         exif,
                                         exposure_ev: 0.0,
+                                        tone: ToneAdjustments::default(),
                                         show_clip: false,
                                         requested_color_mode: DevelopColorMode::Linear,
                                         dcp_override: None,
@@ -7858,8 +8278,9 @@ fn worker_loop(
                                         engine.set_cube_lut(active_cube);
                                         engine.set_dcp_profile(resolved_dcp.profile);
                                         let ev = f32::from_bits(key.exposure_ev_bits);
-                                        if let Ok(dev_out) = engine.develop_resident_raw(
+                                        if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                                             ev,
+                                            tone_from_bits(key.tone_bits),
                                             key.color_space,
                                             key.show_clip,
                                             key.color_mode,
@@ -7874,6 +8295,7 @@ fn worker_loop(
                                                 exif,
                                                 color_space: key.color_space,
                                                 exposure_ev: ev,
+                                                tone: tone_from_bits(key.tone_bits),
                                                 show_clip: key.show_clip,
                                                 requested_color_mode: key.color_mode,
                                                 dcp_override: resolved_dcp.dcp_override,
@@ -7896,6 +8318,7 @@ fn worker_loop(
                             &key.path,
                             key.display_source,
                             key.exposure_ev_bits,
+                            tone_from_bits(key.tone_bits),
                             key.color_space,
                             key.show_clip,
                             key.color_mode,
@@ -7937,6 +8360,7 @@ fn worker_loop(
                     job_id,
                     path,
                     exposure_ev,
+                    tone,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -8061,8 +8485,9 @@ fn worker_loop(
                         egui_ctx.request_repaint();
                         continue;
                     };
-                    let Ok(dev_out) = engine.develop_resident_raw(
+                    let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                         exposure_ev,
+                        tone,
                         dst_color_space,
                         show_clip,
                         color_mode,
@@ -8099,6 +8524,7 @@ fn worker_loop(
                         pyramid: pyramid_bundle,
                         develop_ms: dev_out.develop_ms,
                         exposure_ev,
+                        tone,
                         color_space: dst_color_space,
                         show_clip,
                         requested_color_mode: color_mode,
