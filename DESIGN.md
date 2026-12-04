@@ -126,8 +126,8 @@ spacing:
 
 # rawpicker Design System — Obsidian Studio
 
-> Canonical UI specification aligned from Google Stitch project `1692724346766791162` (Design System `dfe32900cb654e35acbfae1a4e7160e3` + 8 canonical desktop screens).
-> Where the raw Stitch `designMd` prose differed from the YAML tokens and generated screens (legacy hex codes and left-side filmstrip), this document resolves all conflicts in favor of the **YAML tokens and the 8 canonical Stitch screens**.
+> Canonical UI specification aligned from Google Stitch project `1692724346766791162` (Design System `dfe32900cb654e35acbfae1a4e7160e3` + 14 canonical desktop screens).
+> Where the raw Stitch `designMd` prose differed from the YAML tokens and generated screens (legacy hex codes and left-side filmstrip), this document resolves all conflicts in favor of the **YAML tokens and the 14 canonical Stitch screens**.
 
 ## 1. Brand & Style
 
@@ -159,8 +159,8 @@ spacing:
 | :--- | :--- | :--- | :--- |
 | Primary Accent | `primary` `#4edea3` | `from_rgb(78, 222, 163)` | Active tab text, active filmstrip ring (`2px`), Sharpness `%`, optimal optics dot |
 | Primary Action | `primary-container` `#10b981` | `from_rgb(16, 185, 129)` | Solid CTA fill (`on-primary: #003824`), Picked dot, Sharp badge, Sony/AF-S boxes |
-| Reject / OOF | `tertiary-container` `#fc7c78` / `#ef4444` | `from_rgb(252, 124, 120)` / `from_rgb(239, 68, 68)` | Rejected dot, OOF badge (`<50%`), Nikon AF-C/Tracking boxes, diffraction red zone |
-| Warning / BL Fix | Amber `#f59e0b` (tint `#451a03`) | `from_rgb(245, 158, 11)` | Soft sharpness (`50–79%`), Olympus M4/3 diffraction warning, Nikon Z8/Z9 Black Level Fix card |
+| Reject / OOF | `tertiary-container` `#fc7c78` / `#ef4444` | `from_rgb(252, 124, 120)` / `from_rgb(239, 68, 68)` | Rejected dot, OOF badge (`0–54%`), Nikon AF-C/Tracking boxes, diffraction red zone |
+| Warning / BL Fix | Amber `#f59e0b` (tint `#451a03`) | `from_rgb(245, 158, 11)` | Soft sharpness (`55–79%`), Olympus M4/3 diffraction warning, Nikon Z8/Z9 Black Level Fix card |
 | Canon AF | Blue `#3b82f6` | `from_rgb(59, 130, 246)` | Canon Servo AF / Tracking boxes and Inspector AF pill |
 | Olympus AF | Cyan `#06b6d4` | `from_rgb(6, 182, 212)` | Olympus C-AF / C-AF+TR boxes and Inspector AF pill |
 
@@ -203,7 +203,7 @@ Single non-wrapping horizontal bar divided into three zones (`px: 16px`):
   - Right: `Analyze All` (`auto_awesome`), `Sort: Capture Time ▾`, `Sharpness ≥ 80%` quick filter pill, and Thumbnail Size slider (`4`, `5`, `6` columns).
 - **Photo Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 8px`):**
   - **Thumbnail:** `3:2` aspect ratio (`object-cover` / cropped fill) on `#0c0e11` with optional vendor-styled AF box overlay.
-  - **Top-right Sharpness Pill:** Floating dark translucent pill (`rgba(12,14,17,0.82)`): `≥80%` emerald dot + `#4edea3`, `50–79%` amber dot + `#f59e0b`, `<50%` solid red/tertiary `OOF` pill.
+  - **Top-right Sharpness Pill:** Floating dark translucent pill (`rgba(12,14,17,0.82)`): `≥80%` emerald dot + `#4edea3`, `55–79%` amber dot + `#f59e0b`, `0–54%` solid red/tertiary `OOF` pill.
   - **Hover Triage Actions:** Pick (`check`) and Reject (`close`) circular/rounded icon buttons revealed on card hover.
   - **Footer:** Monospace filename (`on-surface`) + compact EXIF line (`f/11 · 1/250s · ISO 64`, `on-surface-variant`). Active/selected card uses `2px` `#4edea3` border.
 
@@ -234,7 +234,7 @@ Cards use `bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`, `p: 12px`, `gap
 5. **Card 2 — Focus Sharpness:**
    - Header: `Focus Sharpness` + level pill (`Sharp` / `Soft` / `OOF`).
    - Readout row: `20px` mono bold `{pct}%` + caption `AF-region score · Peak contrast`.
-   - Progress bar (`h: 8px`, `bg: #333538`, fill `#10b981`) with `1px` vertical threshold ticks at `50%` and `75%`.
+   - Progress bar (`h: 8px`, `bg: #333538`, fill `#10b981`) with `1px` vertical threshold ticks at `55%` and `80%`.
 6. **Card 3 — Tone:**
    - Header: `Tone` + `Reset` ghost button.
    - 6 horizontal rows (`gap: 16px`), each with `64px` label + custom studio slider + `40px` right-aligned tabular mono value:
@@ -249,6 +249,52 @@ Centered `480px` dialog (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`) 
 - **Export JPG body:** 3-col `Export Scope` (`Picked` / `Selected` / `All`), `Output Destination` + `Browse...` + subfolder/filename hint, 3-col `Color Space` (`sRGB` / `Adobe RGB` / `Display P3`), `JPEG Quality` slider (`1..100`) with badge (`95% · Maximum`), `Resize / Long Edge` dropdown (`Original Size`, `4K (3840px)`, `2048px Web`), and 3 checkboxes (`Include EXIF & GPS metadata`, `Apply Tone adjustments`, `Sharpen for Screen`).
 - **Export Fixed NEF body:** `Output Destination` + `Browse...` + subfolder `/NEF_Fixed` & `Append _BLFixed suffix` hint, `Black-Level Fix` status pill (`-1 LSB Applied`), and 3 checkboxes (`Preserve original EXIF, MakerNote & GPS metadata`, `Embed XMP sidecar (Pick/Reject & Tone)`, `Verify checksum after write`).
 
+### 5.5 Backup to Google Drive Dialog (Screen 9 · `274326b7a3324abda54daca5f78b2b8f`)
+Centered `560px` modal (`<= 620px` height, zero vertical scroll, `bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`) over `rgba(0, 0, 0, 0.62)` scrim, separated into 4 hairline-divided sections:
+1. **Account Row:** Emerald status dot + signed-in mono identity + secondary buttons `Import Client JSON...` and `Re-authenticate` (switches to amber warning banner when client JSON is missing or token expired).
+2. **Target Folder & Scope:** Single-line root folder input (`bg: #0c0e11`), mono destination preview (`<Root>/<YYYY>/<YYYY-MM-DD>/`), and recessed 3-way scope control (`All in folder` | `Picked only` | `Exclude Rejected`).
+3. **Pre-flight SHA-256 Deduplication:** `Scan & Check SHA-256` trigger + compact `2×3` `#0c0e11` metric tiles (`Total Selected`, `Already on Drive (Skipped)`, `New to Upload` in `#4edea3`, `Upload Size`, `Date Folders`, `Fallback Dates`).
+4. **Active Upload Progress:** Mono status line (`Uploading <file> (i / N) · pct%`), `8px` `#333538` progress bar with `#10b981` fill, and inline `Cancel` button.
+
+### 5.6 Pixel Peeping & Heatmap Overlay (Screen 10 · `7f0f7be7e0ba4bfdaeced2ef3e5ee200`)
+- Activated from Single View via `100%` / `200%` zoom or `Heatmap [H]` toggle (emerald active state in TopNavBar).
+- **Mutually exclusive viewport HUD pills** (`rgba(12,14,17,0.86)`, `border: 1px #3c4a42`):
+  - Top-left: `100% · 1:1 Pixel Peep · Double-click to Fit` (or `200% · Pan Active`).
+  - Bottom-center (when Heatmap ON): `Heatmap Opacity` studio slider (`0.00..1.00`, `#4edea3` thumb) + mono readout + compact `Low → Peak` color legend strip.
+
+### 5.7 TopNavBar Overflow & RAW Pipeline Popover (Screen 11 · `38827c73b6ce475da12ab0347e68abce`)
+Anchored `280px` floating popover (`bg: #1e2023`, `border: 1px #3c4a42`, `rounded: 10px`) below `more_horiz`, organized into 3 uppercase-labeled (`10px`) sections:
+1. **RAW PIPELINE:** `Camera Matching DCP` toggle + active profile mono caption, `Picture Control LUT` (`Auto (NX)` | `Off`), and `Black Level Fix (-1 LSB)` amber toggle.
+2. **INSPECTION:** `RAW Clipping Warning [C]` toggle (highlight red `#ef4444` / crushed-shadow blue `#3b82f6`). When active, a persistent dismissible top-left viewport pill `RAW Clip ON [C]` remains visible after the popover closes.
+3. **CLOUD & TOOLS:** `Backup to Google Drive...` entry opening Screen 9.
+
+### 5.8 Empty & Welcome State (Screen 12 · `256191117f764b44a462391b25683618`)
+- On launch with no folder loaded, Right Inspector and Bottom Filmstrip are hidden; TopNavBar shows muted `No folder loaded` with view/export controls disabled.
+- Centered `460px` Welcome Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`): emerald emblem, title `rawpicker`, 4 format pills (`.NEF` | `.ARW` | `.CR3` | `.ORF`), solid `#10b981` `Open Folder...` CTA, and mono CLI hint (`rawpicker /path/to/raws`). No dashed drag-and-drop frame.
+
+### 5.9 System States, Metrics, Thresholds & Badge Matrix (Screens 13 & 14)
+Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, System States, Feedback & Overlays) and **Screen 14** (`9d33c5c941d54db48db83b97673745f5`, Metrics, Thresholds & Badge States).
+
+- **Mutually Exclusive Viewport Overlays:** `RAW Clip [C]` (highlight red / shadow blue), `MF` amber badge, multi-point AF grid, and `200% · Pan Active` zoom HUD.
+- **Loading, Progress & Error States:** Viewport bottom-left GPU develop spinner (`Developing 14-bit RAW on GPU...`), Inspector `Analyzing 14-bit RAW...`, TopNavBar `Thumbs: i/N`, Grid `Analyze All` inline progress bar, global dark Toast (`#fc7c78` error / `#4edea3` success), Drive OAuth warning banners (`OAuth client JSON not imported` / `Re-authentication required`), and Grid Filtered Empty State with `Reset Filters` button.
+- **Optics `Details`, `EffectiveApertureSource`, `ApertureVerdict` & 6-Tier `SharpnessBand` (`src/optics.rs`):**
+  - `EffectiveApertureSource` short tags: `NikonExif` / `SonyFNumber2` → `cam` (no suffix in header), `EstimatedFromMagnification` → `est` (`(est)`), `NominalOnly` → `nom` (`(nom)`).
+  - `ApertureVerdict` states: `Optimal` (`#4edea3`), `ShallowDof` (`#bbcabf`), `StoppedDown` (`#f59e0b`), `DiffractionLimited` (`#fc7c78`), and `DiffractionOnly` (no focus distance, displays `SharpnessBand`).
+  - 6-tier `SharpnessBand`: `Clear`, `Slight softening`, `Starting to soften`, `Soft`, `Obviously soft`, `Severe`.
+- **Focus Sharpness, `RegionState`, Signal Warnings & EXIF `FocusResult` (`src/focus.rs`):**
+  - Sharpness grade thresholds: `80–100%` **Sharp** (`#4edea3`), `55–79%` **Soft** (`#f59e0b`), `0–54%` **OOF** (`#fc7c78`).
+  - `RegionState`: `NoTexture` (`no texture`, neutral muted pill), `NotDetected` (`not detected`, dashed neutral pill), `Detected` (numeric value).
+  - Signal warnings: `af_clipped_warn` (`clipped_frac > 0.02` → amber/orange `CLIP` pill) and `low_snr` (`z_low > 0.0 && z_{k+1} < z_low`, e.g. calibrated `z_low = 505.19` → amber `LOW SNR` pill).
+  - EXIF `FocusResult` pills: `Focus` (`#4edea3`), `OutOfFocus` (`OOF`, `#fc7c78`), `NotRecorded` (`n/a`, amber), `Unknown` (`?`, amber).
+- **RAW Pipeline `raw_state_badge` & DCP Errors:**
+  - Status pills: `RAW Ready` (`#4edea3`), `developing...` (amber spinner), `RAW fallback` (amber outline — showing embedded JPEG), `RAW unavailable` (`#fc7c78` outline).
+  - Inline truncated error text: `DCP: <err>` (`#fc7c78`, max 26 chars + tooltip).
+- **Black Level Fix Card & Grid Indicators:**
+  - Inspector card states (Nikon Z8/Z9 lossless NEF writer): `Black level fix: off`, `pending`, `applied (<N> px, thresholds [...])` (amber `#f59e0b`), `not needed` (muted).
+  - Grid thumbnail badges: amber `BL Issue` / teal `✓ BL Fixed` / violet `BL` pill (when applied without issue flag) with double-border highlight when selected.
+- **Tone Card — JPEG Mode Disabled State:**
+  - When `JPEG` view is active, the 6-slider Tone card renders dimmed/disabled with the inline prompt `Switch to RAW [R] for live Tone adjustments`.
+
 ## 6. 4-Vendor AF Box Format Spec (`af_spec.html`)
 
 | Vendor | AF-C | AF-S | Tracking |
@@ -258,7 +304,7 @@ Centered `480px` dialog (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`) 
 | **Nikon** (`Hybrid AF`) | `#ef4444` — Sharp 90° corner brackets (`2.2px`) | `#10b981` — Solid sharp rectangle (`2px`) + center filled dot (`r=2.5`) | `#ef4444` — Concentric double solid sharp rectangles (outer `2px`, inner `1.5px`) |
 | **Olympus** (`OM SYSTEM Fast AF`) | `#06b6d4` (`C-AF`) — Sharp corner brackets (`2px`) + 4 inward mid-edge ticks (`1.6px`) | `#10b981` (`S-AF`) — Solid sharp rectangle (`2px`) | `#06b6d4` (`C-AF+TR`) — Outer sharp corner brackets (`2px`) + inner solid rectangle (`1.6px`) |
 
-## 7. `egui 0.31` Implementation Mapping
+## 7. `egui 0.33` Implementation Mapping
 
 ### 7.1 Font & Icon Bundling
 - Disable reliance on stock `default_fonts` for primary UI; embed `Inter` (Regular/Medium/SemiBold) and `JetBrains Mono` (Regular/Medium) via `include_bytes!` into `egui::FontDefinitions` (`FontFamily::Proportional` and `FontFamily::Monospace`).
@@ -274,5 +320,5 @@ Centered `480px` dialog (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`) 
 1. `studio_segmented_control`: Recessed `#0c0e11` container with `#282a2d` active pill and `#4edea3` text.
 2. `studio_slider`: `2px` `#3c4a42` track, `10px` `#e2e2e6` circular thumb with `2px` `#0c0e11` stroke (hover `#4edea3`), double-click to reset to default.
 3. `optics_gauge`: Log-scale bar (`f/2.8..f/32` or `f/2.8..f/16`), band/zone overlays, floating mono label, and dot marker.
-4. `sharpness_bar`: `8px` pill bar with `50%` and `75%` vertical `1px` divider ticks.
+4. `sharpness_bar`: `8px` pill bar with `55%` and `80%` vertical `1px` divider ticks.
 5. `af_reticle_overlay`: Painter implementation of all 12 geometries in Section 6.
