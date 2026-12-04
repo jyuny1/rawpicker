@@ -34,7 +34,6 @@ use rawpicker::gdrive::{
 };
 use rawpicker::nef_writer::{self, NefExportReport};
 use rawpicker::optics::{self, ApertureVerdict, Medium as OpticsMedium, SharpnessBand};
-use rawpicker::pureraw::{self, PureRawPreset};
 use rawpicker::triage::{
     load_folder_triage, save_folder_triage, FolderTriageState, TriageMark,
 };
@@ -87,6 +86,24 @@ enum TriageFilter {
     Picked,
     Rejected,
     Unmarked,
+    BlIssue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    CaptureTime,
+    Filename,
+    Sharpness,
+}
+
+impl SortMode {
+    fn label(self) -> &'static str {
+        match self {
+            SortMode::CaptureTime => "Capture Time",
+            SortMode::Filename => "Filename",
+            SortMode::Sharpness => "Sharpness",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -382,17 +399,6 @@ enum WorkerEvent {
     },
 }
 
-enum PureRawActionStatus {
-    Running(String),
-    Success(String),
-    Error(String),
-}
-
-enum PureRawActionEvent {
-    Progress(String),
-    Finished(Result<String, String>),
-}
-
 enum ExportStatus {
     Running,
     Success(String),
@@ -680,6 +686,14 @@ struct RawPickerApp {
 
     triage_state: FolderTriageState,
     triage_filter: TriageFilter,
+    sort_mode: SortMode,
+    min_sharpness_80: bool,
+    grid_visible_indices: Vec<usize>,
+    grid_cache_dirty: bool,
+    grid_counts: (usize, usize, usize, usize),
+    bl_issue_count: usize,
+    bl_fixed_count: usize,
+    file_capture_raw: Vec<Option<String>>,
     auto_advance: bool,
 
     batch_analyze_gen: u64,
@@ -688,15 +702,6 @@ struct RawPickerApp {
     batch_analyze_total: usize,
     batch_analyze_cancel: Arc<AtomicBool>,
 
-    pureraw_exe: Option<PathBuf>,
-    pureraw_presets: Vec<PureRawPreset>,
-    pureraw_preset_idx: usize,
-    fix_bl_before_pureraw: bool,
-    pureraw_export_to_app_confirmed: bool,
-    pureraw_action_in_progress: bool,
-    pureraw_action_status: Option<PureRawActionStatus>,
-    pureraw_evt_tx: mpsc::Sender<PureRawActionEvent>,
-    pureraw_evt_rx: mpsc::Receiver<PureRawActionEvent>,
 
     loading_preview: bool,
     loading_analysis: bool,
@@ -771,10 +776,6 @@ impl RawPickerApp {
         });
 
         let (export_evt_tx, export_evt_rx) = mpsc::channel::<ExportEvent>();
-        let (pureraw_evt_tx, pureraw_evt_rx) = mpsc::channel::<PureRawActionEvent>();
-        let pureraw_exe = pureraw::find_pureraw5_exe();
-        let pureraw_presets = pureraw::discover_pureraw5_presets();
-        let pureraw_preset_idx = pureraw::preferred_batch_preset_index(&pureraw_presets);
 
         let mut app = Self {
             folder: None,
@@ -807,21 +808,20 @@ impl RawPickerApp {
             analyzed_badges: HashMap::new(),
             triage_state: FolderTriageState::default(),
             triage_filter: TriageFilter::All,
+            sort_mode: SortMode::CaptureTime,
+            min_sharpness_80: false,
+            grid_visible_indices: Vec::new(),
+            grid_cache_dirty: true,
+            grid_counts: (0, 0, 0, 0),
+            bl_issue_count: 0,
+            bl_fixed_count: 0,
+            file_capture_raw: Vec::new(),
             auto_advance: false,
             batch_analyze_gen: 0,
             batch_analyze_running: false,
             batch_analyze_done: 0,
             batch_analyze_total: 0,
             batch_analyze_cancel: Arc::new(AtomicBool::new(false)),
-            pureraw_exe,
-            pureraw_presets,
-            pureraw_preset_idx,
-            fix_bl_before_pureraw: false,
-            pureraw_export_to_app_confirmed: false,
-            pureraw_action_in_progress: false,
-            pureraw_action_status: None,
-            pureraw_evt_tx,
-            pureraw_evt_rx,
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
@@ -873,7 +873,8 @@ impl RawPickerApp {
                 self.files = files;
                 self.triage_state = restored_triage;
                 self.triage_filter = TriageFilter::All;
-                self.pureraw_export_to_app_confirmed = false;
+                self.min_sharpness_80 = false;
+                self.grid_cache_dirty = true;
                 self.gdrive.plan = None;
                 self.cache.clear();
                 self.analyzed_badges.clear();
@@ -908,7 +909,10 @@ impl RawPickerApp {
                 self.thumb_dirty = vec![false; self.files.len()];
                 self.header_tags = vec![None; self.files.len()];
                 self.file_caps = vec![None; self.files.len()];
+                self.file_capture_raw = vec![None; self.files.len()];
                 self.thumbs_done = 0;
+                self.grid_cache_dirty = true;
+                self.refresh_grid_cache();
 
                 if self.files.is_empty() {
                     self.selected_idx = None;
@@ -962,41 +966,122 @@ impl RawPickerApp {
             .unwrap_or(TriageMark::Unmarked)
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
-        self.files
-            .iter()
-            .enumerate()
-            .filter(|(_, path)| match self.triage_filter {
-                TriageFilter::All => true,
-                TriageFilter::Picked => self.mark_for_path(path) == TriageMark::Picked,
-                TriageFilter::Rejected => self.mark_for_path(path) == TriageMark::Rejected,
-                TriageFilter::Unmarked => self.mark_for_path(path) == TriageMark::Unmarked,
-            })
-            .map(|(i, _)| i)
-            .collect()
+    fn is_bl_fixed_path(&self, path: &Path) -> bool {
+        file_basename(path).is_some_and(|name| self.triage_state.bl_fixed_files.contains(&name))
     }
 
-    fn triage_counts(&self) -> (usize, usize, usize, usize) {
+    fn has_bl_issue_path(&self, path: &Path) -> bool {
+        self.analyzed_badges
+            .get(path)
+            .is_some_and(|b| b.bl_fix_applied)
+            && !self.is_bl_fixed_path(path)
+    }
+
+    /// Recomputes the filtered + sorted index list and summary counts when dirty.
+    fn refresh_grid_cache(&mut self) {
+        if !self.grid_cache_dirty {
+            return;
+        }
+        self.grid_cache_dirty = false;
+
         let all = self.files.len();
         let mut picked = 0usize;
         let mut rejected = 0usize;
+        let mut bl_issue = 0usize;
+        let mut bl_fixed = 0usize;
         for path in &self.files {
             match self.mark_for_path(path) {
                 TriageMark::Picked => picked += 1,
                 TriageMark::Rejected => rejected += 1,
                 TriageMark::Unmarked => {}
             }
+            if self.has_bl_issue_path(path) {
+                bl_issue += 1;
+            }
+            if self.is_bl_fixed_path(path) {
+                bl_fixed += 1;
+            }
         }
-        let unmarked = all.saturating_sub(picked + rejected);
-        (all, picked, rejected, unmarked)
+        self.grid_counts = (all, picked, rejected, all.saturating_sub(picked + rejected));
+        self.bl_issue_count = bl_issue;
+        self.bl_fixed_count = bl_fixed;
+
+        let mut visible: Vec<usize> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| {
+                let pass_filter = match self.triage_filter {
+                    TriageFilter::All => true,
+                    TriageFilter::Picked => self.mark_for_path(path) == TriageMark::Picked,
+                    TriageFilter::Rejected => self.mark_for_path(path) == TriageMark::Rejected,
+                    TriageFilter::Unmarked => self.mark_for_path(path) == TriageMark::Unmarked,
+                    TriageFilter::BlIssue => self.has_bl_issue_path(path),
+                };
+                if !pass_filter {
+                    return false;
+                }
+                if self.min_sharpness_80 {
+                    return self
+                        .analyzed_badges
+                        .get(*path)
+                        .and_then(|b| b.af_ln_r)
+                        .is_some_and(|v| {
+                            focus::sharpness_percent_from_ln_r(v as f32) >= 80
+                        });
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let names: Vec<String> = self
+            .files
+            .iter()
+            .map(|p| file_basename(p).unwrap_or_default())
+            .collect();
+        match self.sort_mode {
+            SortMode::Filename => {
+                visible.sort_by(|&a, &b| names[a].cmp(&names[b]).then(a.cmp(&b)));
+            }
+            SortMode::CaptureTime => {
+                visible.sort_by(|&a, &b| {
+                    let da = self.file_capture_raw.get(a).and_then(|d| d.as_deref());
+                    let db = self.file_capture_raw.get(b).and_then(|d| d.as_deref());
+                    let by_date = match (da, db) {
+                        (Some(x), Some(y)) => x.cmp(y),
+                        (Some(_), None) => CmpOrdering::Less,
+                        (None, Some(_)) => CmpOrdering::Greater,
+                        (None, None) => CmpOrdering::Equal,
+                    };
+                    by_date.then_with(|| names[a].cmp(&names[b])).then(a.cmp(&b))
+                });
+            }
+            SortMode::Sharpness => {
+                visible.sort_by(|&a, &b| {
+                    let ra = self.analyzed_badges.get(&self.files[a]).and_then(|x| x.af_ln_r);
+                    let rb = self.analyzed_badges.get(&self.files[b]).and_then(|x| x.af_ln_r);
+                    let by_r = match (ra, rb) {
+                        (Some(x), Some(y)) => y.total_cmp(&x),
+                        (Some(_), None) => CmpOrdering::Less,
+                        (None, Some(_)) => CmpOrdering::Greater,
+                        (None, None) => CmpOrdering::Equal,
+                    };
+                    by_r.then_with(|| names[a].cmp(&names[b])).then(a.cmp(&b))
+                });
+            }
+        }
+        self.grid_visible_indices = visible;
     }
 
-    fn picked_paths(&self) -> Vec<PathBuf> {
-        self.files
-            .iter()
-            .filter(|p| self.mark_for_path(p) == TriageMark::Picked)
-            .cloned()
-            .collect()
+    /// Returns the cached filtered + sorted indices. Callers that mutate state
+    /// must call `refresh_grid_cache` first (done by every mutator and per frame).
+    fn visible_indices(&self) -> Vec<usize> {
+        self.grid_visible_indices.clone()
+    }
+
+    fn triage_counts(&self) -> (usize, usize, usize, usize) {
+        self.grid_counts
     }
 
     fn save_current_triage(&mut self) {
@@ -1035,8 +1120,9 @@ impl RawPickerApp {
                 self.triage_state.marks.insert(name, next_mark);
             }
         }
-        self.pureraw_export_to_app_confirmed = false;
         self.save_current_triage();
+        self.grid_cache_dirty = true;
+        self.refresh_grid_cache();
 
         let new_visible = self.visible_indices();
         let still_visible = new_visible.contains(&idx);
@@ -1120,6 +1206,8 @@ impl RawPickerApp {
             return;
         }
         self.triage_filter = filter;
+        self.grid_cache_dirty = true;
+        self.refresh_grid_cache();
         let visible = self.visible_indices();
         if visible.is_empty() {
             if self.view_mode == ViewMode::Grid {
@@ -1190,302 +1278,6 @@ impl RawPickerApp {
             self.batch_analyze_running = false;
             self.status_error = Some("Background worker channel disconnected.".to_string());
         }
-    }
-
-    fn drain_pureraw_events(&mut self) {
-        while let Ok(evt) = self.pureraw_evt_rx.try_recv() {
-            match evt {
-                PureRawActionEvent::Progress(msg) => {
-                    self.pureraw_action_status = Some(PureRawActionStatus::Running(msg));
-                }
-                PureRawActionEvent::Finished(res) => {
-                    self.pureraw_action_in_progress = false;
-                    self.pureraw_action_status = Some(match res {
-                        Ok(msg) => PureRawActionStatus::Success(msg),
-                        Err(err) => PureRawActionStatus::Error(err),
-                    });
-                }
-            }
-        }
-    }
-
-    fn selected_pureraw_preset(&self) -> Option<&PureRawPreset> {
-        self.pureraw_presets.get(self.pureraw_preset_idx)
-    }
-
-    fn prepare_bl_fixed_paths_for_pureraw(
-        items: Vec<(PathBuf, u16)>,
-        out_dir: &Path,
-        tx: &mpsc::Sender<PureRawActionEvent>,
-        ctx: &egui::Context,
-    ) -> Result<(Vec<PathBuf>, usize, usize), String> {
-        let total = items.len();
-        let mut final_paths: Vec<PathBuf> = Vec::with_capacity(total);
-        let mut fixed_count = 0usize;
-        let mut reused_count = 0usize;
-
-        for (i, (src_path, black_level)) in items.into_iter().enumerate() {
-            let name = src_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("photo.NEF")
-                .to_string();
-            let _ = tx.send(PureRawActionEvent::Progress(format!(
-                "BL fix {}/{total}: {name}",
-                i + 1
-            )));
-            ctx.request_repaint();
-
-            if !is_z8_or_z9_header(&src_path) {
-                final_paths.push(src_path);
-                reused_count += 1;
-                continue;
-            }
-
-            let stem = src_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("photo");
-            let out_path = out_dir.join(format!("{stem}_fixed.NEF"));
-            match nef_writer::export_fixed_nef_file(&src_path, &out_path, black_level, false) {
-                Ok(report) => {
-                    if report.written && report.fix_result.applied {
-                        final_paths.push(report.out_path);
-                        fixed_count += 1;
-                    } else {
-                        final_paths.push(src_path);
-                        reused_count += 1;
-                    }
-                }
-                Err(err) => {
-                    return Err(format!("BL fix failed on {name}: {err}"));
-                }
-            }
-        }
-
-        Ok((final_paths, fixed_count, reused_count))
-    }
-
-    fn spawn_pureraw_with_bl_fix<F>(
-        &mut self,
-        ctx: &egui::Context,
-        picked: Vec<PathBuf>,
-        launch_label: String,
-        launch_fn: F,
-    ) where
-        F: FnOnce(&[PathBuf], usize, usize) -> Result<String, String> + Send + 'static,
-    {
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("Choose output folder for BL-fixed NEFs before PureRAW 5");
-        if let Some(ref cur) = self.folder {
-            dialog = dialog.set_directory(cur);
-        }
-        let Some(out_dir) = dialog.pick_folder() else {
-            return;
-        };
-
-        let items: Vec<(PathBuf, u16)> = picked
-            .into_iter()
-            .map(|p| {
-                let bl = self
-                    .cache
-                    .iter()
-                    .find(|c| c.path == p)
-                    .and_then(|c| c.analysis.as_ref())
-                    .map(|a| a.black_level)
-                    .unwrap_or(black_level_fix::BLACK_LEVEL_DEFAULT);
-                (p, bl)
-            })
-            .collect();
-
-        let total = items.len();
-        self.pureraw_action_in_progress = true;
-        self.pureraw_action_status = Some(PureRawActionStatus::Running(format!(
-            "Checking BL fix 0/{total}..."
-        )));
-
-        let tx = self.pureraw_evt_tx.clone();
-        let ctx_clone = ctx.clone();
-        thread::spawn(move || {
-            match Self::prepare_bl_fixed_paths_for_pureraw(items, &out_dir, &tx, &ctx_clone) {
-                Ok((final_paths, fixed_count, reused_count)) => {
-                    let _ = tx.send(PureRawActionEvent::Progress(launch_label));
-                    ctx_clone.request_repaint();
-                    let res = launch_fn(&final_paths, fixed_count, reused_count);
-                    let _ = tx.send(PureRawActionEvent::Finished(res));
-                }
-                Err(err) => {
-                    let _ = tx.send(PureRawActionEvent::Finished(Err(err)));
-                }
-            }
-            ctx_clone.request_repaint();
-        });
-    }
-
-    fn start_send_pureraw_batch(&mut self, ctx: &egui::Context) {
-        if self.pureraw_action_in_progress {
-            return;
-        }
-        let picked = self.picked_paths();
-        if picked.is_empty() {
-            return;
-        }
-        let Some(exe) = self.pureraw_exe.clone() else {
-            return;
-        };
-        let Some(preset) = self.selected_pureraw_preset().cloned() else {
-            return;
-        };
-        if !pureraw::batch_supported() {
-            if let Err(err) = pureraw::launch_pureraw_batch(&exe, &preset, &picked) {
-                self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
-            }
-            return;
-        }
-        if preset.smart_object && picked.len() > 1 {
-            return;
-        }
-        if preset.export_to_app && picked.len() > 1 && !self.pureraw_export_to_app_confirmed {
-            self.pureraw_export_to_app_confirmed = true;
-            return;
-        }
-        self.pureraw_export_to_app_confirmed = false;
-
-        if !(self.fix_bl_before_pureraw && self.any_picked_or_folder_has_bl_fix()) {
-            match pureraw::launch_pureraw_batch(&exe, &preset, &picked) {
-                Ok(_) => {
-                    self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
-                        "Sent {} picked RAWs to PureRAW 5 ({})",
-                        picked.len(),
-                        preset.name
-                    )));
-                }
-                Err(err) => {
-                    self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
-                }
-            }
-            return;
-        }
-
-        let total = picked.len();
-        let launch_label = format!("Launching PureRAW 5 ({})...", preset.name);
-        self.spawn_pureraw_with_bl_fix(
-            ctx,
-            picked,
-            launch_label,
-            move |final_paths, fixed_count, reused_count| {
-                pureraw::launch_pureraw_batch(&exe, &preset, final_paths).map(|_| {
-                    format!(
-                        "Sent {total} RAWs to PureRAW 5 ({fixed_count} BL-fixed, {reused_count} original)"
-                    )
-                })
-            },
-        );
-    }
-
-    fn start_open_pureraw_ui(&mut self, ctx: &egui::Context) {
-        if self.pureraw_action_in_progress {
-            return;
-        }
-        let picked = self.picked_paths();
-        if picked.is_empty() {
-            return;
-        }
-        let Some(exe) = self.pureraw_exe.clone() else {
-            return;
-        };
-
-        if !(self.fix_bl_before_pureraw && self.any_picked_or_folder_has_bl_fix()) {
-            match pureraw::launch_pureraw_ui(&exe, &picked) {
-                Ok(_) => {
-                    self.pureraw_action_status = Some(PureRawActionStatus::Success(format!(
-                        "Opened {} picked RAWs in PureRAW 5 UI",
-                        picked.len()
-                    )));
-                }
-                Err(err) => {
-                    self.pureraw_action_status = Some(PureRawActionStatus::Error(err));
-                }
-            }
-            return;
-        }
-
-        let total = picked.len();
-        self.spawn_pureraw_with_bl_fix(
-            ctx,
-            picked,
-            "Launching PureRAW 5 UI...".to_string(),
-            move |final_paths, fixed_count, reused_count| {
-                pureraw::launch_pureraw_ui(&exe, final_paths).map(|_| {
-                    format!(
-                        "Opened {total} RAWs in PureRAW 5 UI ({fixed_count} BL-fixed, {reused_count} original)"
-                    )
-                })
-            },
-        );
-    }
-
-    fn start_copy_picked(&mut self, ctx: &egui::Context) {
-        if self.pureraw_action_in_progress {
-            return;
-        }
-        let picked = self.picked_paths();
-        if picked.is_empty() {
-            return;
-        }
-        let mut dialog =
-            rfd::FileDialog::new().set_title("Choose destination folder for picked RAWs");
-        if let Some(ref cur) = self.folder {
-            dialog = dialog.set_directory(cur);
-        }
-        let Some(dest_dir) = dialog.pick_folder() else {
-            return;
-        };
-
-        let total = picked.len();
-        self.pureraw_action_in_progress = true;
-        self.pureraw_action_status = Some(PureRawActionStatus::Running(format!(
-            "Copying 0/{total}..."
-        )));
-
-        let tx = self.pureraw_evt_tx.clone();
-        let ctx_clone = ctx.clone();
-        thread::spawn(move || {
-            for (i, src) in picked.into_iter().enumerate() {
-                let Some(file_name) = src.file_name() else {
-                    continue;
-                };
-                let name_str = file_name.to_string_lossy().into_owned();
-                let dst = dest_dir.join(file_name);
-                if paths_refer_to_same_file_simple(&src, &dst) {
-                    let _ = tx.send(PureRawActionEvent::Finished(Err(
-                        "Destination matches source folder; refusing to overwrite originals"
-                            .to_string(),
-                    )));
-                    ctx_clone.request_repaint();
-                    return;
-                }
-                let _ = tx.send(PureRawActionEvent::Progress(format!(
-                    "Copying {}/{total}: {name_str}",
-                    i + 1
-                )));
-                ctx_clone.request_repaint();
-
-                if let Err(err) = fs::copy(&src, &dst) {
-                    let _ = tx.send(PureRawActionEvent::Finished(Err(format!(
-                        "Failed copying {name_str}: {err}"
-                    ))));
-                    ctx_clone.request_repaint();
-                    return;
-                }
-            }
-            let _ = tx.send(PureRawActionEvent::Finished(Ok(format!(
-                "Copied {total} picked RAWs to {}",
-                dest_dir.display()
-            ))));
-            ctx_clone.request_repaint();
-        });
     }
 
     fn evict_farthest_if_full(&mut self) {
@@ -1761,6 +1553,7 @@ impl RawPickerApp {
 
     fn on_black_level_fix_toggled(&mut self) {
         self.cancel_batch_analysis();
+        self.grid_cache_dirty = true;
         self.active_job_id = self.active_job_id.saturating_add(1);
         let job_id = self.active_job_id;
         self.latest_job_id.store(job_id, Ordering::Relaxed);
@@ -1945,6 +1738,13 @@ impl RawPickerApp {
     }
 
     fn record_exif_caps(&mut self, idx: usize, exif: &NikonExifSummary) {
+        if idx < self.file_capture_raw.len()
+            && self.file_capture_raw[idx].is_none()
+            && exif.capture_datetime_raw.is_some()
+        {
+            self.file_capture_raw[idx] = exif.capture_datetime_raw.clone();
+            self.grid_cache_dirty = true;
+        }
         if idx < self.file_caps.len() && self.file_caps[idx].is_none() {
             let caps = caps_for_vendor_model(
                 exif.vendor,
@@ -1970,26 +1770,6 @@ impl RawPickerApp {
         }
         self.selected_idx
             .and_then(|i| self.file_caps.get(i).copied().flatten())
-    }
-
-    fn any_picked_or_folder_has_bl_fix(&self) -> bool {
-        let mut any_picked = false;
-        let mut any_picked_known = false;
-        for (i, path) in self.files.iter().enumerate() {
-            if self.mark_for_path(path) == TriageMark::Picked {
-                any_picked = true;
-                if let Some(Some(caps)) = self.file_caps.get(i) {
-                    any_picked_known = true;
-                    if caps.black_level_notch_fix {
-                        return true;
-                    }
-                }
-            }
-        }
-        if any_picked && any_picked_known {
-            return false;
-        }
-        self.folder_has_bl_fix_camera()
     }
 
     fn drain_thumb_events(&mut self, ctx: &egui::Context) {
@@ -2368,6 +2148,7 @@ impl RawPickerApp {
                         payload.path.clone(),
                         badge_from_metrics(&payload.metrics, is_manual),
                     );
+                    self.grid_cache_dirty = true;
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         entry.analysis = Some(payload.metrics);
                         entry.analysis_error = None;
@@ -2455,6 +2236,7 @@ impl RawPickerApp {
                         (self.batch_analyze_done + 1).min(self.batch_analyze_total);
                     if let Some(badge) = badge {
                         self.analyzed_badges.insert(path.clone(), badge);
+                        self.grid_cache_dirty = true;
                     }
                     if let Some(exif) = exif {
                         if let Some(idx) = self.files.iter().position(|p| p == &path) {
@@ -2486,6 +2268,7 @@ impl RawPickerApp {
             payload.path.clone(),
             badge_from_metrics(&payload.analysis, is_manual),
         );
+        self.grid_cache_dirty = true;
         if let Some(idx) = self.files.iter().position(|p| p == &payload.path) {
             if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
                 self.header_tags[idx] = Some(header_tags_from_exif(&payload.exif));
@@ -3425,8 +3208,8 @@ impl eframe::App for RawPickerApp {
         self.drain_thumb_events(ctx);
         self.drain_worker_events(ctx);
         self.drain_export_events();
-        self.drain_pureraw_events();
         self.drain_gdrive_events();
+        self.refresh_grid_cache();
         self.handle_keyboard(ctx);
         self.maybe_dispatch_prefetch(ctx);
 
@@ -3746,6 +3529,9 @@ impl eframe::App for RawPickerApp {
             });
         });
 
+        // Slim status bar (declared before the filmstrip so it sits at the very bottom)
+        self.render_status_bar(ctx);
+
         match self.view_mode {
             ViewMode::Single => {
                 // Bottom thumbnail filmstrip
@@ -3794,6 +3580,44 @@ impl eframe::App for RawPickerApp {
 }
 
 impl RawPickerApp {
+    fn render_status_bar(&self, ctx: &egui::Context) {
+        let (total, picked, rejected, unmarked) = self.grid_counts;
+        let bl_issue = self.bl_issue_count;
+        let bl_fixed = self.bl_fixed_count;
+        let hints = match self.view_mode {
+            ViewMode::Grid => "[P] Pick  [X] Reject  [U] Clear  [Enter] Single View",
+            ViewMode::Single => "[G] Grid View",
+        };
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(24.0)
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.small(format!(
+                        "{total} RAWs \u{B7} {picked} Picked \u{B7} {rejected} Rejected \u{B7} {unmarked} Unmarked"
+                    ));
+                    if bl_issue > 0 {
+                        ui.small(
+                            egui::RichText::new(format!("{bl_issue} BL Issue"))
+                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                        );
+                    }
+                    if bl_fixed > 0 {
+                        ui.small(
+                            egui::RichText::new(format!("{bl_fixed} BL Fixed"))
+                                .color(egui::Color32::from_rgb(94, 234, 212)),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.small(hints);
+                    });
+                });
+            });
+    }
+
     fn render_filmstrip(&mut self, ui: &mut egui::Ui) {
         if self.files.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -3845,6 +3669,7 @@ impl RawPickerApp {
 
     fn render_filter_buttons(&mut self, ui: &mut egui::Ui) {
         let (all, picked, rejected, unmarked) = self.triage_counts();
+        let amber = egui::Color32::from_rgb(245, 158, 11);
         let filters = [
             (TriageFilter::All, format!("All ({all})")),
             (TriageFilter::Picked, format!("Picked ({picked})")),
@@ -3864,279 +3689,21 @@ impl RawPickerApp {
                 self.set_triage_filter(f);
             }
         }
-    }
-
-    fn render_pureraw_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, vertical: bool) {
-        let picked_count = self.picked_paths().len();
-        let exe_available = self.pureraw_exe.is_some();
-        let batch_supported = pureraw::batch_supported();
-        const BATCH_UNSUPPORTED_TOOLTIP: &str =
-            "Headless PureRAW 5 batch CLI is not yet verified on macOS. Use 'Open in PureRAW UI' instead (supports Fix BL before PureRAW).";
-        let prev_preset_idx = self.pureraw_preset_idx;
-        let selected_label = self
-            .pureraw_presets
-            .get(self.pureraw_preset_idx)
-            .map(preset_dropdown_label)
-            .unwrap_or_else(|| "DeepPRIME 3 - DNG".to_string());
-
-        let mut send_clicked = false;
-        let mut ui_clicked = false;
-        let mut copy_clicked = false;
-        let mut gdrive_clicked = false;
-
-        let preset_combo_id = if vertical {
-            "pureraw_preset_combo_inspector"
-        } else {
-            "pureraw_preset_combo_grid"
-        };
-        let combo_w = if vertical { 260.0 } else { 220.0 };
-
-        if vertical {
-            ui.horizontal(|ui| {
-                ui.label("Preset:");
-                let combo_resp = ui
-                    .add_enabled_ui(batch_supported, |ui| {
-                        egui::ComboBox::from_id_salt(preset_combo_id)
-                            .width(combo_w)
-                            .selected_text(&selected_label)
-                            .show_ui(ui, |ui| {
-                                for (i, preset) in self.pureraw_presets.iter().enumerate() {
-                                    let label = preset_dropdown_label(preset);
-                                    ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
-                                }
-                            });
-                    })
-                    .response;
-                if !batch_supported {
-                    combo_resp.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
-                }
-            });
-            if self.pureraw_preset_idx != prev_preset_idx {
-                self.pureraw_export_to_app_confirmed = false;
+        if self.bl_issue_count > 0 || self.folder_has_bl_fix_camera() {
+            let active = self.triage_filter == TriageFilter::BlIssue;
+            let label = egui::RichText::new(format!("\u{26A0} BL Issue ({})", self.bl_issue_count))
+                .color(amber);
+            let label = if active { label.strong() } else { label };
+            let btn = egui::Button::new(label)
+                .selected(active)
+                .stroke(egui::Stroke::new(1.0, amber));
+            if ui
+                .add(btn)
+                .on_hover_text("Z8/Z9 black-level notch detected and not yet exported as fixed")
+                .clicked()
+            {
+                self.set_triage_filter(TriageFilter::BlIssue);
             }
-            if self.any_picked_or_folder_has_bl_fix() {
-                ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
-                    .on_hover_text(
-                        "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
-                    );
-            }
-
-            let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
-            let smart_blocked = batch_supported
-                && preset_opt
-                    .as_ref()
-                    .is_some_and(|p| p.smart_object && picked_count > 1);
-            let export_app_warn = batch_supported
-                && preset_opt
-                    .as_ref()
-                    .is_some_and(|p| p.export_to_app && picked_count > 1);
-
-            if !exe_available {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 175, 45),
-                    format!("PureRAW 5 not found ({})", pureraw::executable_display_name()),
-                );
-            } else if smart_blocked {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 95, 75),
-                    "Smart Object preset supports 1 file only",
-                );
-            } else if export_app_warn {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 185, 65),
-                    format!(
-                        "Warning: Preset auto-opens external app for {picked_count} files"
-                    ),
-                );
-                ui.checkbox(
-                    &mut self.pureraw_export_to_app_confirmed,
-                    "Confirm auto-open external app",
-                );
-            }
-
-            let can_send = batch_supported
-                && exe_available
-                && picked_count > 0
-                && !smart_blocked
-                && !self.pureraw_action_in_progress;
-            let send_label = if export_app_warn && self.pureraw_export_to_app_confirmed {
-                format!("Confirm Send to PureRAW 5 ({picked_count})")
-            } else {
-                format!("Send Picked to PureRAW 5 ({picked_count})")
-            };
-            let mut send_btn = ui.add_enabled(can_send, egui::Button::new(send_label));
-            if !batch_supported {
-                send_btn = send_btn.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
-            }
-            if send_btn.clicked() {
-                send_clicked = true;
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        exe_available && picked_count > 0 && !self.pureraw_action_in_progress,
-                        egui::Button::new(format!("Open in PureRAW UI ({picked_count})")),
-                    )
-                    .clicked()
-                {
-                    ui_clicked = true;
-                }
-                if ui
-                    .add_enabled(
-                        picked_count > 0 && !self.pureraw_action_in_progress,
-                        egui::Button::new(format!("Copy Picked RAWs... ({picked_count})")),
-                    )
-                    .clicked()
-                {
-                    copy_clicked = true;
-                }
-                if ui
-                    .add_enabled(
-                        !self.files.is_empty(),
-                        egui::Button::new("Backup to Google Drive..."),
-                    )
-                    .clicked()
-                {
-                    gdrive_clicked = true;
-                }
-            });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("PureRAW 5:");
-                let combo_resp = ui
-                    .add_enabled_ui(batch_supported, |ui| {
-                        egui::ComboBox::from_id_salt(preset_combo_id)
-                            .width(combo_w)
-                            .selected_text(&selected_label)
-                            .show_ui(ui, |ui| {
-                                for (i, preset) in self.pureraw_presets.iter().enumerate() {
-                                    let label = preset_dropdown_label(preset);
-                                    ui.selectable_value(&mut self.pureraw_preset_idx, i, label);
-                                }
-                            });
-                    })
-                    .response;
-                if !batch_supported {
-                    combo_resp.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
-                }
-                if self.pureraw_preset_idx != prev_preset_idx {
-                    self.pureraw_export_to_app_confirmed = false;
-                }
-
-                if self.any_picked_or_folder_has_bl_fix() {
-                    ui.checkbox(&mut self.fix_bl_before_pureraw, "Fix BL before PureRAW")
-                        .on_hover_text(
-                            "Export _fixed.NEF into a chosen folder only for affected Z8/Z9 NEFs before launching PureRAW 5",
-                        );
-                }
-
-                let preset_opt = self.pureraw_presets.get(self.pureraw_preset_idx).cloned();
-                let smart_blocked = batch_supported
-                    && preset_opt
-                        .as_ref()
-                        .is_some_and(|p| p.smart_object && picked_count > 1);
-                let export_app_warn = batch_supported
-                    && preset_opt
-                        .as_ref()
-                        .is_some_and(|p| p.export_to_app && picked_count > 1);
-
-                let can_send = batch_supported
-                    && exe_available
-                    && picked_count > 0
-                    && !smart_blocked
-                    && !self.pureraw_action_in_progress;
-                let send_label = if export_app_warn && self.pureraw_export_to_app_confirmed {
-                    format!("Confirm Send to PureRAW 5 ({picked_count})")
-                } else {
-                    format!("Send Picked to PureRAW 5 ({picked_count})")
-                };
-                let mut send_btn = ui.add_enabled(can_send, egui::Button::new(send_label));
-                if !batch_supported {
-                    send_btn = send_btn.on_disabled_hover_text(BATCH_UNSUPPORTED_TOOLTIP);
-                }
-                if send_btn.clicked() {
-                    send_clicked = true;
-                }
-
-                if !exe_available {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 175, 45),
-                        format!("PureRAW 5 not found ({})", pureraw::executable_display_name()),
-                    );
-                } else if smart_blocked {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 95, 75),
-                        "Smart Object preset supports 1 file only",
-                    );
-                } else if export_app_warn {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 185, 65),
-                        format!("Warning: Preset auto-opens external app for {picked_count} files"),
-                    );
-                    ui.checkbox(&mut self.pureraw_export_to_app_confirmed, "Confirm");
-                }
-
-                ui.separator();
-
-                if ui
-                    .add_enabled(
-                        exe_available && picked_count > 0 && !self.pureraw_action_in_progress,
-                        egui::Button::new(format!("Open in PureRAW UI ({picked_count})")),
-                    )
-                    .clicked()
-                {
-                    ui_clicked = true;
-                }
-                if ui
-                    .add_enabled(
-                        picked_count > 0 && !self.pureraw_action_in_progress,
-                        egui::Button::new(format!("Copy Picked RAWs... ({picked_count})")),
-                    )
-                    .clicked()
-                {
-                    copy_clicked = true;
-                }
-                if ui
-                    .add_enabled(
-                        !self.files.is_empty(),
-                        egui::Button::new("Backup to Google Drive..."),
-                    )
-                    .clicked()
-                {
-                    gdrive_clicked = true;
-                }
-            });
-        }
-
-        if let Some(ref status) = self.pureraw_action_status {
-            ui.add_space(3.0);
-            match status {
-                PureRawActionStatus::Running(msg) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.small(msg);
-                    });
-                }
-                PureRawActionStatus::Success(msg) => {
-                    ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
-                }
-                PureRawActionStatus::Error(err) => {
-                    ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
-                }
-            }
-        }
-
-        if send_clicked {
-            self.start_send_pureraw_batch(ctx);
-        }
-        if ui_clicked {
-            self.start_open_pureraw_ui(ctx);
-        }
-        if copy_clicked {
-            self.start_copy_picked(ctx);
-        }
-        if gdrive_clicked {
-            self.open_gdrive_dialog(ctx);
         }
     }
 
@@ -4158,7 +3725,6 @@ impl RawPickerApp {
             return;
         }
 
-        let ctx = ui.ctx().clone();
         egui::Frame::new()
             .fill(egui::Color32::from_gray(24))
             .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(42)))
@@ -4167,57 +3733,85 @@ impl RawPickerApp {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("Filter:");
                     self.render_filter_buttons(ui);
 
-                    ui.separator();
-                    ui.checkbox(&mut self.auto_advance, "Auto-advance")
-                        .on_hover_text(
-                            "Automatically advance to the next visible photo after Pick [P/S] or Reject [X]",
-                        );
-
-                    ui.separator();
-                    let unanalyzed_count = self
-                        .files
-                        .iter()
-                        .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
-                        .count();
-                    if self.batch_analyze_running {
-                        let stop_label = format!(
-                            "Stop ({}/{})",
-                            self.batch_analyze_done, self.batch_analyze_total
-                        );
-                        if ui.button(stop_label).clicked() {
-                            self.cancel_batch_analysis();
-                        }
-                        ui.spinner();
-                        ui.small(format!(
-                            "Analyzing {}/{}...",
-                            self.batch_analyze_done, self.batch_analyze_total
-                        ));
-                    } else {
-                        let btn_label = if unanalyzed_count == 0 {
-                            "Analyze All (Done)"
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Right-to-left: first widget added is rightmost.
+                        let sharp_label = if self.min_sharpness_80 {
+                            egui::RichText::new("Sharpness >= 80%")
+                                .color(egui::Color32::from_rgb(52, 211, 153))
+                                .strong()
                         } else {
-                            "Analyze All"
+                            egui::RichText::new("Sharpness >= 80%")
                         };
                         if ui
-                            .add_enabled(unanalyzed_count > 0, egui::Button::new(btn_label))
-                            .on_hover_text("Run background GPU v1.2 focus scan on unanalyzed photos")
+                            .add(egui::Button::new(sharp_label).selected(self.min_sharpness_80))
+                            .on_hover_text("Show only analyzed photos with sharpness >= 80%")
                             .clicked()
                         {
-                            self.start_batch_analysis();
+                            self.min_sharpness_80 = !self.min_sharpness_80;
+                            self.grid_cache_dirty = true;
                         }
-                    }
 
-                    ui.separator();
-                    ui.weak("Keys: P/S Pick · X Reject · U Clear · Enter/G Single View");
+                        let prev_sort = self.sort_mode;
+                        egui::ComboBox::from_id_salt("grid_sort_combo")
+                            .width(120.0)
+                            .selected_text(format!("Sort: {}", self.sort_mode.label()))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    SortMode::CaptureTime,
+                                    SortMode::Filename,
+                                    SortMode::Sharpness,
+                                ] {
+                                    ui.selectable_value(&mut self.sort_mode, mode, mode.label());
+                                }
+                            });
+                        if self.sort_mode != prev_sort {
+                            self.grid_cache_dirty = true;
+                            self.scroll_grid_to_selected = true;
+                        }
+
+                        let unanalyzed_count = self
+                            .files
+                            .iter()
+                            .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
+                            .count();
+                        if self.batch_analyze_running {
+                            let stop_label = format!(
+                                "Stop ({}/{})",
+                                self.batch_analyze_done, self.batch_analyze_total
+                            );
+                            if ui.button(stop_label).clicked() {
+                                self.cancel_batch_analysis();
+                            }
+                            ui.spinner();
+                        } else {
+                            let btn_label = if unanalyzed_count == 0 {
+                                "Analyze All (Done)"
+                            } else {
+                                "Analyze All"
+                            };
+                            if ui
+                                .add_enabled(unanalyzed_count > 0, egui::Button::new(btn_label))
+                                .on_hover_text(
+                                    "Run background GPU v1.2 focus scan on unanalyzed photos",
+                                )
+                                .clicked()
+                            {
+                                self.start_batch_analysis();
+                            }
+                        }
+
+                        // Slot for `Export Fixed NEF (N)` (wired to the export modal in Phase 3.3).
+                        ui.checkbox(&mut self.auto_advance, "Auto-advance")
+                            .on_hover_text(
+                                "Automatically advance to the next visible photo after Pick [P/S] or Reject [X]",
+                            );
+                    });
                 });
-
-                ui.add_space(4.0);
-                self.render_pureraw_controls(ui, &ctx, false);
             });
 
+        self.refresh_grid_cache();
         let visible = self.visible_indices();
         if visible.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -4284,6 +3878,8 @@ impl RawPickerApp {
                             let header = self.header_tags.get(idx).and_then(|h| h.as_ref());
                             let badge = self.analyzed_badges.get(path);
                             let mark = self.mark_for_path(path);
+                            let has_bl_issue = self.has_bl_issue_path(path);
+                            let is_bl_fixed = self.is_bl_fixed_path(path);
 
                             let resp = draw_grid_card(
                                 ui,
@@ -4294,6 +3890,8 @@ impl RawPickerApp {
                                 badge,
                                 mark,
                                 is_sel,
+                                has_bl_issue,
+                                is_bl_fixed,
                             );
                             if resp.clicked() {
                                 click_select = Some(idx);
@@ -4858,12 +4456,12 @@ impl RawPickerApp {
 
         ui.add_space(10.0);
 
-        // Triage & PureRAW 5 card
+        // Triage card
         let cur_mark = self
             .selected_idx
             .map(|i| self.mark_for_idx(i))
             .unwrap_or(TriageMark::Unmarked);
-        let ctx_clone = ui.ctx().clone();
+        let mut gdrive_clicked = false;
         let mut pick_clicked = false;
         let mut reject_clicked = false;
         let mut clear_clicked = false;
@@ -4872,7 +4470,7 @@ impl RawPickerApp {
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.strong("Triage & PureRAW 5");
+                ui.strong("Triage");
                 ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
@@ -4915,9 +4513,20 @@ impl RawPickerApp {
                 });
 
                 ui.separator();
-                self.render_pureraw_controls(ui, &ctx_clone, true);
+                if ui
+                    .add_enabled(
+                        !self.files.is_empty(),
+                        egui::Button::new("Backup to Google Drive..."),
+                    )
+                    .clicked()
+                {
+                    gdrive_clicked = true;
+                }
             });
 
+        if gdrive_clicked {
+            self.open_gdrive_dialog(ui.ctx());
+        }
         if pick_clicked {
             self.toggle_pick_selected();
         } else if reject_clicked {
@@ -6161,60 +5770,6 @@ fn file_basename(path: &Path) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn preset_dropdown_label(preset: &PureRawPreset) -> String {
-    match (preset.smart_object, preset.export_to_app) {
-        (true, true) => format!("{} [Single Only, Auto-Open App]", preset.name),
-        (true, false) => format!("{} [Single Only]", preset.name),
-        (false, true) => format!("{} [Auto-Open App]", preset.name),
-        (false, false) => preset.name.clone(),
-    }
-}
-
-fn is_z8_or_z9_header(path: &Path) -> bool {
-    use std::io::Read as _;
-    let is_nef = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("nef"));
-    if !is_nef {
-        return false;
-    }
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut buf = vec![0u8; 384 * 1024];
-    let mut read_total = 0usize;
-    while read_total < buf.len() {
-        match file.read(&mut buf[read_total..]) {
-            Ok(0) => break,
-            Ok(n) => read_total += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
-        }
-    }
-    let Ok(exif) = meta::parse_nikon_metadata(&buf[..read_total]) else {
-        return false;
-    };
-    caps_for_vendor_model(
-        exif.vendor,
-        exif.camera_model.as_deref().unwrap_or(""),
-    )
-    .black_level_notch_fix
-}
-
-fn paths_refer_to_same_file_simple(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    let Ok(ca) = fs::canonicalize(a) else {
-        return false;
-    };
-    if let Ok(cb) = fs::canonicalize(b) {
-        return ca == cb;
-    }
-    false
-}
-
 fn af_area_mode_pill(mode: AfAreaMode) -> Option<&'static str> {
     match mode {
         AfAreaMode::Tracking3D
@@ -6559,6 +6114,8 @@ fn draw_grid_card(
     badge: Option<&PhotoBadge>,
     mark: TriageMark,
     is_sel: bool,
+    has_bl_issue: bool,
+    is_bl_fixed: bool,
 ) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(GRID_CARD_W, GRID_CARD_H), egui::Sense::click());
@@ -6650,6 +6207,19 @@ fn draw_grid_card(
     };
 
     let mut top_pills: Vec<(&str, egui::Color32, egui::Color32)> = Vec::new();
+    if has_bl_issue {
+        top_pills.push((
+            "\u{26A0} BL Issue",
+            egui::Color32::from_rgb(217, 119, 6),
+            egui::Color32::WHITE,
+        ));
+    } else if is_bl_fixed {
+        top_pills.push((
+            "\u{2713} BL Fixed",
+            egui::Color32::from_rgb(17, 94, 89),
+            egui::Color32::from_rgb(94, 234, 212),
+        ));
+    }
     if is_manual {
         top_pills.push((
             "MF",
@@ -6686,7 +6256,7 @@ fn draw_grid_card(
                     egui::Color32::from_rgb(255, 200, 60),
                 ));
             }
-            if b.bl_fix_applied {
+            if b.bl_fix_applied && !has_bl_issue && !is_bl_fixed {
                 top_pills.push((
                     "BL",
                     egui::Color32::from_rgba_unmultiplied(46, 24, 68, 225),
@@ -6746,19 +6316,38 @@ fn draw_grid_card(
 
     if let Some(b) = badge {
         if b.analyzed {
+            let mut hover: Option<String> = None;
             let (lnr_text, lnr_bg, lnr_fg) = match b.af_ln_r {
-                Some(v) => (
-                    format!("lnR {v:.2}"),
-                    egui::Color32::from_rgb(12, 48, 40),
-                    egui::Color32::from_rgb(0, 235, 175),
-                ),
+                Some(v) => {
+                    let ln_r = v as f32;
+                    let pct = focus::sharpness_percent_from_ln_r(ln_r);
+                    let grade = focus::sharpness_grade_from_percent(pct);
+                    hover = Some(format!("lnR = {ln_r:+.2}"));
+                    match grade {
+                        focus::SharpnessGrade::Sharp => (
+                            format!("{pct}%"),
+                            egui::Color32::from_rgb(6, 56, 40),
+                            egui::Color32::from_rgb(52, 211, 153),
+                        ),
+                        focus::SharpnessGrade::Soft => (
+                            format!("{pct}%"),
+                            egui::Color32::from_rgb(58, 42, 10),
+                            egui::Color32::from_rgb(245, 158, 11),
+                        ),
+                        focus::SharpnessGrade::Oof => (
+                            format!("{pct}% OOF"),
+                            egui::Color32::from_rgb(68, 20, 14),
+                            egui::Color32::from_rgb(248, 113, 113),
+                        ),
+                    }
+                }
                 None => (
                     "n/a".to_string(),
                     egui::Color32::from_gray(38),
                     egui::Color32::from_gray(165),
                 ),
             };
-            draw_card_pill(
+            let pill_rect = draw_card_pill(
                 &painter,
                 egui::pos2(rect.right() - 7.0, line1_y),
                 egui::Align2::RIGHT_CENTER,
@@ -6770,6 +6359,14 @@ fn draw_grid_card(
                 lnr_fg,
                 0.8,
             );
+            if let Some(text) = hover {
+                ui.interact(
+                    pill_rect,
+                    ui.id().with(("grid_sharp_pill", idx)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(text);
+            }
         }
     }
 
@@ -6793,12 +6390,15 @@ fn draw_grid_card(
         egui::Color32::from_gray(100),
     );
 
+    let amber_border = egui::Color32::from_rgb(245, 158, 11);
     let border = match mark {
         TriageMark::Picked => egui::Stroke::new(2.0, PICK_FG),
         TriageMark::Rejected => egui::Stroke::new(2.0, REJECT_FG),
         TriageMark::Unmarked => {
             if is_sel {
                 egui::Stroke::new(2.0, CYAN_BORDER)
+            } else if has_bl_issue {
+                egui::Stroke::new(2.0, amber_border)
             } else if resp.hovered() {
                 egui::Stroke::new(1.0, egui::Color32::from_gray(115))
             } else {
@@ -6812,6 +6412,15 @@ fn draw_grid_card(
         border,
         egui::StrokeKind::Inside,
     );
+    if has_bl_issue && (is_sel || mark != TriageMark::Unmarked) {
+        // Keep the selection / triage border and add an inner amber ring.
+        painter.rect_stroke(
+            rect.shrink(2.0),
+            egui::CornerRadius::same(5),
+            egui::Stroke::new(2.0, amber_border),
+            egui::StrokeKind::Inside,
+        );
+    }
     if is_sel && mark != TriageMark::Unmarked {
         painter.rect_stroke(
             img_box,
