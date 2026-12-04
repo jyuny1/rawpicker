@@ -23,6 +23,7 @@ use rawpicker::black_level_fix::{self, BlackLevelFixResult};
 use rawpicker::color::{self, ColorSpace};
 use rawpicker::cube_lut::{self, CubeLut};
 use rawpicker::dcp::{self, DcpProfile};
+use rawpicker::export_jpg::{self, ExportJpgOptions, ResizeLongEdge};
 use rawpicker::focus::{self, BayerLayout, FocusParams, Order, ReferenceStats, RegionState};
 use rawpicker::focus_gpu::{
     DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams, ToneAdjustments,
@@ -762,6 +763,8 @@ struct RawPickerApp {
     export_evt_tx: mpsc::Sender<ExportEvent>,
     export_evt_rx: mpsc::Receiver<ExportEvent>,
 
+    bl_export_dialog: BatchBlExportDialogState,
+    jpg_export_dialog: ExportJpgDialogState,
     gdrive: GDriveDialogState,
 }
 
@@ -879,6 +882,8 @@ impl RawPickerApp {
             export_status: None,
             export_evt_tx,
             export_evt_rx,
+            bl_export_dialog: BatchBlExportDialogState::default(),
+            jpg_export_dialog: ExportJpgDialogState::default(),
             gdrive: GDriveDialogState::default(),
         };
 
@@ -2696,6 +2701,740 @@ impl RawPickerApp {
     }
 }
 
+enum BatchBlExportEvent {
+    Progress { done: usize, total: usize, current: String },
+    FileExported { basename: String },
+    Finished { exported: usize, errors: Vec<String> },
+}
+
+struct BatchBlExportDialogState {
+    open: bool,
+    output_dir: String,
+    verify_checksum: bool,
+    running: bool,
+    progress_label: Option<String>,
+    success_message: Option<String>,
+    error_message: Option<String>,
+    rx: Option<mpsc::Receiver<BatchBlExportEvent>>,
+}
+
+impl Default for BatchBlExportDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            output_dir: String::new(),
+            verify_checksum: true,
+            running: false,
+            progress_label: None,
+            success_message: None,
+            error_message: None,
+            rx: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ExportJpgScope {
+    #[default]
+    Picked,
+    Selected,
+    All,
+}
+
+enum ExportJpgEvent {
+    Progress { done: usize, total: usize, current: String },
+    Finished { exported: usize, errors: Vec<String> },
+}
+
+struct ExportJpgDialogState {
+    open: bool,
+    scope: ExportJpgScope,
+    output_dir: String,
+    options: ExportJpgOptions,
+    running: bool,
+    progress_label: Option<String>,
+    success_message: Option<String>,
+    error_message: Option<String>,
+    rx: Option<mpsc::Receiver<ExportJpgEvent>>,
+}
+
+impl Default for ExportJpgDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            scope: ExportJpgScope::Picked,
+            output_dir: String::new(),
+            options: ExportJpgOptions::default(),
+            running: false,
+            progress_label: None,
+            success_message: None,
+            error_message: None,
+            rx: None,
+        }
+    }
+}
+
+impl RawPickerApp {
+    fn open_batch_bl_export_dialog(&mut self) {
+        self.bl_export_dialog.open = true;
+        self.bl_export_dialog.success_message = None;
+        self.bl_export_dialog.error_message = None;
+        if self.bl_export_dialog.output_dir.trim().is_empty() {
+            if let Some(ref folder) = self.folder {
+                self.bl_export_dialog.output_dir =
+                    folder.join("NEF_Fixed").to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    fn drain_batch_bl_export_events(&mut self) {
+        let mut finished = false;
+        let mut newly_fixed: Vec<String> = Vec::new();
+        if let Some(ref rx) = self.bl_export_dialog.rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    BatchBlExportEvent::Progress {
+                        done,
+                        total,
+                        current,
+                    } => {
+                        self.bl_export_dialog.progress_label =
+                            Some(format!("Exporting {done}/{total}: {current}"));
+                    }
+                    BatchBlExportEvent::FileExported { basename } => {
+                        newly_fixed.push(basename);
+                    }
+                    BatchBlExportEvent::Finished { exported, errors } => {
+                        self.bl_export_dialog.running = false;
+                        self.bl_export_dialog.progress_label = None;
+                        if errors.is_empty() {
+                            self.bl_export_dialog.success_message = Some(format!(
+                                "Exported {exported} BL-fixed NEF{}",
+                                if exported == 1 { "" } else { "s" }
+                            ));
+                            self.bl_export_dialog.error_message = None;
+                        } else {
+                            self.bl_export_dialog.success_message = if exported > 0 {
+                                Some(format!("Exported {exported} NEF(s) with errors"))
+                            } else {
+                                None
+                            };
+                            self.bl_export_dialog.error_message = Some(errors.join("\n"));
+                        }
+                        finished = true;
+                    }
+                }
+            }
+        }
+        if !newly_fixed.is_empty() {
+            for name in newly_fixed {
+                self.triage_state.bl_fixed_files.insert(name);
+            }
+            self.save_current_triage();
+            self.grid_cache_dirty = true;
+        }
+        if finished {
+            self.bl_export_dialog.rx = None;
+        }
+    }
+
+    fn start_batch_bl_export(&mut self, ctx: &egui::Context) {
+        if self.bl_export_dialog.running {
+            return;
+        }
+        let out_dir_str = self.bl_export_dialog.output_dir.trim().to_string();
+        if out_dir_str.is_empty() {
+            self.bl_export_dialog.error_message =
+                Some("Please choose an output destination folder.".to_string());
+            return;
+        }
+        let out_dir = PathBuf::from(&out_dir_str);
+        let targets: Vec<PathBuf> = self
+            .files
+            .iter()
+            .filter(|p| self.has_bl_issue_path(p))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            self.bl_export_dialog.error_message =
+                Some("No unfixed BL-issue NEF files to export.".to_string());
+            return;
+        }
+
+        let verify_checksum = self.bl_export_dialog.verify_checksum;
+        let (tx, rx) = mpsc::channel::<BatchBlExportEvent>();
+        self.bl_export_dialog.rx = Some(rx);
+        self.bl_export_dialog.running = true;
+        self.bl_export_dialog.success_message = None;
+        self.bl_export_dialog.error_message = None;
+        self.bl_export_dialog.progress_label =
+            Some(format!("Preparing {} NEF(s)...", targets.len()));
+
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                let _ = tx.send(BatchBlExportEvent::Finished {
+                    exported: 0,
+                    errors: vec![format!("Failed to create output folder: {e}")],
+                }); // ignore if UI closed
+                ctx_clone.request_repaint();
+                return;
+            }
+            let total = targets.len();
+            let mut exported = 0usize;
+            let mut errors = Vec::new();
+            for (idx, src) in targets.into_iter().enumerate() {
+                let basename = file_basename(&src).unwrap_or_else(|| "photo.NEF".to_string());
+                let _ = tx.send(BatchBlExportEvent::Progress {
+                    done: idx + 1,
+                    total,
+                    current: basename.clone(),
+                }); // ignore if UI closed
+                ctx_clone.request_repaint();
+
+                let stem = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("photo");
+                let out_path = out_dir.join(format!("{stem}_BLFixed.NEF"));
+                match nef_writer::export_fixed_nef_file_verified(
+                    &src,
+                    &out_path,
+                    black_level_fix::BLACK_LEVEL_DEFAULT,
+                    false,
+                    verify_checksum,
+                ) {
+                    Ok((report, _digest)) => {
+                        if report.written {
+                            exported += 1;
+                            let _ = tx.send(BatchBlExportEvent::FileExported {
+                                basename,
+                            }); // ignore if UI closed
+                            ctx_clone.request_repaint();
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(format!("{basename}: {err}"));
+                    }
+                }
+            }
+            let _ = tx.send(BatchBlExportEvent::Finished { exported, errors }); // ignore if UI closed
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn render_batch_bl_export_window(&mut self, ctx: &egui::Context) {
+        if !self.bl_export_dialog.open {
+            return;
+        }
+        let mut open = self.bl_export_dialog.open;
+        let count = self.bl_issue_count;
+        let running = self.bl_export_dialog.running;
+        let mut trigger_export = false;
+        let mut close_clicked = false;
+
+        egui::Window::new("Export Fixed NEF")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(420.0)
+            .show(ctx, |ui| {
+                ui.small(
+                    egui::RichText::new(format!(
+                        "{count} Nikon Z8/Z9 BL-Issue NEF{} pending fix",
+                        if count == 1 { "" } else { "s" }
+                    ))
+                    .color(egui::Color32::from_gray(165)),
+                );
+                ui.add_space(8.0);
+
+                ui.label("Output Destination");
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        !running,
+                        egui::TextEdit::singleline(&mut self.bl_export_dialog.output_dir)
+                            .desired_width(310.0),
+                    );
+                    if ui.add_enabled(!running, egui::Button::new("Browse...")).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Choose output folder for BL-fixed NEFs")
+                            .pick_folder()
+                        {
+                            self.bl_export_dialog.output_dir =
+                                dir.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.small(
+                    egui::RichText::new("Appends _BLFixed.NEF suffix · original files untouched")
+                        .color(egui::Color32::from_gray(135)),
+                );
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Black-Level Fix:");
+                    draw_pill(
+                        ui,
+                        "-1 LSB Applied",
+                        egui::Color32::from_rgb(12, 54, 40),
+                        egui::Color32::from_rgb(16, 185, 129),
+                    );
+                });
+                ui.small(
+                    egui::RichText::new("Preserves original EXIF, MakerNote & GPS metadata")
+                        .color(egui::Color32::from_gray(155)),
+                );
+                ui.add_space(4.0);
+                ui.add_enabled(
+                    !running,
+                    egui::Checkbox::new(
+                        &mut self.bl_export_dialog.verify_checksum,
+                        "Verify SHA-256 checksum after write",
+                    ),
+                );
+
+                if let Some(ref progress) = self.bl_export_dialog.progress_label {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(progress);
+                    });
+                }
+                if let Some(ref ok) = self.bl_export_dialog.success_message {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::from_rgb(16, 185, 129), ok);
+                }
+                if let Some(ref err) = self.bl_export_dialog.error_message {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let export_btn = egui::Button::new(
+                            egui::RichText::new(format!("Export {count} NEFs"))
+                                .color(egui::Color32::from_rgb(20, 14, 4))
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(245, 158, 11));
+                        if ui
+                            .add_enabled(!running && count > 0, export_btn)
+                            .clicked()
+                        {
+                            trigger_export = true;
+                        }
+                        if ui.add_enabled(!running, egui::Button::new("Cancel")).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if trigger_export {
+            self.start_batch_bl_export(ctx);
+        }
+        self.bl_export_dialog.open = open && !close_clicked;
+    }
+
+    fn open_export_jpg_dialog(&mut self) {
+        self.jpg_export_dialog.open = true;
+        self.jpg_export_dialog.success_message = None;
+        self.jpg_export_dialog.error_message = None;
+        self.jpg_export_dialog.options.color_space = self.display_color_space;
+        let (_, picked, _, _) = self.triage_counts();
+        if picked == 0 && self.selected_idx.is_some() {
+            self.jpg_export_dialog.scope = ExportJpgScope::Selected;
+        }
+        if self.jpg_export_dialog.output_dir.trim().is_empty() {
+            if let Some(ref folder) = self.folder {
+                self.jpg_export_dialog.output_dir =
+                    folder.join("JPG_Exports").to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    fn drain_jpg_export_events(&mut self) {
+        let mut finished = false;
+        if let Some(ref rx) = self.jpg_export_dialog.rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    ExportJpgEvent::Progress {
+                        done,
+                        total,
+                        current,
+                    } => {
+                        self.jpg_export_dialog.progress_label =
+                            Some(format!("Exporting {done}/{total}: {current}"));
+                    }
+                    ExportJpgEvent::Finished { exported, errors } => {
+                        self.jpg_export_dialog.running = false;
+                        self.jpg_export_dialog.progress_label = None;
+                        if errors.is_empty() {
+                            self.jpg_export_dialog.success_message = Some(format!(
+                                "Exported {exported} JPG{}",
+                                if exported == 1 { "" } else { "s" }
+                            ));
+                            self.jpg_export_dialog.error_message = None;
+                        } else {
+                            self.jpg_export_dialog.success_message = if exported > 0 {
+                                Some(format!("Exported {exported} JPG(s) with errors"))
+                            } else {
+                                None
+                            };
+                            self.jpg_export_dialog.error_message = Some(errors.join("\n"));
+                        }
+                        finished = true;
+                    }
+                }
+            }
+        }
+        if finished {
+            self.jpg_export_dialog.rx = None;
+        }
+    }
+
+    fn export_jpg_target_paths(&self, scope: ExportJpgScope) -> Vec<PathBuf> {
+        match scope {
+            ExportJpgScope::Picked => self
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.mark_for_idx(*i) == TriageMark::Picked)
+                .map(|(_, p)| p.clone())
+                .collect(),
+            ExportJpgScope::Selected => self
+                .selected_idx
+                .and_then(|i| self.files.get(i))
+                .cloned()
+                .into_iter()
+                .collect(),
+            ExportJpgScope::All => self.files.clone(),
+        }
+    }
+
+    fn start_export_jpg(&mut self, ctx: &egui::Context) {
+        if self.jpg_export_dialog.running {
+            return;
+        }
+        let out_dir_str = self.jpg_export_dialog.output_dir.trim().to_string();
+        if out_dir_str.is_empty() {
+            self.jpg_export_dialog.error_message =
+                Some("Please choose an output destination folder.".to_string());
+            return;
+        }
+        let targets = self.export_jpg_target_paths(self.jpg_export_dialog.scope);
+        if targets.is_empty() {
+            self.jpg_export_dialog.error_message =
+                Some("No files match the selected export scope.".to_string());
+            return;
+        }
+
+        let out_dir = PathBuf::from(&out_dir_str);
+        let options = self.jpg_export_dialog.options.clone();
+        let exposure_ev = if options.apply_tone { self.raw_exposure_ev } else { 0.0 };
+        let tone = if options.apply_tone {
+            self.raw_tone
+        } else {
+            ToneAdjustments::default()
+        };
+        let color_mode = self.effective_color_mode();
+        let bl_fix_enabled = self.black_level_fix_enabled;
+
+        let (tx, rx) = mpsc::channel::<ExportJpgEvent>();
+        self.jpg_export_dialog.rx = Some(rx);
+        self.jpg_export_dialog.running = true;
+        self.jpg_export_dialog.success_message = None;
+        self.jpg_export_dialog.error_message = None;
+        self.jpg_export_dialog.progress_label =
+            Some(format!("Initializing GPU for {} JPG(s)...", targets.len()));
+
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                let _ = tx.send(ExportJpgEvent::Finished {
+                    exported: 0,
+                    errors: vec![format!("Failed to create output folder: {e}")],
+                }); // ignore if UI closed
+                ctx_clone.request_repaint();
+                return;
+            }
+            let mut gpu = match FocusGpuEngine::new() {
+                Ok(e) => e,
+                Err(err) => {
+                    let _ = tx.send(ExportJpgEvent::Finished {
+                        exported: 0,
+                        errors: vec![format!("GPU init failed: {err}")],
+                    }); // ignore if UI closed
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+            let total = targets.len();
+            let mut exported = 0usize;
+            let mut errors = Vec::new();
+            for (idx, src) in targets.into_iter().enumerate() {
+                let basename = file_basename(&src).unwrap_or_else(|| "photo".to_string());
+                let _ = tx.send(ExportJpgEvent::Progress {
+                    done: idx + 1,
+                    total,
+                    current: basename.clone(),
+                }); // ignore if UI closed
+                ctx_clone.request_repaint();
+
+                let bytes = match std::fs::read(&src) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("{basename}: read failed: {e}"));
+                        continue;
+                    }
+                };
+                let exif_app1 = if options.include_exif {
+                    meta::extract_largest_jpeg(&bytes)
+                        .and_then(|j| export_jpg::extract_exif_app1_from_jpeg(&j))
+                } else {
+                    None
+                };
+                let decoded = match decode_raw_for_analysis(&bytes, bl_fix_enabled) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        errors.push(format!("{basename}: decode failed: {e}"));
+                        continue;
+                    }
+                };
+                if let Err(e) = gpu.upload_raw_for_develop(
+                    &decoded.data,
+                    decoded.width,
+                    decoded.height,
+                    decoded.dev_params,
+                ) {
+                    errors.push(format!("{basename}: GPU upload failed: {e}"));
+                    continue;
+                }
+                let dev_out = match gpu.develop_resident_raw_with_tone(
+                    exposure_ev,
+                    tone,
+                    options.color_space,
+                    false,
+                    color_mode,
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        errors.push(format!("{basename}: GPU develop failed: {e}"));
+                        continue;
+                    }
+                };
+                let jpg_bytes = match export_jpg::encode_rgba_to_jpeg(
+                    &dev_out.rgba,
+                    dev_out.width,
+                    dev_out.height,
+                    &options,
+                    exif_app1.as_deref(),
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        errors.push(format!("{basename}: JPEG encode failed: {e}"));
+                        continue;
+                    }
+                };
+                let stem = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("photo");
+                let out_path = out_dir.join(format!("{stem}.jpg"));
+                match export_jpg::write_exported_jpeg(&out_path, &jpg_bytes) {
+                    Ok(()) => exported += 1,
+                    Err(e) => errors.push(format!("{basename}: write failed: {e}")),
+                }
+            }
+            let _ = tx.send(ExportJpgEvent::Finished { exported, errors }); // ignore if UI closed
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn render_export_jpg_window(&mut self, ctx: &egui::Context) {
+        if !self.jpg_export_dialog.open {
+            return;
+        }
+        let mut open = self.jpg_export_dialog.open;
+        let (all_count, picked_count, _, _) = self.triage_counts();
+        let sel_count = usize::from(self.selected_idx.is_some());
+        let target_count = match self.jpg_export_dialog.scope {
+            ExportJpgScope::Picked => picked_count,
+            ExportJpgScope::Selected => sel_count,
+            ExportJpgScope::All => all_count,
+        };
+        let running = self.jpg_export_dialog.running;
+        let mut trigger_export = false;
+        let mut close_clicked = false;
+
+        egui::Window::new("Export JPG")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(440.0)
+            .show(ctx, |ui| {
+                ui.label("Export Scope");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        ui.selectable_value(
+                            &mut self.jpg_export_dialog.scope,
+                            ExportJpgScope::Picked,
+                            format!("Picked ({picked_count})"),
+                        );
+                        ui.selectable_value(
+                            &mut self.jpg_export_dialog.scope,
+                            ExportJpgScope::Selected,
+                            format!("Selected ({sel_count})"),
+                        );
+                        ui.selectable_value(
+                            &mut self.jpg_export_dialog.scope,
+                            ExportJpgScope::All,
+                            format!("All ({all_count})"),
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.label("Output Destination");
+                ui.horizontal(|ui| {
+                    ui.add_enabled(
+                        !running,
+                        egui::TextEdit::singleline(&mut self.jpg_export_dialog.output_dir)
+                            .desired_width(330.0),
+                    );
+                    if ui.add_enabled(!running, egui::Button::new("Browse...")).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Choose output folder for exported JPGs")
+                            .pick_folder()
+                        {
+                            self.jpg_export_dialog.output_dir =
+                                dir.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label("Color Space");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        ui.selectable_value(
+                            &mut self.jpg_export_dialog.options.color_space,
+                            ColorSpace::Srgb,
+                            "sRGB",
+                        );
+                        ui.selectable_value(
+                            &mut self.jpg_export_dialog.options.color_space,
+                            ColorSpace::AdobeRgb,
+                            "Adobe RGB",
+                        );
+                        ui.selectable_value(
+                            &mut self.jpg_export_dialog.options.color_space,
+                            ColorSpace::DisplayP3,
+                            "Display P3",
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("JPEG Quality");
+                    ui.add_enabled(
+                        !running,
+                        egui::Slider::new(&mut self.jpg_export_dialog.options.quality, 1..=100)
+                            .suffix("%"),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Resize / Long Edge");
+                    ui.add_enabled_ui(!running, |ui| {
+                        egui::ComboBox::from_id_salt("export_jpg_resize_combo")
+                            .selected_text(self.jpg_export_dialog.options.long_edge.label())
+                            .show_ui(ui, |ui| {
+                                for opt in [
+                                    ResizeLongEdge::Original,
+                                    ResizeLongEdge::Px3840,
+                                    ResizeLongEdge::Px2560,
+                                    ResizeLongEdge::Px2048,
+                                    ResizeLongEdge::Px1920,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.jpg_export_dialog.options.long_edge,
+                                        opt,
+                                        opt.label(),
+                                    );
+                                }
+                            });
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.checkbox(
+                        &mut self.jpg_export_dialog.options.include_exif,
+                        "Include EXIF & GPS metadata",
+                    );
+                    ui.checkbox(
+                        &mut self.jpg_export_dialog.options.apply_tone,
+                        "Apply Tone adjustments",
+                    );
+                    ui.checkbox(
+                        &mut self.jpg_export_dialog.options.sharpen_for_screen,
+                        "Sharpen for Screen",
+                    );
+                });
+
+                if let Some(ref progress) = self.jpg_export_dialog.progress_label {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(progress);
+                    });
+                }
+                if let Some(ref ok) = self.jpg_export_dialog.success_message {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::from_rgb(16, 185, 129), ok);
+                }
+                if let Some(ref err) = self.jpg_export_dialog.error_message {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let export_btn = egui::Button::new(
+                            egui::RichText::new(format!("Export {target_count} JPGs"))
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(15, 118, 110));
+                        if ui
+                            .add_enabled(!running && target_count > 0, export_btn)
+                            .clicked()
+                        {
+                            trigger_export = true;
+                        }
+                        if ui.add_enabled(!running, egui::Button::new("Cancel")).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if trigger_export {
+            self.start_export_jpg(ctx);
+        }
+        self.jpg_export_dialog.open = open && !close_clicked;
+    }
+}
+
 impl RawPickerApp {
     fn gdrive_busy(&self) -> bool {
         self.gdrive.busy_label.is_some() || self.gdrive.account_loading
@@ -3250,6 +3989,8 @@ impl eframe::App for RawPickerApp {
         self.drain_thumb_events(ctx);
         self.drain_worker_events(ctx);
         self.drain_export_events();
+        self.drain_batch_bl_export_events();
+        self.drain_jpg_export_events();
         self.drain_gdrive_events();
         self.refresh_grid_cache();
         self.handle_keyboard(ctx);
@@ -3563,6 +4304,23 @@ impl eframe::App for RawPickerApp {
                     }
                 }
 
+                if !self.files.is_empty() {
+                    ui.separator();
+                    let export_jpg_btn = egui::Button::new(
+                        egui::RichText::new("Export JPG")
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(egui::Color32::from_rgb(15, 118, 110));
+                    if ui
+                        .add(export_jpg_btn)
+                        .on_hover_text("Export GPU-developed JPEG images")
+                        .clicked()
+                    {
+                        self.open_export_jpg_dialog();
+                    }
+                }
+
                 if let Some(ref err) = self.status_error {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
@@ -3618,6 +4376,8 @@ impl eframe::App for RawPickerApp {
         }
 
         self.render_gdrive_window(ctx);
+        self.render_batch_bl_export_window(ctx);
+        self.render_export_jpg_window(ctx);
     }
 }
 
@@ -3844,7 +4604,26 @@ impl RawPickerApp {
                             }
                         }
 
-                        // Slot for `Export Fixed NEF (N)` (wired to the export modal in Phase 3.3).
+                        if self.bl_issue_count > 0 {
+                            let bl_btn = egui::Button::new(
+                                egui::RichText::new(format!(
+                                    "Export Fixed NEF ({})",
+                                    self.bl_issue_count
+                                ))
+                                .color(egui::Color32::from_rgb(20, 14, 4))
+                                .strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(245, 158, 11));
+                            if ui
+                                .add(bl_btn)
+                                .on_hover_text(
+                                    "Batch export -1 LSB black-level fixed NEFs for affected Z8/Z9 files",
+                                )
+                                .clicked()
+                            {
+                                self.open_batch_bl_export_dialog();
+                            }
+                        }
                         ui.checkbox(&mut self.auto_advance, "Auto-advance")
                             .on_hover_text(
                                 "Automatically advance to the next visible photo after Pick [P/S] or Reject [X]",
@@ -4566,7 +5345,7 @@ impl RawPickerApp {
         // Tone card (6 live GPU sliders: Exposure + Contrast/Highlights/Shadows/Whites/Blacks)
         ui.add_space(8.0);
         let mut tone_changed = false;
-        let raw_active = self.display_source == DisplaySource::RawDirect;
+        let raw_active = self.display_source == DisplaySource::GpuRaw;
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
@@ -5655,7 +6434,7 @@ fn draw_af_box_overlay(
             (FocusMode::AfS, _) => emerald,
             _ => focus_result_color(exif.focus_result),
         },
-        Vendor::Unknown => focus_result_color(exif.focus_result),
+        _ => focus_result_color(exif.focus_result),
     };
 
     if exif.vendor == Vendor::Sony {
