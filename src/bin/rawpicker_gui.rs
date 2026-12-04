@@ -5345,6 +5345,8 @@ impl RawPickerApp {
         // Tone card (6 live GPU sliders: Exposure + Contrast/Highlights/Shadows/Whites/Blacks)
         ui.add_space(8.0);
         let mut tone_changed = false;
+        let mut ev_edit = self.raw_exposure_ev;
+        let mut tone_edit = self.raw_tone;
         let raw_active = self.display_source == DisplaySource::GpuRaw;
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::same(8))
@@ -5353,14 +5355,13 @@ impl RawPickerApp {
                 ui.horizontal(|ui| {
                     ui.strong("Tone");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let is_default = self.raw_exposure_ev.abs() <= 1e-4
-                            && self.raw_tone.is_identity();
+                        let is_default = ev_edit.abs() <= 1e-4 && tone_edit.is_identity();
                         if ui
                             .add_enabled(!is_default, egui::Button::new("Reset").small())
                             .clicked()
                         {
-                            self.raw_exposure_ev = 0.0;
-                            self.raw_tone = ToneAdjustments::default();
+                            ev_edit = 0.0;
+                            tone_edit = ToneAdjustments::default();
                             tone_changed = true;
                         }
                     });
@@ -5375,7 +5376,7 @@ impl RawPickerApp {
                             ui.small("Exposure");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.raw_exposure_ev, -3.0..=3.0)
+                                    egui::Slider::new(&mut ev_edit, -3.0..=3.0)
                                         .step_by(0.05)
                                         .fixed_decimals(2),
                                 )
@@ -5388,7 +5389,7 @@ impl RawPickerApp {
                             ui.small("Contrast");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.raw_tone.contrast, -100.0..=100.0)
+                                    egui::Slider::new(&mut tone_edit.contrast, -100.0..=100.0)
                                         .step_by(1.0)
                                         .fixed_decimals(0),
                                 )
@@ -5401,12 +5402,9 @@ impl RawPickerApp {
                             ui.small("Highlights");
                             if ui
                                 .add(
-                                    egui::Slider::new(
-                                        &mut self.raw_tone.highlights,
-                                        -100.0..=100.0,
-                                    )
-                                    .step_by(1.0)
-                                    .fixed_decimals(0),
+                                    egui::Slider::new(&mut tone_edit.highlights, -100.0..=100.0)
+                                        .step_by(1.0)
+                                        .fixed_decimals(0),
                                 )
                                 .changed()
                             {
@@ -5417,7 +5415,7 @@ impl RawPickerApp {
                             ui.small("Shadows");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.raw_tone.shadows, -100.0..=100.0)
+                                    egui::Slider::new(&mut tone_edit.shadows, -100.0..=100.0)
                                         .step_by(1.0)
                                         .fixed_decimals(0),
                                 )
@@ -5430,7 +5428,7 @@ impl RawPickerApp {
                             ui.small("Whites");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.raw_tone.whites, -100.0..=100.0)
+                                    egui::Slider::new(&mut tone_edit.whites, -100.0..=100.0)
                                         .step_by(1.0)
                                         .fixed_decimals(0),
                                 )
@@ -5443,7 +5441,7 @@ impl RawPickerApp {
                             ui.small("Blacks");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut self.raw_tone.blacks, -100.0..=100.0)
+                                    egui::Slider::new(&mut tone_edit.blacks, -100.0..=100.0)
                                         .step_by(1.0)
                                         .fixed_decimals(0),
                                 )
@@ -5461,9 +5459,6 @@ impl RawPickerApp {
                     );
                 }
             });
-        if tone_changed && raw_active {
-            self.request_redevelop_raw();
-        }
 
         // Black Level Fix & Export card (Nikon Z8/Z9 lossless NEF writer only)
         let mut export_clicked = false;
@@ -5518,6 +5513,12 @@ impl RawPickerApp {
                         }
                     }
                 });
+        }
+
+        if tone_changed && raw_active {
+            self.raw_exposure_ev = ev_edit;
+            self.raw_tone = tone_edit;
+            self.request_redevelop_raw();
         }
 
         if export_clicked {
@@ -6420,7 +6421,7 @@ fn draw_af_box_overlay(
     let nikon_red = egui::Color32::from_rgb(239, 68, 68);
     let color = match exif.vendor {
         Vendor::Sony => emerald,
-        Vendor::Nikon => match (exif.focus_mode, exif.af_area_mode) {
+        Vendor::Nikon => match (&exif.focus_mode, exif.af_area_mode) {
             (
                 _,
                 Some(
