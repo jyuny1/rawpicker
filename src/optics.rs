@@ -451,10 +451,24 @@ pub fn body_thresholds_100pct(pitch_um: f64) -> BodySharpnessThresholds {
     }
 }
 
+/// Full-frame reference `N_eff` diffraction ceilings for 4K and Phone/Web outputs.
+pub const OUTPUT_4K_CLEAR_FF_N_EFF: f64 = 14.0;
+pub const OUTPUT_PHONE_CLEAR_FF_N_EFF: f64 = 22.0;
+
+/// Per-format `N_eff` diffraction ceilings `(4K, Phone/Web)` scaled by sensor width.
+#[inline]
+pub fn output_diffraction_limits(sensor_w_mm: f64) -> (f64, f64) {
+    let scale = sensor_w_mm.max(1e-6) / 35.9;
+    (
+        OUTPUT_4K_CLEAR_FF_N_EFF * scale,
+        OUTPUT_PHONE_CLEAR_FF_N_EFF * scale,
+    )
+}
+
 /// 4K-output sharpness band scaled by sensor format only (not pixel pitch).
 pub fn sharpness_band_4k(n_eff: f64, sensor_w_mm: f64) -> SharpnessBand {
     let equiv_ff = n_eff * (35.9 / sensor_w_mm.max(1e-6));
-    if equiv_ff <= 14.0 {
+    if equiv_ff <= OUTPUT_4K_CLEAR_FF_N_EFF {
         SharpnessBand::Clear
     } else if equiv_ff <= 18.0 {
         SharpnessBand::SlightSoftening
@@ -468,7 +482,7 @@ pub fn sharpness_band_4k(n_eff: f64, sensor_w_mm: f64) -> SharpnessBand {
 /// Phone/IG-output sharpness band scaled by sensor format only (not pixel pitch).
 pub fn sharpness_band_phone(n_eff: f64, sensor_w_mm: f64) -> SharpnessBand {
     let equiv_ff = n_eff * (35.9 / sensor_w_mm.max(1e-6));
-    if equiv_ff <= 22.0 {
+    if equiv_ff <= OUTPUT_PHONE_CLEAR_FF_N_EFF {
         SharpnessBand::Clear
     } else if equiv_ff <= 32.0 {
         SharpnessBand::SlightSoftening
@@ -1541,5 +1555,34 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn output_diffraction_limits_scale_with_sensor_width() {
+        let (ff_4k, ff_web) = output_diffraction_limits(35.9);
+        assert!((ff_4k - 14.0).abs() < 1e-9);
+        assert!((ff_web - 22.0).abs() < 1e-9);
+        assert_eq!(sharpness_band_4k(ff_4k, 35.9), SharpnessBand::Clear);
+        assert_eq!(sharpness_band_phone(ff_web, 35.9), SharpnessBand::Clear);
+
+        let (m43_4k, m43_web) = output_diffraction_limits(17.3);
+        assert!((m43_4k - 14.0 * 17.3 / 35.9).abs() < 1e-9);
+        assert!((m43_web - 22.0 * 17.3 / 35.9).abs() < 1e-9);
+        assert_eq!(
+            sharpness_band_4k(m43_4k - 1e-6, 17.3),
+            SharpnessBand::Clear
+        );
+        assert_eq!(
+            sharpness_band_4k(m43_4k + 1e-3, 17.3),
+            SharpnessBand::SlightSoftening
+        );
+        assert_eq!(
+            sharpness_band_phone(m43_web - 1e-6, 17.3),
+            SharpnessBand::Clear
+        );
+        assert_eq!(
+            sharpness_band_phone(m43_web + 1e-3, 17.3),
+            SharpnessBand::SlightSoftening
+        );
     }
 }

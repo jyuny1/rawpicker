@@ -6344,56 +6344,7 @@ impl RawPickerApp {
                     ui::theme::ON_SURFACE
                 };
 
-                let mut tip_lines = Vec::new();
-                if opt.effective_source == optics::EffectiveApertureSource::NominalOnly {
-                    tip_lines.push(format!("Nominal: f/{:.1} (nom)", opt.effective_f_number));
-                } else if let Some(nom) = opt
-                    .nominal_f_number
-                    .filter(|n| (n - opt.effective_f_number).abs() > 0.05)
-                {
-                    tip_lines.push(format!(
-                        "Nominal: f/{nom:.1} \u{00B7} Effective: f/{:.1} ({})",
-                        opt.effective_f_number,
-                        opt.effective_source.short_tag()
-                    ));
-                } else {
-                    tip_lines.push(format!(
-                        "Effective: f/{:.1} ({})",
-                        opt.effective_f_number,
-                        opt.effective_source.short_tag()
-                    ));
-                }
-                if let Some(airy_px) = opt.airy_disk_px {
-                    tip_lines.push(format!(
-                        "Airy disk: {:.1} \u{00B5}m ({airy_px:.1} px)",
-                        opt.airy_disk_um
-                    ));
-                } else {
-                    tip_lines.push(format!("Airy disk: {:.1} \u{00B5}m", opt.airy_disk_um));
-                }
-                if let Some(th) = opt.body_thresholds {
-                    tip_lines.push(format!(
-                        "100% zones: Clear \u{2264} f/{:.1} \u{00B7} Softening f/{:.1}\u{2013}f/{:.1} \u{00B7} Soft > f/{:.1}",
-                        th.onset_n_eff, th.onset_n_eff, th.soft_n_eff, th.soft_n_eff
-                    ));
-                    let f_min = 0.25 * th.onset_n_eff;
-                    let f_max = 4.00 * th.onset_n_eff;
-                    if opt.effective_f_number < f_min {
-                        tip_lines.push(format!(
-                            "Note: wider than gauge scale (< f/{f_min:.1})"
-                        ));
-                    } else if opt.effective_f_number > f_max {
-                        tip_lines.push(format!(
-                            "Note: beyond gauge scale (> f/{f_max:.1})"
-                        ));
-                    }
-                }
-                tip_lines.push(format!(
-                    "4K output: {} \u{00B7} Phone/Web: {}",
-                    opt.sharpness_4k.label(),
-                    opt.sharpness_phone.label()
-                ));
-                let aperture_tooltip = tip_lines.join("\n");
+                let aperture_tooltip = format_optics_aperture_tooltip(&opt);
 
                 // Row 2: Fixed Aperture Readout Row
                 let readout_row = ui.horizontal(|ui| {
@@ -6594,37 +6545,24 @@ impl RawPickerApp {
                         }
                     })
                     .unwrap_or_else(|| "\u{2014}".to_owned());
-                let (dof_str, dof_col, dof_tip) =
-                    if let Some(d) = opt.shot_balanced_dof_mm {
-                        let tip = if is_est_mag && mag_opt.is_some() {
-                            Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)")
-                        } else {
-                            None
-                        };
-                        (
-                            format!("{approx_prefix}{d:.2} mm"),
-                            ui::theme::ON_SURFACE,
-                            tip,
-                        )
-                    } else if let Some(std_dof) = opt.standard_dof {
-                        let s = match std_dof {
-                            optics::StandardDofResult::FiniteMm(mm) => {
-                                if mm >= 1000.0 {
-                                    format!("~{:.2} m", mm / 1000.0)
-                                } else {
-                                    format!("~{mm:.1} mm")
-                                }
+                let (dof_str, dof_col) = if let Some(d) = opt.shot_balanced_dof_mm {
+                    (format!("{approx_prefix}{d:.2} mm"), ui::theme::ON_SURFACE)
+                } else if let Some(std_dof) = opt.standard_dof {
+                    let s = match std_dof {
+                        optics::StandardDofResult::FiniteMm(mm) => {
+                            if mm >= 1000.0 {
+                                format!("~{:.2} m", mm / 1000.0)
+                            } else {
+                                format!("~{mm:.1} mm")
                             }
-                            optics::StandardDofResult::HyperfocalInfinity => "\u{221E}".to_owned(),
-                        };
-                        (
-                            s,
-                            ui::theme::ON_SURFACE,
-                            Some("Standard Circle-of-Confusion DoF (CoC = 0.03 mm \u{00D7} sensor_width / 36 mm)"),
-                        )
-                    } else {
-                        ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT, None)
+                        }
+                        optics::StandardDofResult::HyperfocalInfinity => "\u{221E}".to_owned(),
                     };
+                    (s, ui::theme::ON_SURFACE)
+                } else {
+                    ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT)
+                };
+                let dof_tip = format_optics_dof_tooltip(&opt, is_est_mag && mag_opt.is_some());
                 let mag_tip = if wet_active {
                     Some("Effective magnification combines native magnification with (focal_length / 1000) \u{00D7} diopter")
                 } else if is_est_mag && mag_opt.is_some() {
@@ -6635,7 +6573,7 @@ impl RawPickerApp {
                 let tiles: [(&str, String, egui::Color32, Option<&str>); 3] = [
                     ("Focus Dist.", dist_str, dist_col, None),
                     ("Magnification", mag_str, mag_col, mag_tip),
-                    ("Depth of Field", dof_str, dof_col, dof_tip),
+                    ("Depth of Field", dof_str, dof_col, dof_tip.as_deref()),
                 ];
 
                 ui.columns(3, |cols| {
@@ -11738,6 +11676,91 @@ fn aperture_gauge_t(f_number: f64, onset_n_eff: f64) -> f32 {
     ((f_number.clamp(f_min, f_max).ln() - f_min.ln()) / (f_max.ln() - f_min.ln())) as f32
 }
 
+fn format_optics_aperture_tooltip(opt: &optics::OpticsReport) -> String {
+    let mut tip_lines = Vec::new();
+    if opt.effective_source == optics::EffectiveApertureSource::NominalOnly {
+        tip_lines.push(format!("Nominal: f/{:.1} (nom)", opt.effective_f_number));
+    } else if let Some(nom) = opt
+        .nominal_f_number
+        .filter(|n| (n - opt.effective_f_number).abs() > 0.05)
+    {
+        tip_lines.push(format!(
+            "Nominal: f/{nom:.1} \u{00B7} Effective: f/{:.1} ({})",
+            opt.effective_f_number,
+            opt.effective_source.short_tag()
+        ));
+    } else {
+        tip_lines.push(format!(
+            "Effective: f/{:.1} ({})",
+            opt.effective_f_number,
+            opt.effective_source.short_tag()
+        ));
+    }
+    if let Some(airy_px) = opt.airy_disk_px {
+        tip_lines.push(format!(
+            "Airy disk: {:.1} \u{00B5}m ({airy_px:.1} px)",
+            opt.airy_disk_um
+        ));
+    } else {
+        tip_lines.push(format!("Airy disk: {:.1} \u{00B5}m", opt.airy_disk_um));
+    }
+    let (limit_4k, limit_web) = optics::output_diffraction_limits(opt.sensor_width_mm);
+    if let Some(th) = opt.body_thresholds {
+        tip_lines.push(format!(
+            "100% zones: Clear \u{2264} f/{:.1} \u{00B7} Softening f/{:.1}\u{2013}f/{:.1} \u{00B7} Soft > f/{:.1}",
+            th.onset_n_eff, th.onset_n_eff, th.soft_n_eff, th.soft_n_eff
+        ));
+        tip_lines.push(format!(
+            "Diffraction limits: 100% \u{2264} f/{:.1} \u{00B7} 4K \u{2264} f/{limit_4k:.1} \u{00B7} Web \u{2264} f/{limit_web:.1}",
+            th.onset_n_eff
+        ));
+        let f_min = 0.25 * th.onset_n_eff;
+        let f_max = 4.00 * th.onset_n_eff;
+        if opt.effective_f_number < f_min {
+            tip_lines.push(format!(
+                "Note: wider than gauge scale (< f/{f_min:.1})"
+            ));
+        } else if opt.effective_f_number > f_max {
+            tip_lines.push(format!(
+                "Note: beyond gauge scale (> f/{f_max:.1})"
+            ));
+        }
+    } else {
+        tip_lines.push(format!(
+            "Diffraction limits: 4K \u{2264} f/{limit_4k:.1} \u{00B7} Web \u{2264} f/{limit_web:.1}"
+        ));
+    }
+    tip_lines.push(format!(
+        "4K output: {} \u{00B7} Phone/Web: {}",
+        opt.sharpness_4k.label(),
+        opt.sharpness_phone.label()
+    ));
+    tip_lines.join("\n")
+}
+
+fn format_optics_dof_tooltip(opt: &optics::OpticsReport, is_est_mag: bool) -> Option<String> {
+    if opt.shot_balanced_dof_mm.is_some() {
+        let mut lines = vec![format!(
+            "Diffraction-balanced macro DoF \u{00B7} Flat-port UW (n={:.3})",
+            optics::WATER_REFRACTIVE_INDEX
+        )];
+        if is_est_mag {
+            lines.push(
+                "Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)"
+                    .to_owned(),
+            );
+        }
+        Some(lines.join("\n"))
+    } else if opt.standard_dof.is_some() {
+        Some(format!(
+            "Standard Circle-of-Confusion DoF (CoC = 0.03 mm \u{00D7} sensor_width / 36 mm)\nAssumes flat-port UW (n={:.3}); dome-port or air shots differ",
+            optics::WATER_REFRACTIVE_INDEX
+        ))
+    } else {
+        None
+    }
+}
+
 fn can_accept_folder_drop(
     files_empty: bool,
     view_mode: ViewMode,
@@ -12039,5 +12062,60 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn optics_tooltips_include_numeric_diffraction_limits_and_flat_port_uw_disclosure() {
+        let non_macro_input = optics::OpticsInput {
+            vendor: rawpicker::meta::quirks::Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            lens_model: Some("NIKKOR Z 24-50mm f/4-6.3"),
+            f_number: Some(6.3),
+            sony_f_number_2: None,
+            focal_length_mm: Some(50.0),
+            focal_length_35mm: Some(50.0),
+            sony_focus_position2: None,
+            focus_distance_m: Some(7.37),
+            is_infinity: false,
+            image_width_px: 8256,
+            image_height_px: Some(5504),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            medium: optics::Medium::Underwater,
+            wet_lens: optics::WetLensDiopter::None,
+        };
+        let non_macro = optics::analyze_optics(&non_macro_input).expect("non-macro optics");
+        let ap_tip = format_optics_aperture_tooltip(&non_macro);
+        assert!(
+            ap_tip.contains("Diffraction limits: 100% \u{2264} f/7.9 \u{00B7} 4K \u{2264} f/14.0 \u{00B7} Web \u{2264} f/22.0"),
+            "unexpected aperture tooltip: {ap_tip}"
+        );
+        let dof_tip = format_optics_dof_tooltip(&non_macro, true).expect("std dof tooltip");
+        assert!(dof_tip.contains("flat-port UW (n=1.333)"), "dof_tip={dof_tip}");
+        assert!(dof_tip.contains("dome-port or air shots differ"), "dof_tip={dof_tip}");
+
+        let macro_input = optics::OpticsInput {
+            lens_model: Some("NIKKOR Z MC 105mm f/2.8 VR S"),
+            f_number: Some(16.0),
+            focal_length_mm: Some(105.0),
+            focal_length_35mm: Some(105.0),
+            focus_distance_m: Some(0.29),
+            ..non_macro_input
+        };
+        let macro_opt = optics::analyze_optics(&macro_input).expect("macro optics");
+        let macro_dof_tip =
+            format_optics_dof_tooltip(&macro_opt, false).expect("macro dof tooltip");
+        assert!(
+            macro_dof_tip.contains("Flat-port UW (n=1.333)"),
+            "macro_dof_tip={macro_dof_tip}"
+        );
+        assert!(!macro_dof_tip.contains("uncertainty"));
+
+        let macro_dof_est_tip =
+            format_optics_dof_tooltip(&macro_opt, true).expect("macro est dof tooltip");
+        assert!(macro_dof_est_tip.contains("Flat-port UW (n=1.333)"));
+        assert!(macro_dof_est_tip.contains("uncertainty"));
     }
 }
