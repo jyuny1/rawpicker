@@ -1408,6 +1408,7 @@ mod tests {
         let cases = [
             "_BWD1286.NEF",
             "_UMA1196.NEF",
+            "_UMA2708.NEF",
             "PB090191.ORF",
             "DSC09047.ARW",
             "DSC01381.ARW",
@@ -1498,6 +1499,28 @@ mod tests {
                     assert!((0.05..=0.08).contains(&m), "Z8 FTZ m={m}");
                     let report_air = analyze_optics_from_exif(&exif, img_w, Medium::Air)
                         .expect("_UMA1196.NEF air");
+                    match (report.standard_dof, report_air.standard_dof) {
+                        (
+                            Some(StandardDofResult::FiniteMm(uw_mm)),
+                            Some(StandardDofResult::FiniteMm(air_mm)),
+                        ) => {
+                            assert!(
+                                ((uw_mm / air_mm) - WATER_REFRACTIVE_INDEX).abs() < 1e-6,
+                                "uw_mm={uw_mm} air_mm={air_mm}"
+                            );
+                        }
+                        other => panic!("expected finite underwater/air std_dof, got {other:?}"),
+                    }
+                }
+                "_UMA2708.NEF" => {
+                    assert_eq!(exif.vendor, Vendor::Nikon);
+                    assert!(!report.is_infinity, "Z8 24-50mm at 7.37m must not be infinity");
+                    let dist = report.focus_distance_m.expect("Z8 24-50mm dist");
+                    assert!((dist - 7.37).abs() < 0.02, "Z8 24-50mm dist={dist}");
+                    let m = report.magnification.expect("Z8 24-50mm mag");
+                    assert!((0.005..=0.01).contains(&m), "Z8 24-50mm m={m}");
+                    let report_air = analyze_optics_from_exif(&exif, img_w, Medium::Air)
+                        .expect("_UMA2708.NEF air");
                     match (report.standard_dof, report_air.standard_dof) {
                         (
                             Some(StandardDofResult::FiniteMm(uw_mm)),
