@@ -3519,6 +3519,8 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "wgpu",
+ "windows 0.58.0",
+ "windows-core 0.58.0",
  "zune-jpeg",
 ]
 

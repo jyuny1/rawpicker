@@ -2759,29 +2759,8 @@ impl RawPickerApp {
     }
 
     fn open_folder_dialog(&mut self) {
-        let mut dialog =
-            rfd::FileDialog::new().set_title("Open RAW File (loads entire folder)");
-        #[cfg(windows)]
-        {
-            dialog = dialog.add_filter("RAW Images", &["nef", "arw", "cr2", "cr3", "orf"]);
-        }
-        #[cfg(not(windows))]
-        {
-            dialog = dialog.add_filter(
-                "RAW Images",
-                &[
-                    "nef", "NEF", "arw", "ARW", "cr2", "CR2", "cr3", "CR3", "orf", "ORF",
-                ],
-            );
-        }
-        dialog = dialog.add_filter("All Files", &["*"]);
-        if let Some(ref cur) = self.folder {
-            dialog = dialog.set_directory(cur);
-        }
-        if let Some(picked) = dialog.pick_file() {
-            if let Some(folder) = folder_from_picked_file(&picked) {
-                self.load_folder(folder, Some(&picked));
-            }
+        if let Some(sel) = ui::file_dialog::pick_raw_folder_or_file(self.folder.as_deref()) {
+            self.load_folder(sel.folder, sel.selected_file.as_deref());
         }
     }
 
@@ -4351,7 +4330,7 @@ impl RawPickerApp {
                                 false,
                                 true,
                             )
-                            .on_hover_text("Open a RAW file to load its folder")
+                            .on_hover_text("Open a RAW folder or file")
                             .clicked()
                         } else {
                             ui::widgets::studio_cta_button(
@@ -4361,7 +4340,7 @@ impl RawPickerApp {
                                 true,
                                 false,
                             )
-                            .on_hover_text("Open a RAW file to load its folder")
+                            .on_hover_text("Open a RAW folder or file")
                             .clicked()
                         };
 
@@ -5000,7 +4979,7 @@ impl RawPickerApp {
                         ui.add_space(20.0);
                         if ui::widgets::studio_cta_button(
                             ui,
-                            "Open RAW File...",
+                            "Open RAW Folder...",
                             Some(ui::icons::Icon::Folder),
                             true,
                             true,
@@ -11616,13 +11595,6 @@ fn resolve_cli_arg(arg: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
     (None, Some(path))
 }
 
-fn folder_from_picked_file(picked: &Path) -> Option<PathBuf> {
-    picked
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-}
-
 fn aperture_gauge_t(f_number: f64, onset_n_eff: f64) -> f32 {
     let f_min = 0.25 * onset_n_eff;
     let f_max = 4.00 * onset_n_eff;
@@ -11813,17 +11785,5 @@ mod tests {
         assert_eq!(aperture_gauge_t(f64::NAN, 8.0), 0.0);
         assert_eq!(aperture_gauge_t(8.0, 0.0), 0.0);
         assert_eq!(aperture_gauge_t(8.0, f64::INFINITY), 0.0);
-    }
-
-    #[test]
-    fn folder_from_picked_file_returns_parent() {
-        let valid = Path::new("/photos/dive_2026/DSC_0001.NEF");
-        assert_eq!(
-            folder_from_picked_file(valid),
-            Some(PathBuf::from("/photos/dive_2026"))
-        );
-        assert_eq!(folder_from_picked_file(Path::new("DSC_0001.NEF")), None);
-        assert_eq!(folder_from_picked_file(Path::new("/")), None);
-        assert_eq!(folder_from_picked_file(Path::new("")), None);
     }
 }

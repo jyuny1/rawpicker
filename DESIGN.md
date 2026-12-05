@@ -187,7 +187,7 @@ Desktop-first (`min 1280×720`, scales to 4K/5K). Three-band vertical shell:
 
 ### 4.1 TopNavBar (`h: 44px`, `bg: #1e2023`, `border-b: 1px #3c4a42`)
 Single non-wrapping horizontal bar divided into three zones (`px: 16px`), with all interactive controls (buttons, segmented pill, toggles, and combo boxes) unified to exact `28px` outer height and vertically centered (`y: 8px..36px`):
-1. **Left:** Brand `rawpicker` (`16px` semibold) + divider + standalone `Open` button (`folder_open` icon + `Open`; solid `#10b981` CTA when no folder is loaded, `studio_toggle_pill` when loaded; opens the native RAW file picker to load the selected file's parent folder) + folder status (`No folder loaded`, or `folder name` (`mono-md`, full path tooltip) + `N RAWs` readout + `Thumbs: i/N`).
+1. **Left:** Brand `rawpicker` (`16px` semibold) + divider + standalone `Open` button (`folder_open` icon + `Open`; solid `#10b981` CTA when no folder is loaded, `studio_toggle_pill` when loaded; opens the native RAW folder/file dialog that displays RAW photos and allows clicking **Open** directly to load the whole folder or picking a specific RAW file) + folder status (`No folder loaded`, or `folder name` (`mono-md`, full path tooltip) + `N RAWs` readout + `Thumbs: i/N`).
 2. **Center:** Horizontally centered recessed segmented pill (`bg: #0c0e11`, `border: 1px #3c4a42`, `rounded: 7px`, `h: 28px`, clamped with `12px` clearance between Left and Right zones): `Grid | Detail`. Active segment uses `bg: #282a2d`, `text: #4edea3`, semibold.
 3. **Right:** `Color: sRGB ▾`, `Profile: Auto ▾`, `Heatmap` toggle, `AF Box` toggle (active: `border: #10b981` or `#4edea3/40`, `bg: #4edea3/10`, `text: #4edea3`), Zoom (`Fit` / `Fit (13%)` / `100%`), `Export JPG` button (icon `download`, primary accent), and `more_horiz` overflow button (`RAW | JPEG` and pipeline toggles live in the overflow popover).
 
@@ -268,7 +268,7 @@ Anchored `280px` floating popover (`bg: #1e2023`, `border: 1px #3c4a42`, `rounde
 
 ### 5.8 Empty & Welcome State (Screen 12 · `256191117f764b44a462391b25683618`)
 - On launch with no folder loaded, Right Inspector and Bottom Filmstrip are hidden; TopNavBar shows the solid `#10b981` `Open` CTA button beside muted `No folder loaded` status text, with view/export controls disabled.
-- Centered `460px` Welcome Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`): emerald emblem, title `rawpicker`, 5 format pills (`.NEF` | `.ARW` | `.CR2` | `.CR3` | `.ORF`), solid `#10b981` `Open RAW File...` CTA (native file dialog filtering `.NEF`/`.ARW`/`.CR2`/`.CR3`/`.ORF` that loads the picked file's parent folder), and mono CLI hint (`rawpicker /path/to/raws`). No dashed drag-and-drop frame.
+- Centered `460px` Welcome Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`): emerald emblem, title `rawpicker`, 5 format pills (`.NEF` | `.ARW` | `.CR2` | `.CR3` | `.ORF`), solid `#10b981` `Open RAW Folder...` CTA (native dialog showing `.NEF`/`.ARW`/`.CR2`/`.CR3`/`.ORF` files where clicking **Open** loads the current folder directly or loads the folder at the picked file), and mono CLI hint (`rawpicker /path/to/raws`). No dashed drag-and-drop frame.
 
 ### 5.9 System States, Metrics, Thresholds & Badge Matrix (Screens 13 & 14)
 Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, System States, Feedback & Overlays) and **Screen 14** (`9d33c5c941d54db48db83b97673745f5`, Metrics, Thresholds & Badge States).
