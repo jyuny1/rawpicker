@@ -6423,48 +6423,6 @@ impl RawPickerApp {
                         }
                     }
                 });
-
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new(
-                    egui::RichText::new("Details")
-                        .font(egui::FontId::proportional(11.5))
-                        .color(ui::theme::OUTLINE),
-                )
-                .default_open(false)
-                .show(ui, |ui| {
-                    let mut info_parts = Vec::new();
-                    if let Some(pitch) = opt.pixel_pitch_um {
-                        info_parts.push(format!("p ~ {pitch:.2} \u{00B5}m"));
-                    }
-                    if let Some(nom) = opt.nominal_f_number {
-                        if (nom - opt.effective_f_number).abs() > 0.05 {
-                            info_parts.push(format!("N f/{nom:.1}"));
-                        }
-                    }
-                    if !info_parts.is_empty() {
-                        ui.small(info_parts.join("  |  "));
-                    }
-
-                    for tier in &opt.dof_tiers {
-                        ui.small(format!(
-                            "DoF {:.1} mm -> f/{:.1} ({:+.1} EV)",
-                            tier.dof_mm, tier.optimal_n_eff, tier.stop_delta_from_shot
-                        ));
-                    }
-
-                    if let Some(th) = opt.body_thresholds {
-                        ui.small(format!(
-                            "100% Onset f/{:.1} / Slight f/{:.1} / Soft f/{:.1}",
-                            th.onset_n_eff, th.slight_n_eff, th.soft_n_eff
-                        ));
-                    }
-
-                    ui.small(format!(
-                        "4K: {} | Phone/IG: {}",
-                        opt.sharpness_4k.label(),
-                        opt.sharpness_phone.label()
-                    ));
-                });
             });
         }
 
@@ -8111,61 +8069,19 @@ fn draw_af_overlays(
     };
 
     let color = vendor_af_primary_color(exif);
-    let face_amber = egui::Color32::from_rgb(245, 158, 11);
-    let selected_white = egui::Color32::from_rgba_unmultiplied(226, 226, 230, 97);
-    let inactive_slate = egui::Color32::from_rgba_unmultiplied(148, 163, 184, 77);
-
-    // Layer 1: Face / Subject Detection
-    for region in &plan.faces {
-        let screen_rect = to_screen(region);
-        draw_corner_brackets(painter, screen_rect, face_amber, 1.6, 0.22);
-    }
-
-    // Layer 2: Selected (Not in Focus) / Target Area
-    let mut anchor_union: Option<egui::Rect> = None;
-    let mut extend_anchor = |sr: egui::Rect| {
-        anchor_union = Some(match anchor_union {
-            Some(acc) => acc.union(sr),
-            None => sr,
-        });
+    let Some(region) = plan.primary.first() else {
+        return;
     };
+    let anchor_rect = to_screen(region);
+    draw_vendor_af_box(
+        painter,
+        anchor_rect,
+        exif,
+        plan.is_multi_point,
+        plan.allow_synthetic_dynamic_assist,
+    );
 
-    for region in &plan.selected {
-        let screen_rect = to_screen(region);
-        if exif.vendor == Vendor::Canon {
-            draw_rounded_corner_brackets(painter, screen_rect, selected_white, 1.4, 0.24, 2.0);
-        } else {
-            draw_corner_brackets(painter, screen_rect, selected_white, 1.4, 0.24);
-        }
-        extend_anchor(screen_rect);
-    }
-
-    // Layer 3: Used / Assist PDAF
-    for region in &plan.inactive {
-        let screen_rect = to_screen(region);
-        draw_corner_brackets(painter, screen_rect, inactive_slate, 1.2, 0.24);
-        extend_anchor(screen_rect);
-    }
-
-    // Layer 4: Primary / Active Focus Boxes
-    let mut first_primary: Option<(&AfRegion, egui::Rect)> = None;
-    for region in &plan.primary {
-        let screen_rect = to_screen(region);
-        draw_vendor_af_box(
-            painter,
-            screen_rect,
-            exif,
-            plan.is_multi_point,
-            plan.allow_synthetic_dynamic_assist,
-        );
-        extend_anchor(screen_rect);
-        if first_primary.is_none() {
-            first_primary = Some((region, screen_rect));
-        }
-    }
-
-    // Layer 5: Single mode label pill anchored above union of primary, selected, and inactive (excluding faces)
-    if let (Some((region, _)), Some(anchor_rect)) = (first_primary, anchor_union) {
+    // Single mode label pill anchored above primary AF box
         let mode_text = format_focus_mode(exif);
         let mut label = if caps.has_camera_focus_result {
             let res_text = match exif.focus_result {
@@ -8214,7 +8130,6 @@ fn draw_af_overlays(
                 egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
             );
         }
-    }
 }
 
 fn draw_heatmap_overlay(
