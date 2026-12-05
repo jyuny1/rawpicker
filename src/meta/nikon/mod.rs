@@ -153,10 +153,10 @@ fn parse_nikon_lens_data_focus_distance(
             let mount_is_z = dec.get(0x5F).is_none_or(|&b| (b & 0x01) == 0);
 
             if dec.len() >= 0x50 && lens_id != 0 && old_all_zero && mount_is_z {
-                if dec.get(0x58) == Some(&0)
-                    || (!is_manual_focus
-                        && (dec.get(0x4C) == Some(&0) || dec.get(0x56) == Some(&2)))
-                {
+                // Align with ExifTool LensData0800 (0x4e): FocusStepsFromInfinity (0x58 == 0)
+                // marks infinity; FocusDistanceRangeWidth (0x4C) can be 0 at finite far
+                // distances (e.g. NIKKOR Z 24-50mm at 7.37 m with 0x58 == 2).
+                if dec.get(0x58) == Some(&0) || (!is_manual_focus && dec.get(0x56) == Some(&2)) {
                     return (None, true);
                 }
                 let raw_u16 = u16::from_le_bytes([dec[0x4E], dec[0x4F]]);
@@ -938,6 +938,35 @@ mod tests {
         assert!(!inf_real);
         // dec[0x0B] = 0x39 = 57 => 0.01 * 10^(57/40) ≈ 0.2661 m
         assert!((dist_real.expect("ftz real dist") - 0.2661).abs() < 0.002);
+
+        // 6. Z-mount finite far distance with FocusDistanceRangeWidth (0x4C) == 0
+        // (e.g. Z 8 + NIKKOR Z 24-50mm f/4-6.3 at 7.37 m: 0x4C=0, 0x56=0, 0x58=2, 0x4E=0x7295)
+        let mut far_z = vec![0u8; 0x6C];
+        far_z[0..4].copy_from_slice(b"0802");
+        far_z[0x30..0x32].copy_from_slice(&22u16.to_le_bytes()); // Nikkor Z 24-50mm f/4-6.3
+        far_z[0x35] = 1;
+        far_z[0x4C] = 0;
+        far_z[0x4E..0x50].copy_from_slice(&0x7295u16.to_le_bytes()); // ~7.37 m
+        far_z[0x56] = 0;
+        far_z[0x58] = 2;
+        let enc_far_z = decrypt_nikon_data(&far_z, 4, serial, count);
+        let (dist_far_z, inf_far_z) =
+            parse_nikon_lens_data_focus_distance(&enc_far_z, Some(serial), Some(count), false);
+        assert!(!inf_far_z);
+        assert!((dist_far_z.expect("far z dist") - 7.37).abs() < 0.02);
+
+        // 7. LensDriveEnd (0x56 == 2) signals infinity in AF mode, but is ignored in MF mode
+        let mut drive_inf = far_z.clone();
+        drive_inf[0x56] = 2;
+        let enc_drive_inf = decrypt_nikon_data(&drive_inf, 4, serial, count);
+        assert_eq!(
+            parse_nikon_lens_data_focus_distance(&enc_drive_inf, Some(serial), Some(count), false),
+            (None, true)
+        );
+        let (dist_mf, inf_mf) =
+            parse_nikon_lens_data_focus_distance(&enc_drive_inf, Some(serial), Some(count), true);
+        assert!(!inf_mf);
+        assert!((dist_mf.expect("mf dist") - 7.37).abs() < 0.02);
     }
 
     #[test]
