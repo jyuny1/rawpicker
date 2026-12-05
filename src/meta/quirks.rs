@@ -1,7 +1,7 @@
 //! Per-model behavior flags. Add new camera-specific behavior here, not as ad-hoc model checks at call sites. Metadata parsing is dispatched by data format version (see meta::nikon), not by model.
 
 /// Camera manufacturer resolved from EXIF `Make`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Vendor {
     #[default]
     Other,

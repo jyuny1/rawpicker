@@ -1,7 +1,7 @@
 //! Obsidian Studio design tokens, typography, and `egui::Visuals` setup
 //! aligned with `DESIGN.md` (Stitch project `1692724346766791162`).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke};
 
@@ -82,12 +82,33 @@ pub fn popup_shadow() -> Shadow {
     }
 }
 
+fn family_inter_medium() -> FontFamily {
+    static FAMILY: OnceLock<FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| FontFamily::Name(Arc::from("inter-medium")))
+        .clone()
+}
+
+fn family_inter_semibold() -> FontFamily {
+    static FAMILY: OnceLock<FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| FontFamily::Name(Arc::from("inter-semibold")))
+        .clone()
+}
+
+fn family_mono_medium() -> FontFamily {
+    static FAMILY: OnceLock<FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| FontFamily::Name(Arc::from("mono-medium")))
+        .clone()
+}
+
 pub fn font_inter_medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("inter-medium")))
+    FontId::new(size, family_inter_medium())
 }
 
 pub fn font_inter_semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("inter-semibold")))
+    FontId::new(size, family_inter_semibold())
 }
 
 pub fn font_mono(size: f32) -> FontId {
@@ -95,7 +116,7 @@ pub fn font_mono(size: f32) -> FontId {
 }
 
 pub fn font_mono_medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("mono-medium")))
+    FontId::new(size, family_mono_medium())
 }
 
 pub fn apply_obsidian_theme(ctx: &egui::Context) {
@@ -145,7 +166,7 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
     }
     fonts
         .families
-        .insert(FontFamily::Name(Arc::from("inter-medium")), inter_med);
+        .insert(family_inter_medium(), inter_med);
 
     let mut inter_semi = vec!["inter-semibold".to_owned(), "inter-medium".to_owned()];
     if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
@@ -153,7 +174,7 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
     }
     fonts
         .families
-        .insert(FontFamily::Name(Arc::from("inter-semibold")), inter_semi);
+        .insert(family_inter_semibold(), inter_semi);
 
     let mut mono_med = vec!["jbmono-medium".to_owned(), "jbmono-regular".to_owned()];
     if let Some(mono) = fonts.families.get(&FontFamily::Monospace) {
@@ -161,7 +182,7 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
     }
     fonts
         .families
-        .insert(FontFamily::Name(Arc::from("mono-medium")), mono_med);
+        .insert(family_mono_medium(), mono_med);
 
     ctx.set_fonts(fonts);
 

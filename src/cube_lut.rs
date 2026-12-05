@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CubeLut {
@@ -236,30 +237,38 @@ fn candidate_cube_filename(raw: &str) -> Option<String> {
     }
 }
 
+fn picture_control_cube_dirs() -> &'static [PathBuf] {
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(6);
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(parent) = exe_path.parent() {
+                dirs.push(parent.join("profiles"));
+                #[cfg(target_os = "macos")]
+                if let Some(contents_dir) = parent.parent() {
+                    dirs.push(contents_dir.join("Resources").join("profiles"));
+                }
+            }
+        }
+        dirs.push(PathBuf::from("profiles"));
+        dirs.push(PathBuf::from(r"E:\rawpicker\profiles"));
+        dirs.push(PathBuf::from("/mnt/e/rawpicker/profiles"));
+        let dcp_root = crate::dcp::dcp_library_root();
+        if !dirs.contains(&dcp_root) {
+            dirs.push(dcp_root);
+        }
+        dirs
+    })
+}
+
 pub fn find_picture_control_cube(
     picture_control_name: Option<&str>,
     picture_control_base: Option<&str>,
 ) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::with_capacity(6);
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            dirs.push(parent.join("profiles"));
-            #[cfg(target_os = "macos")]
-            if let Some(contents_dir) = parent.parent() {
-                dirs.push(contents_dir.join("Resources").join("profiles"));
-            }
-        }
-    }
-    dirs.push(PathBuf::from("profiles"));
-    dirs.push(PathBuf::from(r"E:\rawpicker\profiles"));
-    dirs.push(PathBuf::from("/mnt/e/rawpicker/profiles"));
-    let dcp_root = crate::dcp::dcp_library_root();
-    if !dirs.contains(&dcp_root) {
-        dirs.push(dcp_root);
-    }
+    let dirs = picture_control_cube_dirs();
 
     if let Some(target_name) = picture_control_name.and_then(candidate_cube_filename) {
-        for dir in &dirs {
+        for dir in dirs {
             if let Some(found) = find_file_case_insensitive(dir, &target_name) {
                 return Some(found);
             }
@@ -267,7 +276,7 @@ pub fn find_picture_control_cube(
     }
 
     if let Some(target_base) = picture_control_base.and_then(candidate_cube_filename) {
-        for dir in &dirs {
+        for dir in dirs {
             if let Some(found) = find_file_case_insensitive(dir, &target_base) {
                 return Some(found);
             }
