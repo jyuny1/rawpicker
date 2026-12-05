@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::export_jpg::{self, ExportJpgOptions, ResizeLongEdge};
 use rawpicker::focus::{self, BayerLayout, FocusParams, Order, ReferenceStats};
 use rawpicker::focus_gpu::{
-    DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams, ToneAdjustments,
+    DevelopColorMode, FocusGpuEngine, RawDevelopParams, RawSlotKey, ToneAdjustments,
 };
 use rawpicker::gdrive::{
     execute_backup_plan, import_client_secret_file, load_client_config, load_saved_account_status,
@@ -135,6 +135,10 @@ struct ThumbSource {
 }
 
 enum ThumbEvent {
+    FolderSize {
+        batch_gen: u64,
+        total_bytes: u64,
+    },
     Ready {
         batch_gen: u64,
         index: usize,
@@ -157,6 +161,12 @@ enum WorkerCmd {
         dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
         eager_full_res: bool,
+        need_focus: bool,
+    },
+    ComputeFocusHeatmap {
+        job_id: u64,
+        path: PathBuf,
+        black_level_fix_enabled: bool,
     },
     ReDevelopRaw {
         job_id: u64,
@@ -236,6 +246,7 @@ struct AnalysisMetrics {
     black_level_fix_ms: Option<f64>,
     as_shot_kelvin: Option<f32>,
     crop_rect: (usize, usize, usize, usize),
+    focus_computed: bool,
     cells: Vec<HeatmapCell>,
 }
 
@@ -466,6 +477,20 @@ enum WorkerEvent {
         rgba: Vec<u8>,
     },
     AnalysisReady(Box<AnalysisPayload>),
+    FocusHeatmapReady {
+        job_id: u64,
+        path: PathBuf,
+        black_level_fix_enabled: bool,
+        af_ln_r: Option<f64>,
+        af_clipped_warn: bool,
+        low_snr: bool,
+        cells: Vec<HeatmapCell>,
+    },
+    FocusHeatmapError {
+        job_id: u64,
+        path: PathBuf,
+        message: String,
+    },
     PreviewError {
         job_id: u64,
         path: PathBuf,
@@ -807,6 +832,7 @@ struct RawPickerApp {
     color_tex_seq: u64,
     show_af_box: bool,
     show_heatmap: bool,
+    heatmap_in_flight: Option<(u64, PathBuf, bool)>,
     heatmap_opacity: f32,
     viewport: ViewportState,
     last_fit_zoom_phys: Option<f32>,
@@ -1043,6 +1069,7 @@ impl RawPickerApp {
             color_tex_seq: 0,
             show_af_box: true,
             show_heatmap: false,
+            heatmap_in_flight: None,
             heatmap_opacity: DEFAULT_HEATMAP_OPACITY,
             viewport: ViewportState::default(),
             last_fit_zoom_phys: None,
@@ -1080,10 +1107,7 @@ impl RawPickerApp {
             Ok(files) => {
                 let restored_triage = load_folder_triage(&folder);
                 self.folder = Some(folder);
-                self.folder_total_bytes = files
-                    .iter()
-                    .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-                    .sum();
+                self.folder_total_bytes = 0;
                 self.files = files;
                 self.triage_state = restored_triage;
                 self.triage_filter = TriageFilter::All;
@@ -1107,6 +1131,7 @@ impl RawPickerApp {
                 self.latest_job_id
                     .store(self.active_job_id, Ordering::Relaxed);
                 self.in_flight_path = None;
+                self.heatmap_in_flight = None;
                 self.prefetch_in_flight = None;
                 self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
                 self.prefetch_failed.clear();
@@ -1235,14 +1260,15 @@ impl RawPickerApp {
             .map(|(i, _)| i)
             .collect();
 
-        let names: Vec<String> = self
-            .files
-            .iter()
-            .map(|p| file_basename(p).unwrap_or_default())
-            .collect();
+        let file_name_key = |idx: usize| -> &str {
+            self.files[idx]
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+        };
         match self.sort_mode {
             SortMode::Filename => {
-                visible.sort_by(|&a, &b| names[a].cmp(&names[b]).then(a.cmp(&b)));
+                visible.sort_by(|&a, &b| file_name_key(a).cmp(file_name_key(b)).then(a.cmp(&b)));
             }
             SortMode::CaptureTime => {
                 visible.sort_by(|&a, &b| {
@@ -1254,7 +1280,9 @@ impl RawPickerApp {
                         (None, Some(_)) => CmpOrdering::Greater,
                         (None, None) => CmpOrdering::Equal,
                     };
-                    by_date.then_with(|| names[a].cmp(&names[b])).then(a.cmp(&b))
+                    by_date
+                        .then_with(|| file_name_key(a).cmp(file_name_key(b)))
+                        .then(a.cmp(&b))
                 });
             }
         }
@@ -1589,6 +1617,7 @@ impl RawPickerApp {
         let job_id = self.active_job_id;
         self.latest_job_id.store(job_id, Ordering::Relaxed);
         self.in_flight_path = None;
+        self.heatmap_in_flight = None;
         self.loading_preview = false;
         self.loading_analysis = false;
 
@@ -1621,6 +1650,8 @@ impl RawPickerApp {
                     item.raw_preview = None;
                 }
                 let needs_analysis = item.analysis.is_none() && item.analysis_error.is_none();
+                let needs_focus_heatmap = self.show_heatmap
+                    && item.analysis.as_ref().is_some_and(|a| !a.focus_computed);
                 let needs_jpeg = self.display_source == DisplaySource::EmbeddedJpeg
                     && !item
                         .jpeg_preview
@@ -1652,6 +1683,9 @@ impl RawPickerApp {
                     } else if needs_redevelop {
                         self.request_redevelop_raw();
                     }
+                    if needs_focus_heatmap {
+                        self.request_compute_focus_heatmap();
+                    }
                     return;
                 }
             }
@@ -1678,6 +1712,7 @@ impl RawPickerApp {
                 dcp_choices: self.dcp_choice_by_model.clone(),
                 black_level_fix_enabled: self.black_level_fix_enabled,
                 eager_full_res,
+                need_focus: self.show_heatmap,
             })
             .is_err()
         {
@@ -1719,6 +1754,7 @@ impl RawPickerApp {
             badge.bl_fix_applied = false;
         }
         self.in_flight_path = None;
+        self.heatmap_in_flight = None;
         self.prefetch_in_flight = None;
         self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
         self.prefetch_failed.clear();
@@ -1757,6 +1793,7 @@ impl RawPickerApp {
                 dcp_choices: self.dcp_choice_by_model.clone(),
                 black_level_fix_enabled: self.black_level_fix_enabled,
                 eager_full_res: self.eager_full_res(),
+                need_focus: self.show_heatmap,
             })
             .is_err()
         {
@@ -1765,6 +1802,44 @@ impl RawPickerApp {
             self.loading_analysis = false;
             self.status_error = Some("Background worker channel disconnected.".to_string());
         }
+    }
+
+    fn toggle_heatmap(&mut self) {
+        self.show_heatmap = !self.show_heatmap;
+        if self.show_heatmap {
+            self.request_compute_focus_heatmap();
+        }
+    }
+
+    fn request_compute_focus_heatmap(&mut self) {
+        if !self.show_heatmap || self.view_mode != ViewMode::Single {
+            return;
+        }
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(path) = self.files.get(idx).cloned() else {
+            return;
+        };
+        if let Some(photo) = self.cache.iter().find(|c| c.path == path) {
+            if photo
+                .analysis
+                .as_ref()
+                .is_some_and(|a| a.focus_computed && a.black_level_fix_enabled == self.black_level_fix_enabled)
+            {
+                return;
+            }
+        }
+        let req_key = (self.active_job_id, path.clone(), self.black_level_fix_enabled);
+        if self.heatmap_in_flight.as_ref() == Some(&req_key) {
+            return;
+        }
+        self.heatmap_in_flight = Some(req_key);
+        let _ = self.req_tx.send(WorkerCmd::ComputeFocusHeatmap {
+            job_id: self.active_job_id,
+            path,
+            black_level_fix_enabled: self.black_level_fix_enabled,
+        });
     }
 
     fn request_redevelop_raw(&mut self) {
@@ -1894,13 +1969,14 @@ impl RawPickerApp {
         }
     }
 
-    fn record_exif_caps(&mut self, idx: usize, exif: &NikonExifSummary) {
+    fn record_exif_caps(&mut self, idx: usize, exif: &NikonExifSummary) -> bool {
+        let mut capture_changed = false;
         if idx < self.file_capture_raw.len()
             && self.file_capture_raw[idx].is_none()
             && exif.capture_datetime_raw.is_some()
         {
             self.file_capture_raw[idx] = exif.capture_datetime_raw.clone();
-            self.grid_cache_dirty = true;
+            capture_changed = true;
         }
         if idx < self.file_caps.len() && self.file_caps[idx].is_none() {
             let caps = caps_for_vendor_model(
@@ -1909,6 +1985,7 @@ impl RawPickerApp {
             );
             self.file_caps[idx] = Some(caps);
         }
+        capture_changed
     }
 
     fn folder_has_bl_fix_camera(&self) -> bool {
@@ -1930,8 +2007,18 @@ impl RawPickerApp {
     }
 
     fn drain_thumb_events(&mut self, ctx: &egui::Context) {
+        let mut any_capture_changed = false;
         while let Ok(evt) = self.thumb_evt_rx.try_recv() {
             match evt {
+                ThumbEvent::FolderSize {
+                    batch_gen,
+                    total_bytes,
+                } => {
+                    if batch_gen != self.active_thumb_gen {
+                        continue;
+                    }
+                    self.folder_total_bytes = total_bytes;
+                }
                 ThumbEvent::Ready {
                     batch_gen,
                     index,
@@ -1950,10 +2037,15 @@ impl RawPickerApp {
                         if index < self.header_tags.len() {
                             self.header_tags[index] = Some(header_tags_from_exif(ex));
                         }
-                        self.record_exif_caps(index, ex);
+                        if self.record_exif_caps(index, ex) {
+                            any_capture_changed = true;
+                        }
                     }
                 }
             }
+        }
+        if any_capture_changed && self.sort_mode == SortMode::CaptureTime {
+            self.grid_cache_dirty = true;
         }
         self.upload_dirty_thumbs(ctx);
     }
@@ -2047,7 +2139,11 @@ impl RawPickerApp {
                         if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
                             self.header_tags[idx] = Some(header_tags_from_exif(&payload.exif));
                         }
-                        self.record_exif_caps(idx, &payload.exif);
+                        if self.record_exif_caps(idx, &payload.exif)
+                            && self.sort_mode == SortMode::CaptureTime
+                        {
+                            self.grid_cache_dirty = true;
+                        }
                     }
 
                     let seq = self.color_tex_seq;
@@ -2119,6 +2215,7 @@ impl RawPickerApp {
                         .and_then(|i| self.files.get(i))
                         .is_some_and(|p| p == &payload.path);
                     let job_id = payload.job_id;
+                    let focus_computed = payload.analysis.focus_computed;
                     self.insert_raw_direct_payload(ctx, *payload, "photo_raw_direct", true);
                     self.evict_non_current_oversized();
                     if is_current_photo {
@@ -2128,6 +2225,9 @@ impl RawPickerApp {
                         self.loading_preview = false;
                         self.loading_analysis = false;
                         self.in_flight_path = None;
+                        if is_current_photo && self.show_heatmap && !focus_computed {
+                            self.request_compute_focus_heatmap();
+                        }
                         ctx.request_repaint_after(Duration::from_millis(260));
                     }
                 }
@@ -2304,6 +2404,10 @@ impl RawPickerApp {
                     if payload.black_level_fix_enabled != self.black_level_fix_enabled {
                         continue;
                     }
+                    let is_current_photo = self
+                        .selected_idx
+                        .and_then(|i| self.files.get(i))
+                        .is_some_and(|p| p == &payload.path);
                     let is_manual = self
                         .cache
                         .iter()
@@ -2313,11 +2417,16 @@ impl RawPickerApp {
                             .analyzed_badges
                             .get(&payload.path)
                             .is_some_and(|b| b.is_manual);
-                    self.analyzed_badges.insert(
-                        payload.path.clone(),
-                        badge_from_metrics(&payload.metrics, is_manual),
-                    );
-                    self.grid_cache_dirty = true;
+                    let prev_bl = self
+                        .analyzed_badges
+                        .get(&payload.path)
+                        .is_some_and(|b| b.bl_fix_applied);
+                    let new_badge = badge_from_metrics(&payload.metrics, is_manual);
+                    if prev_bl != new_badge.bl_fix_applied {
+                        self.grid_cache_dirty = true;
+                    }
+                    self.analyzed_badges.insert(payload.path.clone(), new_badge);
+                    let focus_computed = payload.metrics.focus_computed;
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         if payload.metrics.as_shot_kelvin.is_some() {
                             entry.as_shot_kelvin = payload.metrics.as_shot_kelvin;
@@ -2328,8 +2437,63 @@ impl RawPickerApp {
                     if payload.job_id == self.active_job_id {
                         self.loading_analysis = false;
                         self.in_flight_path = None;
+                        if is_current_photo && self.show_heatmap && !focus_computed {
+                            self.request_compute_focus_heatmap();
+                        }
                         if !self.loading_preview {
                             ctx.request_repaint_after(Duration::from_millis(260));
+                        }
+                    }
+                }
+                WorkerEvent::FocusHeatmapReady {
+                    job_id,
+                    path,
+                    black_level_fix_enabled,
+                    af_ln_r,
+                    af_clipped_warn,
+                    low_snr,
+                    cells,
+                } => {
+                    if self
+                        .heatmap_in_flight
+                        .as_ref()
+                        .is_some_and(|(jid, p, bl)| {
+                            *jid == job_id && p == &path && *bl == black_level_fix_enabled
+                        })
+                    {
+                        self.heatmap_in_flight = None;
+                    }
+                    if black_level_fix_enabled != self.black_level_fix_enabled {
+                        continue;
+                    }
+                    if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
+                        if let Some(ref mut m) = entry.analysis {
+                            m.af_ln_r = af_ln_r;
+                            m.af_clipped_warn = af_clipped_warn;
+                            m.low_snr = low_snr;
+                            m.cells = cells;
+                            m.focus_computed = true;
+                        }
+                    }
+                }
+                WorkerEvent::FocusHeatmapError {
+                    job_id,
+                    path,
+                    message,
+                } => {
+                    if self
+                        .heatmap_in_flight
+                        .as_ref()
+                        .is_some_and(|(jid, p, _)| *jid == job_id && p == &path)
+                    {
+                        self.heatmap_in_flight = None;
+                    }
+                    if job_id == self.active_job_id {
+                        if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
+                            if let Some(ref mut m) = entry.analysis {
+                                m.focus_computed = true;
+                            }
+                            entry.analysis_error = Some(message);
                         }
                     }
                 }
@@ -2407,16 +2571,24 @@ impl RawPickerApp {
         push_front: bool,
     ) {
         let is_manual = payload.exif.focus_mode == FocusMode::Manual;
-        self.analyzed_badges.insert(
-            payload.path.clone(),
-            badge_from_metrics(&payload.analysis, is_manual),
-        );
-        self.grid_cache_dirty = true;
+        let prev_bl = self
+            .analyzed_badges
+            .get(&payload.path)
+            .is_some_and(|b| b.bl_fix_applied);
+        let new_badge = badge_from_metrics(&payload.analysis, is_manual);
+        if prev_bl != new_badge.bl_fix_applied {
+            self.grid_cache_dirty = true;
+        }
+        self.analyzed_badges.insert(payload.path.clone(), new_badge);
         if let Some(idx) = self.files.iter().position(|p| p == &payload.path) {
             if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
                 self.header_tags[idx] = Some(header_tags_from_exif(&payload.exif));
             }
-            self.record_exif_caps(idx, &payload.exif);
+            if self.record_exif_caps(idx, &payload.exif)
+                && self.sort_mode == SortMode::CaptureTime
+            {
+                self.grid_cache_dirty = true;
+            }
         }
 
         let seq = self.color_tex_seq;
@@ -2715,7 +2887,7 @@ impl RawPickerApp {
                     self.viewport = ViewportState::default();
                 }
                 if toggle_heatmap {
-                    self.show_heatmap = !self.show_heatmap;
+                    self.toggle_heatmap();
                 }
                 if toggle_af {
                     self.show_af_box = !self.show_af_box;
@@ -3297,20 +3469,20 @@ impl RawPickerApp {
                 }); // ignore if UI closed
                 ctx_clone.request_repaint();
 
-                let bytes = match std::fs::read(&src) {
-                    Ok(b) => b,
+                let rawfile = match open_raw_source(&src) {
+                    Ok(r) => r,
                     Err(e) => {
                         errors.push(format!("{basename}: read failed: {e}"));
                         continue;
                     }
                 };
                 let exif_app1 = if options.include_exif {
-                    meta::extract_largest_jpeg(&bytes)
+                    meta::extract_largest_jpeg(rawfile.buf())
                         .and_then(|j| export_jpg::extract_exif_app1_from_jpeg(&j))
                 } else {
                     None
                 };
-                let decoded = match decode_raw_for_analysis(&bytes, bl_fix_enabled) {
+                let decoded = match decode_raw_from_source(&rawfile, bl_fix_enabled) {
                     Ok(d) => d,
                     Err(e) => {
                         errors.push(format!("{basename}: decode failed: {e}"));
@@ -4478,7 +4650,7 @@ impl RawPickerApp {
                         .on_hover_text("Toggle Focus Sharpness Heatmap [H]")
                         .clicked()
                         {
-                            self.show_heatmap = !self.show_heatmap;
+                            self.toggle_heatmap();
                         }
 
                         // Profile combo (Auto / DCP list)
@@ -5291,38 +5463,77 @@ impl RawPickerApp {
             return;
         }
 
-        let visible = self.visible_indices();
-        if visible.is_empty() {
+        if self.grid_visible_indices.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.weak("No photos match the active triage filter");
             });
             return;
         }
 
+        const CARD_W: f32 = 112.0;
+        const CARD_H: f32 = 80.0;
+        const SPACING_X: f32 = 8.0;
+        const STEP_X: f32 = CARD_W + SPACING_X;
+        const OVERSCAN: usize = 4;
+
         let mut next_select: Option<usize> = None;
         let selected_idx = self.selected_idx;
         let scroll_to_sel = self.scroll_filmstrip_to_selected;
         self.scroll_filmstrip_to_selected = false;
 
+        let total_items = self.grid_visible_indices.len();
+        let total_w = (STEP_X * total_items as f32 - SPACING_X).max(0.0);
+
         egui::ScrollArea::horizontal()
             .id_salt("filmstrip_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for &idx in &visible {
-                        let path = &self.files[idx];
-                        let is_sel = selected_idx == Some(idx);
-                        let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
-                        let mark = self.mark_for_path(path);
-                        let resp = draw_filmstrip_card(ui, idx, path, thumb, mark, is_sel);
-                        if is_sel && scroll_to_sel {
-                            resp.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        if resp.clicked() {
-                            next_select = Some(idx);
-                        }
+            .show_viewport(ui, |ui, viewport| {
+                ui.set_width(total_w);
+                ui.set_min_height(CARD_H);
+
+                let content_left = ui.max_rect().left();
+                let content_top = ui.max_rect().top();
+
+                if scroll_to_sel {
+                    if let Some(vis_pos) = selected_idx
+                        .and_then(|sel| self.grid_visible_indices.iter().position(|&i| i == sel))
+                    {
+                        let target_x = content_left + vis_pos as f32 * STEP_X;
+                        let target_rect = egui::Rect::from_min_size(
+                            egui::pos2(target_x, content_top),
+                            egui::vec2(CARD_W, CARD_H),
+                        );
+                        ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
                     }
+                }
+
+                let range = filmstrip_visible_range(
+                    viewport.min.x,
+                    viewport.max.x,
+                    STEP_X,
+                    total_items,
+                    OVERSCAN,
+                );
+                let x_min = content_left + range.start as f32 * STEP_X;
+                let x_max = content_left + range.end as f32 * STEP_X;
+                let slice_rect =
+                    egui::Rect::from_x_y_ranges(x_min..=x_max.max(x_min), ui.max_rect().y_range());
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(slice_rect), |viewport_ui| {
+                    viewport_ui.skip_ahead_auto_ids(range.start);
+                    viewport_ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACING_X;
+                        for &idx in &self.grid_visible_indices[range] {
+                            let path = &self.files[idx];
+                            let is_sel = selected_idx == Some(idx);
+                            let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
+                            let mark = self.mark_for_path(path);
+                            let resp = draw_filmstrip_card(ui, idx, path, thumb, mark, is_sel);
+                            if resp.clicked() {
+                                next_select = Some(idx);
+                            }
+                        }
+                    });
                 });
             });
 
@@ -9174,12 +9385,51 @@ fn draw_grid_card(
     (resp, quick_triage)
 }
 
+fn filmstrip_visible_range(
+    viewport_min_x: f32,
+    viewport_max_x: f32,
+    step_x: f32,
+    total_items: usize,
+    overscan: usize,
+) -> std::ops::Range<usize> {
+    if total_items == 0 || !step_x.is_finite() || step_x <= 0.0 {
+        return 0..0;
+    }
+    let min_x = if viewport_min_x.is_finite() {
+        viewport_min_x.max(0.0)
+    } else {
+        0.0
+    };
+    let max_x = if viewport_max_x.is_finite() {
+        viewport_max_x.max(min_x)
+    } else {
+        min_x
+    };
+    let raw_first = (min_x / step_x).floor() as usize;
+    let raw_last = ((max_x / step_x).ceil() as usize).saturating_add(1);
+    let first = raw_first.saturating_sub(overscan).min(total_items);
+    let last = raw_last.saturating_add(overscan).min(total_items);
+    first..last.max(first)
+}
+
 fn thumb_worker_loop(
     req_rx: mpsc::Receiver<ThumbBatchRequest>,
     evt_tx: mpsc::Sender<ThumbEvent>,
     thumb_gen: Arc<AtomicU64>,
     egui_ctx: egui::Context,
 ) {
+    const THUMB_REPAINT_BATCH: usize = 12;
+    const THUMB_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
+
+    let thumb_threads = thread::available_parallelism()
+        .map(|n| (n.get() / 4).clamp(2, 3))
+        .unwrap_or(2);
+    let thumb_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(thumb_threads)
+        .thread_name(|i| format!("rawpicker-thumb-{i}"))
+        .build()
+        .ok();
+
     while let Ok(mut req) = req_rx.recv() {
         while let Ok(newer) = req_rx.try_recv() {
             req = newer;
@@ -9189,7 +9439,26 @@ fn thumb_worker_loop(
             continue;
         }
 
-        req.paths.par_iter().enumerate().for_each(|(index, path)| {
+        // Compute total folder byte size off the UI thread.
+        let mut total_bytes = 0u64;
+        for path in &req.paths {
+            if thumb_gen.load(Ordering::Relaxed) != batch_gen {
+                break;
+            }
+            total_bytes = total_bytes
+                .saturating_add(fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+        }
+        if thumb_gen.load(Ordering::Relaxed) != batch_gen {
+            continue;
+        }
+        let _ = evt_tx.send(ThumbEvent::FolderSize {
+            batch_gen,
+            total_bytes,
+        });
+        egui_ctx.request_repaint();
+
+        let repaint_state = Mutex::new((0usize, Instant::now()));
+        let process_item = |(index, path): (usize, &PathBuf)| {
             if thumb_gen.load(Ordering::Relaxed) != batch_gen {
                 return;
             }
@@ -9203,8 +9472,34 @@ fn thumb_worker_loop(
                 source,
                 exif,
             });
+            let should_repaint = if let Ok(mut st) = repaint_state.lock() {
+                st.0 += 1;
+                if st.0 >= THUMB_REPAINT_BATCH || st.1.elapsed() >= THUMB_REPAINT_INTERVAL {
+                    st.0 = 0;
+                    st.1 = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if should_repaint {
+                egui_ctx.request_repaint();
+            }
+        };
+
+        if let Some(ref pool) = thumb_pool {
+            pool.install(|| {
+                req.paths.par_iter().enumerate().for_each(process_item);
+            });
+        } else {
+            req.paths.iter().enumerate().for_each(process_item);
+        }
+
+        if thumb_gen.load(Ordering::Relaxed) == batch_gen {
             egui_ctx.request_repaint();
-        });
+        }
     }
 }
 
@@ -9225,7 +9520,7 @@ fn build_thumbnail_source(path: &Path) -> (Option<ThumbSource>, Option<NikonExif
         h = nh;
         rgb = nrgb;
     }
-    let (ow, oh, oriented) = orient_rgb_buffer(&rgb, w, h, twm.orientation);
+    let (ow, oh, oriented) = orient_rgb_buffer(rgb, w, h, twm.orientation);
     let (tw, th, thumb_rgb) = fit_downsample_rgb(&oriented, ow, oh, THUMB_MAX_W, THUMB_MAX_H);
     let source = Some(ThumbSource {
         size: [tw, th],
@@ -9236,7 +9531,7 @@ fn build_thumbnail_source(path: &Path) -> (Option<ThumbSource>, Option<NikonExif
 }
 
 struct ResolvedDcp {
-    profile: Option<DcpProfile>,
+    profile: Option<Arc<DcpProfile>>,
     file_stem: Option<String>,
     dcp_override: Option<PathBuf>,
     error: Option<String>,
@@ -9261,104 +9556,140 @@ fn selected_dcp_for_exif(
         .and_then(|m| dcp_choices.get(m).cloned().flatten())
 }
 
-fn load_dcp_cached(
-    path: &Path,
-    dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
-) -> Result<DcpProfile, String> {
-    if let Some(cached) = dcp_cache.get(path) {
-        return Ok(cached.clone());
-    }
-    let loaded = dcp::load_dcp_file(path)?;
-    dcp_cache.insert(path.to_path_buf(), loaded.clone());
-    Ok(loaded)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AutoDcpKey {
+    make: String,
+    model: String,
+    pc_name: Option<String>,
+    pc_base: Option<String>,
 }
 
-fn resolve_auto_dcp(
-    exif: &NikonExifSummary,
-    dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
-) -> (Option<DcpProfile>, Option<String>, Option<String>) {
-    let Some(model) = exif
-        .camera_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    else {
-        return (None, None, None);
-    };
-    let make = exif.camera_make.as_deref().unwrap_or("");
-    let (pc_name, pc_base) = if vendor_from_make(make) == Vendor::Sony {
-        (None, exif.creative_style.as_deref())
-    } else {
-        (
-            exif.picture_control_name.as_deref(),
-            exif.picture_control_base.as_deref(),
-        )
-    };
-    let Some(dcp_path) = dcp::find_camera_dcp(make, model, pc_name, pc_base) else {
-        return (None, None, None);
-    };
-    match load_dcp_cached(&dcp_path, dcp_cache) {
-        Ok(loaded) => {
-            let stem =
-                path_file_stem(&dcp_path).or_else(|| dcp_display_name(&Some(loaded.clone())));
-            (Some(loaded), stem, None)
+struct DcpResolveCache {
+    library_available: bool,
+    by_path: HashMap<PathBuf, Result<Arc<DcpProfile>, String>>,
+    auto_cache: HashMap<AutoDcpKey, (Option<Arc<DcpProfile>>, Option<String>, Option<String>)>,
+}
+
+impl DcpResolveCache {
+    fn new() -> Self {
+        Self {
+            library_available: dcp::library_available(&dcp::dcp_library_root()),
+            by_path: HashMap::new(),
+            auto_cache: HashMap::new(),
         }
-        Err(err) => (None, None, Some(err)),
     }
-}
 
-fn resolve_dcp_for_exif(
-    exif: &NikonExifSummary,
-    manual_path: Option<&Path>,
-    dcp_cache: &mut HashMap<PathBuf, DcpProfile>,
-) -> ResolvedDcp {
-    if !dcp::library_available(&dcp::dcp_library_root()) {
-        return ResolvedDcp {
-            profile: None,
-            file_stem: None,
-            dcp_override: None,
-            error: None,
+    fn library_available(&self) -> bool {
+        self.library_available
+    }
+
+    fn load_path(&mut self, path: &Path) -> Result<Arc<DcpProfile>, String> {
+        if let Some(cached) = self.by_path.get(path) {
+            return cached.clone();
+        }
+        let res = dcp::load_dcp_file(path).map(Arc::new);
+        self.by_path.insert(path.to_path_buf(), res.clone());
+        res
+    }
+
+    fn resolve_auto(
+        &mut self,
+        exif: &NikonExifSummary,
+    ) -> (Option<Arc<DcpProfile>>, Option<String>, Option<String>) {
+        let Some(model) = exif
+            .camera_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        else {
+            return (None, None, None);
         };
-    }
-    if let Some(path) = manual_path {
-        match load_dcp_cached(path, dcp_cache) {
-            Ok(loaded) => {
-                let stem =
-                    path_file_stem(path).or_else(|| dcp_display_name(&Some(loaded.clone())));
-                return ResolvedDcp {
-                    profile: Some(loaded),
-                    file_stem: stem,
-                    dcp_override: Some(path.to_path_buf()),
-                    error: None,
-                };
-            }
-            Err(err) => {
-                let name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("profile");
-                let (auto_prof, auto_stem, _) = resolve_auto_dcp(exif, dcp_cache);
-                return ResolvedDcp {
-                    profile: auto_prof,
-                    file_stem: auto_stem,
-                    dcp_override: Some(path.to_path_buf()),
-                    error: Some(format!("Failed to load {name}: {err}")),
-                };
-            }
+        let make = exif.camera_make.as_deref().unwrap_or("");
+        let (pc_name, pc_base) = if vendor_from_make(make) == Vendor::Sony {
+            (None, exif.creative_style.as_deref())
+        } else {
+            (
+                exif.picture_control_name.as_deref(),
+                exif.picture_control_base.as_deref(),
+            )
+        };
+        let key = AutoDcpKey {
+            make: make.to_string(),
+            model: model.to_string(),
+            pc_name: pc_name.map(ToString::to_string),
+            pc_base: pc_base.map(ToString::to_string),
+        };
+        if let Some(cached) = self.auto_cache.get(&key) {
+            return cached.clone();
         }
+        let resolved = match dcp::find_camera_dcp(make, model, pc_name, pc_base) {
+            Some(dcp_path) => match self.load_path(&dcp_path) {
+                Ok(loaded) => {
+                    let stem = path_file_stem(&dcp_path)
+                        .or_else(|| dcp_display_name(Some(loaded.as_ref())));
+                    (Some(loaded), stem, None)
+                }
+                Err(err) => (None, None, Some(err)),
+            },
+            None => (None, None, None),
+        };
+        self.auto_cache.insert(key, resolved.clone());
+        resolved
     }
 
-    let (auto_prof, auto_stem, auto_err) = resolve_auto_dcp(exif, dcp_cache);
-    ResolvedDcp {
-        profile: auto_prof,
-        file_stem: auto_stem,
-        dcp_override: None,
-        error: auto_err,
+    fn resolve_for_exif(
+        &mut self,
+        exif: &NikonExifSummary,
+        manual_path: Option<&Path>,
+    ) -> ResolvedDcp {
+        if !self.library_available {
+            return ResolvedDcp {
+                profile: None,
+                file_stem: None,
+                dcp_override: None,
+                error: None,
+            };
+        }
+        if let Some(path) = manual_path {
+            match self.load_path(path) {
+                Ok(loaded) => {
+                    let stem =
+                        path_file_stem(path).or_else(|| dcp_display_name(Some(loaded.as_ref())));
+                    return ResolvedDcp {
+                        profile: Some(loaded),
+                        file_stem: stem,
+                        dcp_override: Some(path.to_path_buf()),
+                        error: None,
+                    };
+                }
+                Err(err) => {
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("profile");
+                    let (auto_prof, auto_stem, _) = self.resolve_auto(exif);
+                    return ResolvedDcp {
+                        profile: auto_prof,
+                        file_stem: auto_stem,
+                        dcp_override: Some(path.to_path_buf()),
+                        error: Some(format!("Failed to load {name}: {err}")),
+                    };
+                }
+            }
+        }
+
+        let (auto_prof, auto_stem, auto_err) = self.resolve_auto(exif);
+        ResolvedDcp {
+            profile: auto_prof,
+            file_stem: auto_stem,
+            dcp_override: None,
+            error: auto_err,
+        }
     }
 }
 
-fn dcp_display_name(dcp: &Option<DcpProfile>) -> Option<String> {
-    dcp.as_ref().map(|p| {
+fn dcp_display_name(dcp: Option<&DcpProfile>) -> Option<String> {
+    dcp.map(|p| {
         let trimmed = p.profile_name.trim();
         if !trimmed.is_empty() {
             trimmed.to_string()
@@ -9383,31 +9714,64 @@ struct ResidentPyramid {
     levels: Vec<viewer::pyramid::PyramidLevel>,
 }
 
-fn resolve_cube_for_exif(
-    exif: &NikonExifSummary,
-    cube_cache: &mut HashMap<PathBuf, CubeLut>,
-) -> Option<CubeLut> {
-    let caps = caps_for_vendor_model(
-        exif.vendor,
-        exif.camera_model.as_deref().unwrap_or(""),
-    );
-    if !caps.picture_control_lut {
-        return None;
-    }
-    let cube_path = cube_lut::find_picture_control_cube(
-        exif.picture_control_name.as_deref(),
-        exif.picture_control_base.as_deref(),
-    )?;
-    if let Some(cached) = cube_cache.get(&cube_path) {
-        return Some(cached.clone());
-    }
-    let loaded = cube_lut::load_cube_file(&cube_path).ok()?;
-    cube_cache.insert(cube_path, loaded.clone());
-    Some(loaded)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CubeResolveKey {
+    vendor: Vendor,
+    model: String,
+    pc_name: Option<String>,
+    pc_base: Option<String>,
 }
 
-fn cube_display_name(cube: &Option<CubeLut>) -> Option<String> {
-    cube.as_ref().map(|c| {
+struct CubeResolveCache {
+    by_path: HashMap<PathBuf, Option<Arc<CubeLut>>>,
+    by_key: HashMap<CubeResolveKey, Option<Arc<CubeLut>>>,
+}
+
+impl CubeResolveCache {
+    fn new() -> Self {
+        Self {
+            by_path: HashMap::new(),
+            by_key: HashMap::new(),
+        }
+    }
+
+    fn resolve_for_exif(&mut self, exif: &NikonExifSummary) -> Option<Arc<CubeLut>> {
+        let model = exif.camera_model.as_deref().unwrap_or("");
+        let caps = caps_for_vendor_model(exif.vendor, model);
+        if !caps.picture_control_lut {
+            return None;
+        }
+        let key = CubeResolveKey {
+            vendor: exif.vendor,
+            model: model.to_string(),
+            pc_name: exif.picture_control_name.clone(),
+            pc_base: exif.picture_control_base.clone(),
+        };
+        if let Some(cached) = self.by_key.get(&key) {
+            return cached.clone();
+        }
+        let resolved = match cube_lut::find_picture_control_cube(
+            exif.picture_control_name.as_deref(),
+            exif.picture_control_base.as_deref(),
+        ) {
+            Some(cube_path) => {
+                if let Some(cached) = self.by_path.get(&cube_path) {
+                    cached.clone()
+                } else {
+                    let loaded = cube_lut::load_cube_file(&cube_path).ok().map(Arc::new);
+                    self.by_path.insert(cube_path, loaded.clone());
+                    loaded
+                }
+            }
+            None => None,
+        };
+        self.by_key.insert(key, resolved.clone());
+        resolved
+    }
+}
+
+fn cube_display_name(cube: Option<&CubeLut>) -> Option<String> {
+    cube.map(|c| {
         let trimmed = c.title.trim();
         if !trimmed.is_empty() {
             trimmed.to_string()
@@ -9479,7 +9843,7 @@ fn build_pyramid_bundle_from_levels(
 }
 
 fn build_jpeg_pyramid_levels(
-    rgb_full: &[u8],
+    rgb_full: Vec<u8>,
     w: usize,
     h: usize,
     orientation: u16,
@@ -9491,11 +9855,12 @@ fn build_jpeg_pyramid_levels(
 }
 
 fn build_raw_pyramid_levels(
-    dev_out: &RawDevelopOutput,
+    rgba: Vec<u8>,
+    width: usize,
+    height: usize,
     orientation: u16,
 ) -> Vec<viewer::pyramid::PyramidLevel> {
-    let (ow, oh, oriented_rgba) =
-        orient_rgba_buffer(&dev_out.rgba, dev_out.width, dev_out.height, orientation);
+    let (ow, oh, oriented_rgba) = orient_rgba_buffer(rgba, width, height, orientation);
     viewer::pyramid::build_pyramid(oriented_rgba, ow, oh)
 }
 
@@ -9503,13 +9868,14 @@ fn decode_jpeg_pyramid_for_path(
     path: &Path,
 ) -> Result<(NikonExifSummary, usize, usize, usize, usize, Vec<viewer::pyramid::PyramidLevel>), String>
 {
-    let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
-    let exif = meta::parse_nikon_metadata(&bytes)?;
-    let jpg_bytes = meta::extract_largest_jpeg(&bytes)
+    let rawfile = open_raw_source(path)?;
+    let bytes = rawfile.buf();
+    let exif = meta::parse_nikon_metadata(bytes)?;
+    let jpg_bytes = meta::extract_largest_jpeg(bytes)
         .ok_or_else(|| "No embedded JPEG preview found in RAW.".to_string())?;
     let (orig_w, orig_h, rgb_full) = decode_jpeg_to_rgb(jpg_bytes)?;
     let (oriented_w, oriented_h, levels) =
-        build_jpeg_pyramid_levels(&rgb_full, orig_w, orig_h, exif.orientation);
+        build_jpeg_pyramid_levels(rgb_full, orig_w, orig_h, exif.orientation);
     Ok((exif, orig_w, orig_h, oriented_w, oriented_h, levels))
 }
 
@@ -9548,7 +9914,7 @@ fn decode_and_send_embedded_jpeg(
     };
 
     let (oriented_w, oriented_h, levels) =
-        build_jpeg_pyramid_levels(&rgb_full, orig_w, orig_h, exif.orientation);
+        build_jpeg_pyramid_levels(rgb_full, orig_w, orig_h, exif.orientation);
     let min_send_level = if eager_full_res { 0 } else { 1 };
     let pyramid_bundle = build_pyramid_bundle_from_levels(&levels, max_texture_side, min_send_level);
 
@@ -9584,6 +9950,7 @@ fn decode_and_send_embedded_jpeg(
 fn cmd_job_id(cmd: &WorkerCmd) -> u64 {
     match cmd {
         WorkerCmd::LoadPhoto { job_id, .. }
+        | WorkerCmd::ComputeFocusHeatmap { job_id, .. }
         | WorkerCmd::ReDevelopRaw { job_id, .. }
         | WorkerCmd::LoadEmbeddedJpeg { job_id, .. }
         | WorkerCmd::RequestPyramidLevels { job_id, .. }
@@ -9622,6 +9989,30 @@ fn enqueue_worker_cmd(
             pending.clear();
             pending.push_back(newer);
         }
+        WorkerCmd::ComputeFocusHeatmap {
+            job_id: new_id,
+            ref path,
+            black_level_fix_enabled: new_bl_fix,
+        } => {
+            abort_pending_prefetches(pending, evt_tx, egui_ctx);
+            for c in pending.iter_mut() {
+                if let WorkerCmd::LoadPhoto {
+                    job_id,
+                    path: p,
+                    black_level_fix_enabled,
+                    need_focus,
+                    ..
+                } = c
+                {
+                    if *job_id == new_id && p == path && *black_level_fix_enabled == new_bl_fix {
+                        *need_focus = true;
+                        return;
+                    }
+                }
+            }
+            pending.retain(|c| !matches!(c, WorkerCmd::ComputeFocusHeatmap { .. }));
+            pending.push_back(newer);
+        }
         WorkerCmd::ReDevelopRaw {
             job_id: new_id,
             ref path,
@@ -9637,33 +10028,40 @@ fn enqueue_worker_cmd(
         } => {
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
-                matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
+                matches!(
+                    c,
+                    WorkerCmd::LoadPhoto { job_id, path: p, .. }
+                        | WorkerCmd::ComputeFocusHeatmap { job_id, path: p, .. }
+                        if *job_id == new_id && p == path
+                )
             });
-            if let Some(WorkerCmd::LoadPhoto {
-                display_source: cur_src,
-                exposure_ev: cur_ev,
-                tone: cur_tone,
-                wb_temp_kelvin: cur_wb_temp,
-                dst_color_space: cur_cs,
-                show_clip: cur_clip,
-                color_mode: cur_mode,
-                dcp_choices: cur_choices,
-                black_level_fix_enabled: cur_bl_fix,
-                eager_full_res: cur_eager,
-                ..
-            }) = pending.back_mut()
-            {
-                *cur_src = DisplaySource::GpuRaw;
-                *cur_ev = new_ev;
-                *cur_tone = new_tone;
-                *cur_wb_temp = new_wb_temp;
-                *cur_cs = new_cs;
-                *cur_clip = new_clip;
-                *cur_mode = new_mode;
-                *cur_choices = dcp_choices.clone();
-                *cur_bl_fix = new_bl_fix;
-                *cur_eager = new_eager;
-                return;
+            for c in pending.iter_mut() {
+                if let WorkerCmd::LoadPhoto {
+                    display_source: cur_src,
+                    exposure_ev: cur_ev,
+                    tone: cur_tone,
+                    wb_temp_kelvin: cur_wb_temp,
+                    dst_color_space: cur_cs,
+                    show_clip: cur_clip,
+                    color_mode: cur_mode,
+                    dcp_choices: cur_choices,
+                    black_level_fix_enabled: cur_bl_fix,
+                    eager_full_res: cur_eager,
+                    ..
+                } = c
+                {
+                    *cur_src = DisplaySource::GpuRaw;
+                    *cur_ev = new_ev;
+                    *cur_tone = new_tone;
+                    *cur_wb_temp = new_wb_temp;
+                    *cur_cs = new_cs;
+                    *cur_clip = new_clip;
+                    *cur_mode = new_mode;
+                    *cur_choices = dcp_choices.clone();
+                    *cur_bl_fix = new_bl_fix;
+                    *cur_eager = new_eager;
+                    return;
+                }
             }
             pending.push_back(newer);
         }
@@ -9674,17 +10072,24 @@ fn enqueue_worker_cmd(
         } => {
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
-                matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
+                matches!(
+                    c,
+                    WorkerCmd::LoadPhoto { job_id, path: p, .. }
+                        | WorkerCmd::ComputeFocusHeatmap { job_id, path: p, .. }
+                        if *job_id == new_id && p == path
+                )
             });
-            if let Some(WorkerCmd::LoadPhoto {
-                display_source: cur_src,
-                eager_full_res: cur_eager,
-                ..
-            }) = pending.back_mut()
-            {
-                *cur_src = DisplaySource::EmbeddedJpeg;
-                *cur_eager = new_eager;
-                return;
+            for c in pending.iter_mut() {
+                if let WorkerCmd::LoadPhoto {
+                    display_source: cur_src,
+                    eager_full_res: cur_eager,
+                    ..
+                } = c
+                {
+                    *cur_src = DisplaySource::EmbeddedJpeg;
+                    *cur_eager = new_eager;
+                    return;
+                }
             }
             pending.push_back(newer);
         }
@@ -9833,6 +10238,74 @@ fn resident_pyramid_matches_request(
     }
 }
 
+#[derive(Clone)]
+struct ResidentPhotoMeta {
+    exif: NikonExifSummary,
+    black_level: u16,
+    black_level_fix: Option<BlackLevelFixResult>,
+    black_level_fix_ms: Option<f64>,
+    as_shot_kelvin: Option<f32>,
+    crop_rect: (usize, usize, usize, usize),
+}
+
+fn metrics_from_meta(
+    meta: &ResidentPhotoMeta,
+    used_gpu: bool,
+    black_level_fix_enabled: bool,
+) -> AnalysisMetrics {
+    AnalysisMetrics {
+        af_ln_r: None,
+        af_clipped_warn: false,
+        low_snr: false,
+        used_gpu,
+        black_level: meta.black_level,
+        black_level_fix_enabled,
+        black_level_fix: meta.black_level_fix.clone(),
+        black_level_fix_ms: meta.black_level_fix_ms,
+        as_shot_kelvin: meta.as_shot_kelvin,
+        crop_rect: meta.crop_rect,
+        focus_computed: false,
+        cells: Vec::new(),
+    }
+}
+
+fn ensure_ref_stats<'a>(
+    cache: &'a mut Option<Result<ReferenceStats, String>>,
+    params: &FocusParams,
+) -> Result<&'a ReferenceStats, String> {
+    let res = cache.get_or_insert_with(|| focus::compute_reference_stats(params));
+    match res {
+        Ok(ref rs) => Ok(rs),
+        Err(ref e) => Err(e.clone()),
+    }
+}
+
+fn focus_results_from_analysis(
+    an: &focus::FocusAnalysis,
+) -> (Option<f64>, bool, bool, Vec<HeatmapCell>) {
+    let oi = Order::G.idx();
+    let af = &an.af[oi];
+    let fr = &an.frame[oi];
+
+    let mut cells = Vec::new();
+    for (idx, c) in an.cells.iter().enumerate() {
+        if let (Some(ln_r), Some(se_cov)) = (fr.cell_frame_ln_r[idx], fr.cell_frame_se[idx]) {
+            if ln_r.is_finite() && se_cov.is_finite() && se_cov <= HEATMAP_SE_KEEP {
+                cells.push(HeatmapCell {
+                    x0: c.x0,
+                    y0: c.y0,
+                    w_px: c.w_hr * 2,
+                    h_px: c.h_hr * 2,
+                    in_focus: fr.cell_in_focus[idx],
+                    ln_r,
+                    se_cov,
+                });
+            }
+        }
+    }
+    (af.aggregate.ln_r, af.af_clipped_warn, af.low_snr, cells)
+}
+
 fn worker_loop(
     req_rx: mpsc::Receiver<WorkerCmd>,
     evt_tx: mpsc::Sender<WorkerEvent>,
@@ -9846,11 +10319,12 @@ fn worker_loop(
     focus_params.gate_n_min = 2;
     focus_params.z_low = 505.19;
 
-    let ref_stats_res = focus::compute_reference_stats(&focus_params);
+    // Lazily computed only if/when Focus Heatmap is requested.
+    let mut ref_stats_cache: Option<Result<ReferenceStats, String>> = None;
     let mut gpu_engine = FocusGpuEngine::new().ok();
-    let mut cube_cache: HashMap<PathBuf, CubeLut> = HashMap::new();
-    let mut dcp_cache: HashMap<PathBuf, DcpProfile> = HashMap::new();
-    let mut resident_photo: Option<(PathBuf, NikonExifSummary, bool, Option<f32>)> = None;
+    let mut cube_cache = CubeResolveCache::new();
+    let mut dcp_cache = DcpResolveCache::new();
+    let mut resident_meta: HashMap<RawSlotKey, ResidentPhotoMeta> = HashMap::new();
     let mut resident_pyramid: Option<ResidentPyramid> = None;
 
     while let Ok(first_cmd) = req_rx.recv() {
@@ -9875,208 +10349,186 @@ fn worker_loop(
                     dcp_choices,
                     black_level_fix_enabled,
                     eager_full_res,
+                    need_focus,
                 } => {
                     if latest_job_id.load(Ordering::Relaxed) != job_id {
                         continue;
                     }
 
-                    let bytes = match fs::read(&path) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = evt_tx.send(WorkerEvent::PreviewError {
-                                job_id,
-                                path,
-                                message: format!("Read error: {e}"),
-                            });
-                            egui_ctx.request_repaint();
-                            continue;
-                        }
+                    let slot_key = RawSlotKey {
+                        path: path.clone(),
+                        black_level_fix: black_level_fix_enabled,
                     };
-
-                    let exif = match meta::parse_nikon_metadata(&bytes) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = evt_tx.send(WorkerEvent::PreviewError {
-                                job_id,
-                                path,
-                                message: format!("RAW metadata error: {e}"),
-                            });
-                            egui_ctx.request_repaint();
-                            continue;
-                        }
-                    };
-
-                    if latest_job_id.load(Ordering::Relaxed) != job_id {
-                        continue;
-                    }
 
                     if display_source == DisplaySource::GpuRaw && gpu_engine.is_some() {
-                        let ref_stats = match ref_stats_res {
-                            Ok(ref rs) => rs,
-                            Err(ref e) => {
-                                if decode_and_send_embedded_jpeg(
-                                    job_id,
-                                    &path,
-                                    &bytes,
-                                    &exif,
-                                    max_texture_side,
-                                    eager_full_res,
-                                    &mut resident_pyramid,
-                                    &evt_tx,
-                                    &egui_ctx,
-                                ) {
-                                    let _ = evt_tx.send(WorkerEvent::AnalysisError {
-                                        job_id,
-                                        path,
-                                        message: format!("Reference calibration failed: {e}"),
-                                    });
-                                    egui_ctx.request_repaint();
-                                }
-                                continue;
+                        // Fast path: check if this RAW is already resident in a GPU cache slot.
+                        let cached_meta = if let Some(ref mut engine) = gpu_engine {
+                            engine.pin_raw_key(Some(slot_key.clone()));
+                            if engine.select_cached_raw(&slot_key) {
+                                resident_meta.get(&slot_key).cloned()
+                            } else {
+                                None
                             }
+                        } else {
+                            None
                         };
 
-                        let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
-                        let cube_name = cube_display_name(&active_cube);
-                        let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
-                        let resolved_dcp =
-                            resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
-                        if let Some(ref mut engine) = gpu_engine {
-                            engine.set_cube_lut(active_cube);
-                            engine.set_dcp_profile(resolved_dcp.profile.clone());
-                        }
-
-                        match run_stage2_analysis(
-                            &bytes,
-                            &exif,
-                            ref_stats,
-                            &focus_params,
-                            gpu_engine.as_mut(),
-                            black_level_fix_enabled,
-                        ) {
-                            Ok(metrics) => {
-                                let used_gpu = metrics.used_gpu;
-                                if used_gpu {
-                                    resident_photo = Some((
-                                        path.clone(),
-                                        exif.clone(),
-                                        black_level_fix_enabled,
-                                        metrics.as_shot_kelvin,
-                                    ));
-                                } else {
-                                    resident_photo = None;
-                                }
-                                if latest_job_id.load(Ordering::Relaxed) != job_id {
-                                    continue;
-                                }
-                                if used_gpu {
+                        if let Some(photo_meta) = cached_meta {
+                            let mut metrics =
+                                metrics_from_meta(&photo_meta, true, black_level_fix_enabled);
+                            if need_focus {
+                                if let Ok(ref_stats) =
+                                    ensure_ref_stats(&mut ref_stats_cache, &focus_params)
+                                {
+                                    let focus_af_box =
+                                        build_focus_af_box(&photo_meta.exif, photo_meta.crop_rect);
                                     if let Some(ref mut engine) = gpu_engine {
-                                        if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
-                                            exposure_ev,
-                                            tone,
-                                            wb_temp_kelvin,
-                                            dst_color_space,
-                                            show_clip,
-                                            color_mode,
+                                        if let Ok((an, _)) = engine.analyze_resident_raw(
+                                            None,
+                                            focus_af_box,
+                                            ref_stats,
+                                            &focus_params,
                                         ) {
-                                            if latest_job_id.load(Ordering::Relaxed) == job_id {
-                                                let levels =
-                                                    build_raw_pyramid_levels(&dev_out, exif.orientation);
-                                                let min_send_level =
-                                                    if eager_full_res { 0 } else { 1 };
-                                                let pyramid_bundle = build_pyramid_bundle_from_levels(
-                                                    &levels,
-                                                    max_texture_side,
-                                                    min_send_level,
-                                                );
-                                                let orig_w = dev_out.width.max(1);
-                                                let orig_h = dev_out.height.max(1);
-                                                let (oriented_w, oriented_h) =
-                                                    oriented_dims(exif.orientation, orig_w, orig_h);
-                                                resident_pyramid = Some(ResidentPyramid {
-                                                    path: path.clone(),
-                                                    display_source: DisplaySource::GpuRaw,
-                                                    exif: exif.clone(),
-                                                    color_space: dst_color_space,
-                                                    exposure_ev,
-                                                    tone,
-                                                    wb_temp_kelvin,
-                                                    show_clip,
-                                                    requested_color_mode: color_mode,
-                                                    dcp_override: resolved_dcp.dcp_override.clone(),
-                                                    black_level_fix_enabled,
-                                                    levels,
-                                                });
-                                                let _ = evt_tx.send(WorkerEvent::RawDirectReady(
-                                                    Box::new(RawDirectPayload {
-                                                        job_id,
-                                                        path,
-                                                        exif,
-                                                        pyramid: pyramid_bundle,
-                                                        develop_ms: dev_out.develop_ms,
-                                                        exposure_ev,
-                                                        tone,
-                                                        wb_temp_kelvin,
-                                                        color_space: dst_color_space,
-                                                        show_clip,
-                                                        requested_color_mode: color_mode,
-                                                        active_color_mode: dev_out.active_mode,
-                                                        dcp_override: resolved_dcp.dcp_override,
-                                                        black_level_fix_enabled,
-                                                        cube_lut_name: cube_name,
-                                                        dcp_profile_name: resolved_dcp.file_stem,
-                                                        dcp_error: resolved_dcp.error,
-                                                        orig_w,
-                                                        orig_h,
-                                                        oriented_w,
-                                                        oriented_h,
-                                                        analysis: metrics,
-                                                    }),
-                                                ));
-                                                egui_ctx.request_repaint();
-                                            }
-                                            continue;
+                                            let (af_ln_r, af_clipped_warn, low_snr, cells) =
+                                                focus_results_from_analysis(&an);
+                                            metrics.af_ln_r = af_ln_r;
+                                            metrics.af_clipped_warn = af_clipped_warn;
+                                            metrics.low_snr = low_snr;
+                                            metrics.cells = cells;
+                                            metrics.focus_computed = true;
                                         }
                                     }
                                 }
+                            }
 
-                                // CPU fallback or GPU develop failed: decode embedded JPEG + report analysis
-                                if latest_job_id.load(Ordering::Relaxed) != job_id {
-                                    continue;
-                                }
-                                if decode_and_send_embedded_jpeg(
-                                    job_id,
-                                    &path,
-                                    &bytes,
-                                    &exif,
-                                    max_texture_side,
-                                    eager_full_res,
-                                    &mut resident_pyramid,
-                                    &evt_tx,
-                                    &egui_ctx,
+                            if latest_job_id.load(Ordering::Relaxed) != job_id {
+                                continue;
+                            }
+
+                            let active_cube = cube_cache.resolve_for_exif(&photo_meta.exif);
+                            let cube_name = cube_display_name(active_cube.as_deref());
+                            let manual_dcp = selected_dcp_for_exif(&photo_meta.exif, &dcp_choices);
+                            let resolved_dcp =
+                                dcp_cache.resolve_for_exif(&photo_meta.exif, manual_dcp.as_deref());
+                            if let Some(ref mut engine) = gpu_engine {
+                                engine.set_cube_lut_arc(active_cube);
+                                engine.set_dcp_profile_arc(resolved_dcp.profile.clone());
+                                if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
+                                    exposure_ev,
+                                    tone,
+                                    wb_temp_kelvin,
+                                    dst_color_space,
+                                    show_clip,
+                                    color_mode,
                                 ) {
                                     if latest_job_id.load(Ordering::Relaxed) == job_id {
-                                        let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
-                                            AnalysisPayload {
+                                        let orig_w = dev_out.width.max(1);
+                                        let orig_h = dev_out.height.max(1);
+                                        let develop_ms = dev_out.develop_ms;
+                                        let active_mode = dev_out.active_mode;
+                                        let levels = build_raw_pyramid_levels(
+                                            dev_out.rgba,
+                                            dev_out.width,
+                                            dev_out.height,
+                                            photo_meta.exif.orientation,
+                                        );
+                                        let min_send_level = if eager_full_res { 0 } else { 1 };
+                                        let pyramid_bundle = build_pyramid_bundle_from_levels(
+                                            &levels,
+                                            max_texture_side,
+                                            min_send_level,
+                                        );
+                                        let (oriented_w, oriented_h) = oriented_dims(
+                                            photo_meta.exif.orientation,
+                                            orig_w,
+                                            orig_h,
+                                        );
+                                        resident_pyramid = Some(ResidentPyramid {
+                                            path: path.clone(),
+                                            display_source: DisplaySource::GpuRaw,
+                                            exif: photo_meta.exif.clone(),
+                                            color_space: dst_color_space,
+                                            exposure_ev,
+                                            tone,
+                                            wb_temp_kelvin,
+                                            show_clip,
+                                            requested_color_mode: color_mode,
+                                            dcp_override: resolved_dcp.dcp_override.clone(),
+                                            black_level_fix_enabled,
+                                            levels,
+                                        });
+                                        let _ = evt_tx.send(WorkerEvent::RawDirectReady(Box::new(
+                                            RawDirectPayload {
                                                 job_id,
                                                 path,
+                                                exif: photo_meta.exif,
+                                                pyramid: pyramid_bundle,
+                                                develop_ms,
+                                                exposure_ev,
+                                                tone,
+                                                wb_temp_kelvin,
+                                                color_space: dst_color_space,
+                                                show_clip,
+                                                requested_color_mode: color_mode,
+                                                active_color_mode: active_mode,
+                                                dcp_override: resolved_dcp.dcp_override,
                                                 black_level_fix_enabled,
-                                                metrics,
+                                                cube_lut_name: cube_name,
+                                                dcp_profile_name: resolved_dcp.file_stem,
+                                                dcp_error: resolved_dcp.error,
+                                                orig_w,
+                                                orig_h,
+                                                oriented_w,
+                                                oriented_h,
+                                                analysis: metrics,
                                             },
                                         )));
                                         egui_ctx.request_repaint();
                                     }
+                                    continue;
                                 }
                             }
+                        }
+
+                        // Cache miss (or develop retry): open via mmap RawSource once.
+                        let rawfile = match open_raw_source(&path) {
+                            Ok(r) => r,
                             Err(e) => {
-                                resident_photo = None;
+                                let _ = evt_tx.send(WorkerEvent::PreviewError {
+                                    job_id,
+                                    path,
+                                    message: e,
+                                });
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
+                        };
+                        let exif = match meta::parse_nikon_metadata(rawfile.buf()) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::PreviewError {
+                                    job_id,
+                                    path,
+                                    message: format!("RAW metadata error: {e}"),
+                                });
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
+                        };
+                        if latest_job_id.load(Ordering::Relaxed) != job_id {
+                            continue;
+                        }
+
+                        let decoded = match decode_raw_from_source(&rawfile, black_level_fix_enabled) {
+                            Ok(d) => d,
+                            Err(e) => {
                                 if latest_job_id.load(Ordering::Relaxed) != job_id {
                                     continue;
                                 }
                                 if decode_and_send_embedded_jpeg(
                                     job_id,
                                     &path,
-                                    &bytes,
+                                    rawfile.buf(),
                                     &exif,
                                     max_texture_side,
                                     eager_full_res,
@@ -10091,16 +10543,253 @@ fn worker_loop(
                                     });
                                     egui_ctx.request_repaint();
                                 }
+                                continue;
+                            }
+                        };
+
+                        if latest_job_id.load(Ordering::Relaxed) != job_id {
+                            continue;
+                        }
+
+                        let crop_rect = decoded
+                            .dev_params
+                            .crop_rect
+                            .unwrap_or((0, 0, decoded.width, decoded.height));
+                        let as_shot_kelvin = wb::as_shot_kelvin(
+                            decoded.dev_params.wb_coeffs,
+                            decoded.dev_params.xyz_to_cam,
+                        );
+                        let photo_meta = ResidentPhotoMeta {
+                            exif: exif.clone(),
+                            black_level: decoded.black_level,
+                            black_level_fix: decoded.black_level_fix.clone(),
+                            black_level_fix_ms: decoded.black_level_fix_ms,
+                            as_shot_kelvin,
+                            crop_rect,
+                        };
+
+                        let upload_ok = if let Some(ref mut engine) = gpu_engine {
+                            match engine.upload_raw_for_develop_cached(
+                                slot_key.clone(),
+                                &decoded.data,
+                                decoded.width,
+                                decoded.height,
+                                decoded.dev_params,
+                                true,
+                            ) {
+                                Ok(evicted) => {
+                                    if let Some(ev_key) = evicted {
+                                        resident_meta.remove(&ev_key);
+                                    }
+                                    resident_meta.insert(slot_key.clone(), photo_meta.clone());
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        } else {
+                            false
+                        };
+
+                        let mut metrics =
+                            metrics_from_meta(&photo_meta, upload_ok, black_level_fix_enabled);
+
+                        if need_focus {
+                            if let Ok(ref_stats) =
+                                ensure_ref_stats(&mut ref_stats_cache, &focus_params)
+                            {
+                                let focus_af_box = build_focus_af_box(&exif, crop_rect);
+                                let gpu_focus_res = if upload_ok {
+                                    gpu_engine.as_mut().and_then(|engine| {
+                                        engine
+                                            .analyze_resident_raw(
+                                                Some(&decoded.data),
+                                                focus_af_box,
+                                                ref_stats,
+                                                &focus_params,
+                                            )
+                                            .ok()
+                                            .map(|(an, _)| an)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let focus_an = match gpu_focus_res {
+                                    Some(an) => Ok(an),
+                                    None => focus::analyze_image(
+                                        &decoded.data,
+                                        decoded.width,
+                                        decoded.height,
+                                        decoded.dev_params.layout,
+                                        decoded.dev_params.black_bayer,
+                                        decoded.dev_params.white_bayer,
+                                        decoded.dev_params.crop_rect,
+                                        focus_af_box,
+                                        ref_stats,
+                                        &focus_params,
+                                    ),
+                                };
+                                if let Ok(an) = focus_an {
+                                    let (af_ln_r, af_clipped_warn, low_snr, cells) =
+                                        focus_results_from_analysis(&an);
+                                    metrics.af_ln_r = af_ln_r;
+                                    metrics.af_clipped_warn = af_clipped_warn;
+                                    metrics.low_snr = low_snr;
+                                    metrics.cells = cells;
+                                    metrics.focus_computed = true;
+                                }
+                            }
+                        }
+
+                        if latest_job_id.load(Ordering::Relaxed) != job_id {
+                            continue;
+                        }
+
+                        if upload_ok {
+                            let active_cube = cube_cache.resolve_for_exif(&exif);
+                            let cube_name = cube_display_name(active_cube.as_deref());
+                            let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
+                            let resolved_dcp =
+                                dcp_cache.resolve_for_exif(&exif, manual_dcp.as_deref());
+                            if let Some(ref mut engine) = gpu_engine {
+                                engine.set_cube_lut_arc(active_cube);
+                                engine.set_dcp_profile_arc(resolved_dcp.profile.clone());
+                                if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
+                                    exposure_ev,
+                                    tone,
+                                    wb_temp_kelvin,
+                                    dst_color_space,
+                                    show_clip,
+                                    color_mode,
+                                ) {
+                                    if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                        let orig_w = dev_out.width.max(1);
+                                        let orig_h = dev_out.height.max(1);
+                                        let develop_ms = dev_out.develop_ms;
+                                        let active_mode = dev_out.active_mode;
+                                        let levels = build_raw_pyramid_levels(
+                                            dev_out.rgba,
+                                            dev_out.width,
+                                            dev_out.height,
+                                            exif.orientation,
+                                        );
+                                        let min_send_level = if eager_full_res { 0 } else { 1 };
+                                        let pyramid_bundle = build_pyramid_bundle_from_levels(
+                                            &levels,
+                                            max_texture_side,
+                                            min_send_level,
+                                        );
+                                        let (oriented_w, oriented_h) =
+                                            oriented_dims(exif.orientation, orig_w, orig_h);
+                                        resident_pyramid = Some(ResidentPyramid {
+                                            path: path.clone(),
+                                            display_source: DisplaySource::GpuRaw,
+                                            exif: exif.clone(),
+                                            color_space: dst_color_space,
+                                            exposure_ev,
+                                            tone,
+                                            wb_temp_kelvin,
+                                            show_clip,
+                                            requested_color_mode: color_mode,
+                                            dcp_override: resolved_dcp.dcp_override.clone(),
+                                            black_level_fix_enabled,
+                                            levels,
+                                        });
+                                        let _ = evt_tx.send(WorkerEvent::RawDirectReady(Box::new(
+                                            RawDirectPayload {
+                                                job_id,
+                                                path,
+                                                exif,
+                                                pyramid: pyramid_bundle,
+                                                develop_ms,
+                                                exposure_ev,
+                                                tone,
+                                                wb_temp_kelvin,
+                                                color_space: dst_color_space,
+                                                show_clip,
+                                                requested_color_mode: color_mode,
+                                                active_color_mode: active_mode,
+                                                dcp_override: resolved_dcp.dcp_override,
+                                                black_level_fix_enabled,
+                                                cube_lut_name: cube_name,
+                                                dcp_profile_name: resolved_dcp.file_stem,
+                                                dcp_error: resolved_dcp.error,
+                                                orig_w,
+                                                orig_h,
+                                                oriented_w,
+                                                oriented_h,
+                                                analysis: metrics,
+                                            },
+                                        )));
+                                        egui_ctx.request_repaint();
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // CPU fallback or GPU upload/develop failed: decode embedded JPEG + report analysis.
+                        if latest_job_id.load(Ordering::Relaxed) != job_id {
+                            continue;
+                        }
+                        if decode_and_send_embedded_jpeg(
+                            job_id,
+                            &path,
+                            rawfile.buf(),
+                            &exif,
+                            max_texture_side,
+                            eager_full_res,
+                            &mut resident_pyramid,
+                            &evt_tx,
+                            &egui_ctx,
+                        ) {
+                            if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
+                                    AnalysisPayload {
+                                        job_id,
+                                        path,
+                                        black_level_fix_enabled,
+                                        metrics,
+                                    },
+                                )));
+                                egui_ctx.request_repaint();
                             }
                         }
                         continue;
                     }
 
-                    // EmbeddedJpeg mode (or GPU unavailable): Stage 1 embedded JPEG + Stage 2 analysis
+                    // EmbeddedJpeg mode (or GPU unavailable): Stage 1 embedded JPEG + Stage 2 lightweight RAW metadata/upload
+                    let rawfile = match open_raw_source(&path) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = evt_tx.send(WorkerEvent::PreviewError {
+                                job_id,
+                                path,
+                                message: e,
+                            });
+                            egui_ctx.request_repaint();
+                            continue;
+                        }
+                    };
+                    let exif = match meta::parse_nikon_metadata(rawfile.buf()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = evt_tx.send(WorkerEvent::PreviewError {
+                                job_id,
+                                path,
+                                message: format!("RAW metadata error: {e}"),
+                            });
+                            egui_ctx.request_repaint();
+                            continue;
+                        }
+                    };
+                    if latest_job_id.load(Ordering::Relaxed) != job_id {
+                        continue;
+                    }
+
                     if !decode_and_send_embedded_jpeg(
                         job_id,
                         &path,
-                        &bytes,
+                        rawfile.buf(),
                         &exif,
                         max_texture_side,
                         eager_full_res,
@@ -10115,64 +10804,9 @@ fn worker_loop(
                         continue;
                     }
 
-                    let ref_stats = match ref_stats_res {
-                        Ok(ref rs) => rs,
-                        Err(ref e) => {
-                            let _ = evt_tx.send(WorkerEvent::AnalysisError {
-                                job_id,
-                                path,
-                                message: format!("Reference calibration failed: {e}"),
-                            });
-                            egui_ctx.request_repaint();
-                            continue;
-                        }
-                    };
-
-                    if gpu_engine.is_some() {
-                        let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
-                        let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
-                        let resolved_dcp =
-                            resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
-                        if let Some(ref mut engine) = gpu_engine {
-                            engine.set_cube_lut(active_cube);
-                            engine.set_dcp_profile(resolved_dcp.profile);
-                        }
-                    }
-
-                    match run_stage2_analysis(
-                        &bytes,
-                        &exif,
-                        ref_stats,
-                        &focus_params,
-                        gpu_engine.as_mut(),
-                        black_level_fix_enabled,
-                    ) {
-                        Ok(metrics) => {
-                            let used_gpu = metrics.used_gpu;
-                            if used_gpu {
-                                resident_photo = Some((
-                                    path.clone(),
-                                    exif.clone(),
-                                    black_level_fix_enabled,
-                                    metrics.as_shot_kelvin,
-                                ));
-                            } else {
-                                resident_photo = None;
-                            }
-                            if latest_job_id.load(Ordering::Relaxed) == job_id {
-                                let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
-                                    AnalysisPayload {
-                                        job_id,
-                                        path,
-                                        black_level_fix_enabled,
-                                        metrics,
-                                    },
-                                )));
-                                egui_ctx.request_repaint();
-                            }
-                        }
+                    let decoded = match decode_raw_from_source(&rawfile, black_level_fix_enabled) {
+                        Ok(d) => d,
                         Err(e) => {
-                            resident_photo = None;
                             if latest_job_id.load(Ordering::Relaxed) == job_id {
                                 let _ = evt_tx.send(WorkerEvent::AnalysisError {
                                     job_id,
@@ -10181,6 +10815,299 @@ fn worker_loop(
                                 });
                                 egui_ctx.request_repaint();
                             }
+                            continue;
+                        }
+                    };
+
+                    if latest_job_id.load(Ordering::Relaxed) != job_id {
+                        continue;
+                    }
+
+                    let crop_rect = decoded
+                        .dev_params
+                        .crop_rect
+                        .unwrap_or((0, 0, decoded.width, decoded.height));
+                    let as_shot_kelvin = wb::as_shot_kelvin(
+                        decoded.dev_params.wb_coeffs,
+                        decoded.dev_params.xyz_to_cam,
+                    );
+                    let photo_meta = ResidentPhotoMeta {
+                        exif: exif.clone(),
+                        black_level: decoded.black_level,
+                        black_level_fix: decoded.black_level_fix.clone(),
+                        black_level_fix_ms: decoded.black_level_fix_ms,
+                        as_shot_kelvin,
+                        crop_rect,
+                    };
+
+                    let upload_ok = if let Some(ref mut engine) = gpu_engine {
+                        match engine.upload_raw_for_develop_cached(
+                            slot_key.clone(),
+                            &decoded.data,
+                            decoded.width,
+                            decoded.height,
+                            decoded.dev_params,
+                            true,
+                        ) {
+                            Ok(evicted) => {
+                                if let Some(ev_key) = evicted {
+                                    resident_meta.remove(&ev_key);
+                                }
+                                resident_meta.insert(slot_key.clone(), photo_meta.clone());
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+
+                    let mut metrics =
+                        metrics_from_meta(&photo_meta, upload_ok, black_level_fix_enabled);
+
+                    if need_focus {
+                        match ensure_ref_stats(&mut ref_stats_cache, &focus_params) {
+                            Ok(ref_stats) => {
+                                let focus_af_box = build_focus_af_box(&exif, crop_rect);
+                                let gpu_focus_res = if upload_ok {
+                                    gpu_engine.as_mut().and_then(|engine| {
+                                        engine
+                                            .analyze_resident_raw(
+                                                Some(&decoded.data),
+                                                focus_af_box,
+                                                ref_stats,
+                                                &focus_params,
+                                            )
+                                            .ok()
+                                            .map(|(an, _)| an)
+                                    })
+                                } else {
+                                    None
+                                };
+                                let focus_an = match gpu_focus_res {
+                                    Some(an) => Ok(an),
+                                    None => focus::analyze_image(
+                                        &decoded.data,
+                                        decoded.width,
+                                        decoded.height,
+                                        decoded.dev_params.layout,
+                                        decoded.dev_params.black_bayer,
+                                        decoded.dev_params.white_bayer,
+                                        decoded.dev_params.crop_rect,
+                                        focus_af_box,
+                                        ref_stats,
+                                        &focus_params,
+                                    ),
+                                };
+                                match focus_an {
+                                    Ok(an) => {
+                                        let (af_ln_r, af_clipped_warn, low_snr, cells) =
+                                            focus_results_from_analysis(&an);
+                                        metrics.af_ln_r = af_ln_r;
+                                        metrics.af_clipped_warn = af_clipped_warn;
+                                        metrics.low_snr = low_snr;
+                                        metrics.cells = cells;
+                                        metrics.focus_computed = true;
+                                    }
+                                    Err(e) => {
+                                        if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                            let _ = evt_tx.send(WorkerEvent::AnalysisError {
+                                                job_id,
+                                                path,
+                                                message: e,
+                                            });
+                                            egui_ctx.request_repaint();
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                    let _ = evt_tx.send(WorkerEvent::AnalysisError {
+                                        job_id,
+                                        path,
+                                        message: format!("Reference calibration failed: {e}"),
+                                    });
+                                    egui_ctx.request_repaint();
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    if latest_job_id.load(Ordering::Relaxed) == job_id {
+                        let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
+                            AnalysisPayload {
+                                job_id,
+                                path,
+                                black_level_fix_enabled,
+                                metrics,
+                            },
+                        )));
+                        egui_ctx.request_repaint();
+                    }
+                }
+                WorkerCmd::ComputeFocusHeatmap {
+                    job_id,
+                    path,
+                    black_level_fix_enabled,
+                } => {
+                    if latest_job_id.load(Ordering::Relaxed) != job_id {
+                        continue;
+                    }
+                    let ref_stats = match ensure_ref_stats(&mut ref_stats_cache, &focus_params) {
+                        Ok(rs) => rs,
+                        Err(e) => {
+                            let _ = evt_tx.send(WorkerEvent::FocusHeatmapError {
+                                job_id,
+                                path,
+                                message: format!("Reference calibration failed: {e}"),
+                            });
+                            egui_ctx.request_repaint();
+                            continue;
+                        }
+                    };
+                    if latest_job_id.load(Ordering::Relaxed) != job_id {
+                        continue;
+                    }
+
+                    let slot_key = RawSlotKey {
+                        path: path.clone(),
+                        black_level_fix: black_level_fix_enabled,
+                    };
+
+                    // First try reusing the GPU-resident RAW slot without reading disk or decoding.
+                    let resident_gpu_an = if let Some(ref mut engine) = gpu_engine {
+                        engine.pin_raw_key(Some(slot_key.clone()));
+                        if engine.select_cached_raw(&slot_key) {
+                            if let Some(photo_meta) = resident_meta.get(&slot_key).cloned() {
+                                let focus_af_box =
+                                    build_focus_af_box(&photo_meta.exif, photo_meta.crop_rect);
+                                engine
+                                    .analyze_resident_raw(
+                                        None,
+                                        focus_af_box,
+                                        ref_stats,
+                                        &focus_params,
+                                    )
+                                    .ok()
+                                    .map(|(an, _)| an)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let focus_res = if let Some(an) = resident_gpu_an {
+                        Ok(an)
+                    } else {
+                        // Cache miss or GPU fallback: open via mmap RawSource and decode once.
+                        let decode_res = open_raw_source(&path).and_then(|rawfile| {
+                            let exif = meta::parse_nikon_metadata(rawfile.buf())?;
+                            let decoded =
+                                decode_raw_from_source(&rawfile, black_level_fix_enabled)?;
+                            Ok((exif, decoded))
+                        });
+                        match decode_res {
+                            Ok((exif, decoded)) => {
+                                let crop_rect = decoded
+                                    .dev_params
+                                    .crop_rect
+                                    .unwrap_or((0, 0, decoded.width, decoded.height));
+                                let as_shot_kelvin = wb::as_shot_kelvin(
+                                    decoded.dev_params.wb_coeffs,
+                                    decoded.dev_params.xyz_to_cam,
+                                );
+                                let focus_af_box = build_focus_af_box(&exif, crop_rect);
+                                let gpu_an = if let Some(ref mut engine) = gpu_engine {
+                                    match engine.upload_raw_for_develop_cached(
+                                        slot_key.clone(),
+                                        &decoded.data,
+                                        decoded.width,
+                                        decoded.height,
+                                        decoded.dev_params,
+                                        true,
+                                    ) {
+                                        Ok(evicted) => {
+                                            if let Some(ev_key) = evicted {
+                                                resident_meta.remove(&ev_key);
+                                            }
+                                            resident_meta.insert(
+                                                slot_key.clone(),
+                                                ResidentPhotoMeta {
+                                                    exif: exif.clone(),
+                                                    black_level: decoded.black_level,
+                                                    black_level_fix: decoded.black_level_fix.clone(),
+                                                    black_level_fix_ms: decoded.black_level_fix_ms,
+                                                    as_shot_kelvin,
+                                                    crop_rect,
+                                                },
+                                            );
+                                            engine
+                                                .analyze_resident_raw(
+                                                    Some(&decoded.data),
+                                                    focus_af_box,
+                                                    ref_stats,
+                                                    &focus_params,
+                                                )
+                                                .ok()
+                                                .map(|(an, _)| an)
+                                        }
+                                        Err(_) => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                match gpu_an {
+                                    Some(an) => Ok(an),
+                                    None => focus::analyze_image(
+                                        &decoded.data,
+                                        decoded.width,
+                                        decoded.height,
+                                        decoded.dev_params.layout,
+                                        decoded.dev_params.black_bayer,
+                                        decoded.dev_params.white_bayer,
+                                        decoded.dev_params.crop_rect,
+                                        focus_af_box,
+                                        ref_stats,
+                                        &focus_params,
+                                    ),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+
+                    if latest_job_id.load(Ordering::Relaxed) != job_id {
+                        continue;
+                    }
+                    match focus_res {
+                        Ok(an) => {
+                            let (af_ln_r, af_clipped_warn, low_snr, cells) =
+                                focus_results_from_analysis(&an);
+                            let _ = evt_tx.send(WorkerEvent::FocusHeatmapReady {
+                                job_id,
+                                path,
+                                black_level_fix_enabled,
+                                af_ln_r,
+                                af_clipped_warn,
+                                low_snr,
+                                cells,
+                            });
+                            egui_ctx.request_repaint();
+                        }
+                        Err(message) => {
+                            let _ = evt_tx.send(WorkerEvent::FocusHeatmapError {
+                                job_id,
+                                path,
+                                message,
+                            });
+                            egui_ctx.request_repaint();
                         }
                     }
                 }
@@ -10192,19 +11119,19 @@ fn worker_loop(
                     if latest_job_id.load(Ordering::Relaxed) != job_id {
                         continue;
                     }
-                    let bytes = match fs::read(&path) {
-                        Ok(b) => b,
+                    let rawfile = match open_raw_source(&path) {
+                        Ok(r) => r,
                         Err(e) => {
                             let _ = evt_tx.send(WorkerEvent::PreviewError {
                                 job_id,
                                 path,
-                                message: format!("Read error: {e}"),
+                                message: e,
                             });
                             egui_ctx.request_repaint();
                             continue;
                         }
                     };
-                    let exif = match meta::parse_nikon_metadata(&bytes) {
+                    let exif = match meta::parse_nikon_metadata(rawfile.buf()) {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = evt_tx.send(WorkerEvent::PreviewError {
@@ -10222,7 +11149,7 @@ fn worker_loop(
                     let _ = decode_and_send_embedded_jpeg(
                         job_id,
                         &path,
-                        &bytes,
+                        rawfile.buf(),
                         &exif,
                         max_texture_side,
                         eager_full_res,
@@ -10251,48 +11178,42 @@ fn worker_loop(
                         continue;
                     };
 
-                    let resident_meta = match resident_photo {
-                        Some((ref p, ref ex, bl_fix, as_shot_k))
-                            if p == &path && bl_fix == black_level_fix_enabled =>
-                        {
-                            Some((ex.clone(), as_shot_k))
-                        }
-                        _ => match upload_path_to_gpu_for_develop(
-                            &path,
-                            engine,
-                            black_level_fix_enabled,
-                        ) {
-                            Ok((ex, as_shot_k)) => {
-                                resident_photo = Some((
-                                    path.clone(),
-                                    ex.clone(),
-                                    black_level_fix_enabled,
-                                    as_shot_k,
-                                ));
-                                Some((ex, as_shot_k))
-                            }
-                            Err(_) => {
-                                resident_photo = None;
-                                None
-                            }
-                        },
+                    let slot_key = RawSlotKey {
+                        path: path.clone(),
+                        black_level_fix: black_level_fix_enabled,
                     };
-
-                    let Some((exif, as_shot_kelvin)) = resident_meta else {
-                        continue;
+                    engine.pin_raw_key(Some(slot_key.clone()));
+                    let photo_meta = if engine.select_cached_raw(&slot_key) {
+                        resident_meta.get(&slot_key).cloned()
+                    } else {
+                        None
+                    };
+                    let photo_meta = match photo_meta {
+                        Some(m) => m,
+                        None => match upload_path_to_gpu_cached(
+                            &path,
+                            black_level_fix_enabled,
+                            true,
+                            engine,
+                            &mut resident_meta,
+                        ) {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        },
                     };
 
                     if latest_job_id.load(Ordering::Relaxed) != job_id {
                         continue;
                     }
 
-                    let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
-                    let cube_name = cube_display_name(&active_cube);
+                    let exif = photo_meta.exif;
+                    let as_shot_kelvin = photo_meta.as_shot_kelvin;
+                    let active_cube = cube_cache.resolve_for_exif(&exif);
+                    let cube_name = cube_display_name(active_cube.as_deref());
                     let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
-                    let resolved_dcp =
-                        resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
-                    engine.set_cube_lut(active_cube);
-                    engine.set_dcp_profile(resolved_dcp.profile);
+                    let resolved_dcp = dcp_cache.resolve_for_exif(&exif, manual_dcp.as_deref());
+                    engine.set_cube_lut_arc(active_cube);
+                    engine.set_dcp_profile_arc(resolved_dcp.profile);
 
                     if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                         exposure_ev,
@@ -10303,7 +11224,14 @@ fn worker_loop(
                         color_mode,
                     ) {
                         if latest_job_id.load(Ordering::Relaxed) == job_id {
-                            let levels = build_raw_pyramid_levels(&dev_out, exif.orientation);
+                            let develop_ms = dev_out.develop_ms;
+                            let active_mode = dev_out.active_mode;
+                            let levels = build_raw_pyramid_levels(
+                                dev_out.rgba,
+                                dev_out.width,
+                                dev_out.height,
+                                exif.orientation,
+                            );
                             let min_send_level = if eager_full_res { 0 } else { 1 };
                             let pyramid_bundle = build_pyramid_bundle_from_levels(
                                 &levels,
@@ -10328,7 +11256,7 @@ fn worker_loop(
                                 job_id,
                                 path,
                                 pyramid: pyramid_bundle,
-                                develop_ms: dev_out.develop_ms,
+                                develop_ms,
                                 exposure_ev,
                                 tone,
                                 wb_temp_kelvin,
@@ -10336,7 +11264,7 @@ fn worker_loop(
                                 color_space: dst_color_space,
                                 show_clip,
                                 requested_color_mode: color_mode,
-                                active_color_mode: dev_out.active_mode,
+                                active_color_mode: active_mode,
                                 dcp_override: resolved_dcp.dcp_override,
                                 black_level_fix_enabled,
                                 cube_lut_name: cube_name,
@@ -10364,7 +11292,7 @@ fn worker_loop(
                     if latest_job_id.load(Ordering::Relaxed) != job_id {
                         continue;
                     }
-                    let dcp_lib_avail = dcp::library_available(&dcp::dcp_library_root());
+                    let dcp_lib_avail = dcp_cache.library_available();
                     let has_matching = resident_pyramid.as_ref().is_some_and(|rp| {
                         let dcp_ov = if dcp_lib_avail {
                             selected_dcp_for_exif(&rp.exif, &dcp_choices)
@@ -10410,40 +11338,35 @@ fn worker_loop(
                             }
                             DisplaySource::GpuRaw => {
                                 if let Some(ref mut engine) = gpu_engine {
-                                    let resident_exif = match resident_photo {
-                                        Some((ref p, ref ex, bl_fix, _))
-                                            if p == &path && bl_fix == black_level_fix_enabled =>
-                                        {
-                                            Some(ex.clone())
-                                        }
-                                        _ => match upload_path_to_gpu_for_develop(
-                                            &path,
-                                            engine,
-                                            black_level_fix_enabled,
-                                        ) {
-                                            Ok((ex, as_shot_k)) => {
-                                                resident_photo = Some((
-                                                    path.clone(),
-                                                    ex.clone(),
-                                                    black_level_fix_enabled,
-                                                    as_shot_k,
-                                                ));
-                                                Some(ex)
-                                            }
-                                            Err(_) => None,
-                                        },
+                                    let slot_key = RawSlotKey {
+                                        path: path.clone(),
+                                        black_level_fix: black_level_fix_enabled,
                                     };
+                                    engine.pin_raw_key(Some(slot_key.clone()));
+                                    let resident_exif = if engine.select_cached_raw(&slot_key) {
+                                        resident_meta.get(&slot_key).map(|m| m.exif.clone())
+                                    } else {
+                                        None
+                                    }
+                                    .or_else(|| {
+                                        upload_path_to_gpu_cached(
+                                            &path,
+                                            black_level_fix_enabled,
+                                            true,
+                                            engine,
+                                            &mut resident_meta,
+                                        )
+                                        .ok()
+                                        .map(|m| m.exif)
+                                    });
+
                                     if let Some(exif) = resident_exif {
-                                        let active_cube =
-                                            resolve_cube_for_exif(&exif, &mut cube_cache);
+                                        let active_cube = cube_cache.resolve_for_exif(&exif);
                                         let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
-                                        let resolved_dcp = resolve_dcp_for_exif(
-                                            &exif,
-                                            manual_dcp.as_deref(),
-                                            &mut dcp_cache,
-                                        );
-                                        engine.set_cube_lut(active_cube);
-                                        engine.set_dcp_profile(resolved_dcp.profile);
+                                        let resolved_dcp = dcp_cache
+                                            .resolve_for_exif(&exif, manual_dcp.as_deref());
+                                        engine.set_cube_lut_arc(active_cube);
+                                        engine.set_dcp_profile_arc(resolved_dcp.profile);
                                         if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                                             exposure_ev,
                                             tone,
@@ -10453,7 +11376,9 @@ fn worker_loop(
                                             color_mode,
                                         ) {
                                             let levels = build_raw_pyramid_levels(
-                                                &dev_out,
+                                                dev_out.rgba,
+                                                dev_out.width,
+                                                dev_out.height,
                                                 exif.orientation,
                                             );
                                             resident_pyramid = Some(ResidentPyramid {
@@ -10582,40 +11507,34 @@ fn worker_loop(
                             DisplaySource::GpuRaw => {
                                 if let Some(ref mut engine) = gpu_engine {
                                     let bl_fix = key.black_level_fix_enabled;
-                                    let resident_exif = match resident_photo {
-                                        Some((ref p, ref ex, bf, _))
-                                            if p == &key.path && bf == bl_fix =>
-                                        {
-                                            Some(ex.clone())
-                                        }
-                                        _ => match upload_path_to_gpu_for_develop(
-                                            &key.path,
-                                            engine,
-                                            bl_fix,
-                                        ) {
-                                            Ok((ex, as_shot_k)) => {
-                                                resident_photo = Some((
-                                                    key.path.clone(),
-                                                    ex.clone(),
-                                                    bl_fix,
-                                                    as_shot_k,
-                                                ));
-                                                Some(ex)
-                                            }
-                                            Err(_) => None,
-                                        },
+                                    let slot_key = RawSlotKey {
+                                        path: key.path.clone(),
+                                        black_level_fix: bl_fix,
                                     };
+                                    engine.pin_raw_key(Some(slot_key.clone()));
+                                    let resident_exif = if engine.select_cached_raw(&slot_key) {
+                                        resident_meta.get(&slot_key).map(|m| m.exif.clone())
+                                    } else {
+                                        None
+                                    }
+                                    .or_else(|| {
+                                        upload_path_to_gpu_cached(
+                                            &key.path,
+                                            bl_fix,
+                                            true,
+                                            engine,
+                                            &mut resident_meta,
+                                        )
+                                        .ok()
+                                        .map(|m| m.exif)
+                                    });
                                     if let Some(exif) = resident_exif {
-                                        let active_cube =
-                                            resolve_cube_for_exif(&exif, &mut cube_cache);
+                                        let active_cube = cube_cache.resolve_for_exif(&exif);
                                         let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
-                                        let resolved_dcp = resolve_dcp_for_exif(
-                                            &exif,
-                                            manual_dcp.as_deref(),
-                                            &mut dcp_cache,
-                                        );
-                                        engine.set_cube_lut(active_cube);
-                                        engine.set_dcp_profile(resolved_dcp.profile);
+                                        let resolved_dcp = dcp_cache
+                                            .resolve_for_exif(&exif, manual_dcp.as_deref());
+                                        engine.set_cube_lut_arc(active_cube);
+                                        engine.set_dcp_profile_arc(resolved_dcp.profile);
                                         let ev = f32::from_bits(key.exposure_ev_bits);
                                         let wb_temp_kelvin =
                                             key.wb_temp_kelvin_bits.map(f32::from_bits);
@@ -10628,7 +11547,9 @@ fn worker_loop(
                                             key.color_mode,
                                         ) {
                                             let levels = build_raw_pyramid_levels(
-                                                &dev_out,
+                                                dev_out.rgba,
+                                                dev_out.width,
+                                                dev_out.height,
                                                 exif.orientation,
                                             );
                                             resident_pyramid = Some(ResidentPyramid {
@@ -10725,115 +11646,128 @@ fn worker_loop(
                         egui_ctx.request_repaint();
                         continue;
                     }
-                    if gpu_engine.is_none() {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    }
-                    let Ok(ref ref_stats) = ref_stats_res else {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    };
-
-                    let Ok(bytes) = fs::read(&path) else {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    };
-                    if should_abort_prefetch(
-                        &req_rx,
-                        &mut pending,
-                        &latest_job_id,
-                        baseline_job_id,
-                        &evt_tx,
-                        &egui_ctx,
-                    ) {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    }
-
-                    let Ok(exif) = meta::parse_nikon_metadata(&bytes) else {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    };
-                    let Ok(decoded) = decode_raw_for_analysis(&bytes, black_level_fix_enabled)
-                    else {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    };
-                    if should_abort_prefetch(
-                        &req_rx,
-                        &mut pending,
-                        &latest_job_id,
-                        baseline_job_id,
-                        &evt_tx,
-                        &egui_ctx,
-                    ) {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    }
-
-                    let active_cube = resolve_cube_for_exif(&exif, &mut cube_cache);
-                    let cube_name = cube_display_name(&active_cube);
-                    let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
-                    let resolved_dcp =
-                        resolve_dcp_for_exif(&exif, manual_dcp.as_deref(), &mut dcp_cache);
-                    if let Some(ref mut engine) = gpu_engine {
-                        engine.set_cube_lut(active_cube);
-                        engine.set_dcp_profile(resolved_dcp.profile.clone());
-                    }
-
-                    let Ok(metrics) = analyze_decoded_raw(
-                        decoded,
-                        &exif,
-                        ref_stats,
-                        &focus_params,
-                        gpu_engine.as_mut(),
-                        black_level_fix_enabled,
-                    ) else {
-                        resident_photo = None;
-                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    };
-
-                    if metrics.used_gpu {
-                        resident_photo = Some((
-                            path.clone(),
-                            exif.clone(),
-                            black_level_fix_enabled,
-                            metrics.as_shot_kelvin,
-                        ));
-                    } else {
-                        resident_photo = None;
-                        let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    }
-
-                    if should_abort_prefetch(
-                        &req_rx,
-                        &mut pending,
-                        &latest_job_id,
-                        baseline_job_id,
-                        &evt_tx,
-                        &egui_ctx,
-                    ) {
-                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
-                        egui_ctx.request_repaint();
-                        continue;
-                    }
-
                     let Some(ref mut engine) = gpu_engine else {
                         let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
                         egui_ctx.request_repaint();
                         continue;
                     };
+
+                    let slot_key = RawSlotKey {
+                        path: path.clone(),
+                        black_level_fix: black_level_fix_enabled,
+                    };
+
+                    // Prefetch NEVER pins and NEVER evicts the pinned active photo,
+                    // NEVER computes Focus Analysis, and NEVER overwrites `resident_pyramid`.
+                    let cached_meta = if engine.select_cached_raw(&slot_key) {
+                        resident_meta.get(&slot_key).cloned()
+                    } else {
+                        None
+                    };
+
+                    let photo_meta = if let Some(m) = cached_meta {
+                        m
+                    } else {
+                        let Ok(rawfile) = open_raw_source(&path) else {
+                            let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                            egui_ctx.request_repaint();
+                            continue;
+                        };
+                        if should_abort_prefetch(
+                            &req_rx,
+                            &mut pending,
+                            &latest_job_id,
+                            baseline_job_id,
+                            &evt_tx,
+                            &egui_ctx,
+                        ) {
+                            let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                            egui_ctx.request_repaint();
+                            continue;
+                        }
+
+                        let Ok(exif) = meta::parse_nikon_metadata(rawfile.buf()) else {
+                            let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                            egui_ctx.request_repaint();
+                            continue;
+                        };
+                        let Ok(decoded) =
+                            decode_raw_from_source(&rawfile, black_level_fix_enabled)
+                        else {
+                            let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                            egui_ctx.request_repaint();
+                            continue;
+                        };
+                        if should_abort_prefetch(
+                            &req_rx,
+                            &mut pending,
+                            &latest_job_id,
+                            baseline_job_id,
+                            &evt_tx,
+                            &egui_ctx,
+                        ) {
+                            let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                            egui_ctx.request_repaint();
+                            continue;
+                        }
+
+                        let crop_rect = decoded
+                            .dev_params
+                            .crop_rect
+                            .unwrap_or((0, 0, decoded.width, decoded.height));
+                        let as_shot_kelvin = wb::as_shot_kelvin(
+                            decoded.dev_params.wb_coeffs,
+                            decoded.dev_params.xyz_to_cam,
+                        );
+                        let Ok(evicted) = engine.upload_raw_for_develop_cached(
+                            slot_key.clone(),
+                            &decoded.data,
+                            decoded.width,
+                            decoded.height,
+                            decoded.dev_params,
+                            false,
+                        ) else {
+                            let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
+                            egui_ctx.request_repaint();
+                            continue;
+                        };
+                        if let Some(ev_key) = evicted {
+                            resident_meta.remove(&ev_key);
+                        }
+                        let meta_entry = ResidentPhotoMeta {
+                            exif,
+                            black_level: decoded.black_level,
+                            black_level_fix: decoded.black_level_fix,
+                            black_level_fix_ms: decoded.black_level_fix_ms,
+                            as_shot_kelvin,
+                            crop_rect,
+                        };
+                        resident_meta.insert(slot_key.clone(), meta_entry.clone());
+                        meta_entry
+                    };
+
+                    if should_abort_prefetch(
+                        &req_rx,
+                        &mut pending,
+                        &latest_job_id,
+                        baseline_job_id,
+                        &evt_tx,
+                        &egui_ctx,
+                    ) {
+                        let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
+                        egui_ctx.request_repaint();
+                        continue;
+                    }
+
+                    let exif = photo_meta.exif.clone();
+                    let metrics = metrics_from_meta(&photo_meta, true, black_level_fix_enabled);
+                    let active_cube = cube_cache.resolve_for_exif(&exif);
+                    let cube_name = cube_display_name(active_cube.as_deref());
+                    let manual_dcp = selected_dcp_for_exif(&exif, &dcp_choices);
+                    let resolved_dcp = dcp_cache.resolve_for_exif(&exif, manual_dcp.as_deref());
+                    engine.set_cube_lut_arc(active_cube);
+                    engine.set_dcp_profile_arc(resolved_dcp.profile);
+
                     let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                         exposure_ev,
                         tone,
@@ -10860,11 +11794,18 @@ fn worker_loop(
                         continue;
                     }
 
-                    let levels = build_raw_pyramid_levels(&dev_out, exif.orientation);
-                    let pyramid_bundle =
-                        build_pyramid_bundle_from_levels(&levels, max_texture_side, 1);
                     let orig_w = dev_out.width.max(1);
                     let orig_h = dev_out.height.max(1);
+                    let develop_ms = dev_out.develop_ms;
+                    let active_mode = dev_out.active_mode;
+                    let levels = build_raw_pyramid_levels(
+                        dev_out.rgba,
+                        dev_out.width,
+                        dev_out.height,
+                        exif.orientation,
+                    );
+                    let pyramid_bundle =
+                        build_pyramid_bundle_from_levels(&levels, max_texture_side, 1);
                     let (oriented_w, oriented_h) =
                         oriented_dims(exif.orientation, orig_w, orig_h);
                     let _ = evt_tx.send(WorkerEvent::PrefetchReady(Box::new(RawDirectPayload {
@@ -10872,14 +11813,14 @@ fn worker_loop(
                         path,
                         exif,
                         pyramid: pyramid_bundle,
-                        develop_ms: dev_out.develop_ms,
+                        develop_ms,
                         exposure_ev,
                         tone,
                         wb_temp_kelvin,
                         color_space: dst_color_space,
                         show_clip,
                         requested_color_mode: color_mode,
-                        active_color_mode: dev_out.active_mode,
+                        active_color_mode: active_mode,
                         dcp_override: resolved_dcp.dcp_override,
                         black_level_fix_enabled,
                         cube_lut_name: cube_name,
@@ -10988,62 +11929,75 @@ fn orient_rect(orientation: u16, w: f32, h: f32, rect: egui::Rect) -> egui::Rect
     egui::Rect::from_two_pos(p1, p2)
 }
 
-fn orient_rgb_buffer(rgb: &[u8], w: usize, h: usize, orientation: u16) -> (usize, usize, Vec<u8>) {
-    let (ow, oh) = oriented_dims(orientation, w, h);
-    let mut out = vec![0u8; ow * oh * 3];
-
-    for dy in 0..oh {
-        for dx in 0..ow {
-            let (sx, sy) = match orientation {
-                2 => (w - 1 - dx, dy),
-                3 => (w - 1 - dx, h - 1 - dy),
-                4 => (dx, h - 1 - dy),
-                5 => (dy, dx),
-                6 => (dy, h - 1 - dx),
-                7 => (w - 1 - dy, h - 1 - dx),
-                8 => (w - 1 - dy, dx),
-                _ => (dx, dy),
-            };
-            let src_i = (sy * w + sx) * 3;
-            let dst_i = (dy * ow + dx) * 3;
-            out[dst_i] = rgb[src_i];
-            out[dst_i + 1] = rgb[src_i + 1];
-            out[dst_i + 2] = rgb[src_i + 2];
-        }
+fn orient_rgb_buffer(rgb: Vec<u8>, w: usize, h: usize, orientation: u16) -> (usize, usize, Vec<u8>) {
+    if !matches!(orientation, 2..=8) {
+        return (w, h, rgb);
     }
+    let (ow, oh) = oriented_dims(orientation, w, h);
+    if ow == 0 || oh == 0 {
+        return (ow, oh, Vec::new());
+    }
+    let mut out = vec![0u8; ow * oh * 3];
+    let row_bytes = ow * 3;
+
+    out.par_chunks_mut(row_bytes)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            for dx in 0..ow {
+                let (sx, sy) = match orientation {
+                    2 => (w - 1 - dx, dy),
+                    3 => (w - 1 - dx, h - 1 - dy),
+                    4 => (dx, h - 1 - dy),
+                    5 => (dy, dx),
+                    6 => (dy, h - 1 - dx),
+                    7 => (w - 1 - dy, h - 1 - dx),
+                    8 => (w - 1 - dy, dx),
+                    _ => (dx, dy),
+                };
+                let src_i = (sy * w + sx) * 3;
+                let dst_i = dx * 3;
+                dst_row[dst_i..dst_i + 3].copy_from_slice(&rgb[src_i..src_i + 3]);
+            }
+        });
 
     (ow, oh, out)
 }
 
 fn orient_rgba_buffer(
-    rgba: &[u8],
+    rgba: Vec<u8>,
     w: usize,
     h: usize,
     orientation: u16,
 ) -> (usize, usize, Vec<u8>) {
     if !matches!(orientation, 2..=8) {
-        return (w, h, rgba.to_vec());
+        return (w, h, rgba);
     }
     let (ow, oh) = oriented_dims(orientation, w, h);
-    let mut out = vec![0u8; ow * oh * 4];
-
-    for dy in 0..oh {
-        for dx in 0..ow {
-            let (sx, sy) = match orientation {
-                2 => (w - 1 - dx, dy),
-                3 => (w - 1 - dx, h - 1 - dy),
-                4 => (dx, h - 1 - dy),
-                5 => (dy, dx),
-                6 => (dy, h - 1 - dx),
-                7 => (w - 1 - dy, h - 1 - dx),
-                8 => (w - 1 - dy, dx),
-                _ => (dx, dy),
-            };
-            let src_i = (sy * w + sx) * 4;
-            let dst_i = (dy * ow + dx) * 4;
-            out[dst_i..dst_i + 4].copy_from_slice(&rgba[src_i..src_i + 4]);
-        }
+    if ow == 0 || oh == 0 {
+        return (ow, oh, Vec::new());
     }
+    let mut out = vec![0u8; ow * oh * 4];
+    let row_bytes = ow * 4;
+
+    out.par_chunks_mut(row_bytes)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            for dx in 0..ow {
+                let (sx, sy) = match orientation {
+                    2 => (w - 1 - dx, dy),
+                    3 => (w - 1 - dx, h - 1 - dy),
+                    4 => (dx, h - 1 - dy),
+                    5 => (dy, dx),
+                    6 => (dy, h - 1 - dx),
+                    7 => (w - 1 - dy, h - 1 - dx),
+                    8 => (w - 1 - dy, dx),
+                    _ => (dx, dy),
+                };
+                let src_i = (sy * w + sx) * 4;
+                let dst_i = dx * 4;
+                dst_row[dst_i..dst_i + 4].copy_from_slice(&rgba[src_i..src_i + 4]);
+            }
+        });
 
     (ow, oh, out)
 }
@@ -11182,76 +12136,57 @@ fn extract_xyz_to_cam(raw: &rawler::RawImage) -> [[f32; 3]; 3] {
     [raw.xyz_to_cam[0], raw.xyz_to_cam[1], raw.xyz_to_cam[2]]
 }
 
-fn upload_path_to_gpu_for_develop(
-    path: &Path,
-    engine: &mut FocusGpuEngine,
-    black_level_fix_enabled: bool,
-) -> Result<(NikonExifSummary, Option<f32>), String> {
-    let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
-    let exif = meta::parse_nikon_metadata(&bytes)?;
-    let rawfile = RawSource::new_from_slice(&bytes);
-    let decoder =
-        rawler::get_decoder(&rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
-    let raw = decoder
-        .raw_image(&rawfile, &RawDecodeParams::default(), false)
-        .map_err(|e| format!("RAW decode failed: {e}"))?;
-    let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
-    let xyz_to_cam = extract_xyz_to_cam(&raw);
-    let wb_coeffs = raw.wb_coeffs;
-    let width = raw.width;
-    let height = raw.height;
-    let cpp = raw.cpp;
-    if cpp != 1 {
-        return Err(format!(
-            "Unsupported RAW channel layout (cpp={cpp}); showing embedded JPEG"
-        ));
-    }
-    let clean_make = raw.camera.clean_make.clone();
-    let clean_model = raw.camera.clean_model.clone();
-    let layout = detect_bayer_layout(&raw.camera.cfa)?;
-    let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
-    let black_f32 = black_opt.unwrap_or([0.0; 4]);
-    if raw.whitelevel.0.is_empty() {
-        return Err("RAW metadata missing whitelevel".to_string());
-    }
-    let white_f32 = raw.whitelevel.as_bayer_array();
-    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
-    let mut data = match raw.data {
-        RawImageData::Integer(buf) => buf,
-        RawImageData::Float(_) => {
-            return Err("Expected RawImageData::Integer(u16), got Float".to_string());
+fn open_raw_source(path: &Path) -> Result<RawSource, String> {
+    match RawSource::new(path) {
+        Ok(src) => Ok(src),
+        Err(_) => {
+            let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
+            Ok(RawSource::new_from_shared_vec(Arc::new(bytes)).with_path(path))
         }
-    };
-    if black_level_fix_enabled
-        && rawpicker::meta::quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
-    {
-        let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
-        let _ = black_level_fix::fix_black_level_in_place(&mut data, width, height, bl);
     }
-    let black = [
-        black_f32[0] as f64,
-        black_f32[1] as f64,
-        black_f32[2] as f64,
-        black_f32[3] as f64,
-    ];
-    let white = [
-        white_f32[0] as f64,
-        white_f32[1] as f64,
-        white_f32[2] as f64,
-        white_f32[3] as f64,
-    ];
-    let as_shot_kelvin = wb::as_shot_kelvin(wb_coeffs, xyz_to_cam);
-    let dev_params = RawDevelopParams {
-        cam_to_xyz_norm,
-        xyz_to_cam,
-        wb_coeffs,
-        black_bayer: black,
-        white_bayer: white,
-        crop_rect: crop_area,
-        layout,
+}
+
+fn upload_path_to_gpu_cached(
+    path: &Path,
+    black_level_fix_enabled: bool,
+    pin: bool,
+    engine: &mut FocusGpuEngine,
+    resident_meta: &mut HashMap<RawSlotKey, ResidentPhotoMeta>,
+) -> Result<ResidentPhotoMeta, String> {
+    let rawfile = open_raw_source(path)?;
+    let exif = meta::parse_nikon_metadata(rawfile.buf())?;
+    let decoded = decode_raw_from_source(&rawfile, black_level_fix_enabled)?;
+    let crop_rect = decoded
+        .dev_params
+        .crop_rect
+        .unwrap_or((0, 0, decoded.width, decoded.height));
+    let as_shot_kelvin =
+        wb::as_shot_kelvin(decoded.dev_params.wb_coeffs, decoded.dev_params.xyz_to_cam);
+    let key = RawSlotKey {
+        path: path.to_path_buf(),
+        black_level_fix: black_level_fix_enabled,
     };
-    engine.upload_raw_for_develop(&data, width, height, dev_params)?;
-    Ok((exif, as_shot_kelvin))
+    let evicted = engine.upload_raw_for_develop_cached(
+        key.clone(),
+        &decoded.data,
+        decoded.width,
+        decoded.height,
+        decoded.dev_params,
+        pin,
+    )?;
+    if let Some(ev_key) = evicted {
+        resident_meta.remove(&ev_key);
+    }
+    let meta_entry = ResidentPhotoMeta {
+        exif,
+        black_level: decoded.black_level,
+        black_level_fix: decoded.black_level_fix,
+        black_level_fix_ms: decoded.black_level_fix_ms,
+        as_shot_kelvin,
+        crop_rect,
+    };
+    resident_meta.insert(key, meta_entry.clone());
+    Ok(meta_entry)
 }
 
 fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
@@ -11307,15 +12242,14 @@ struct DecodedRawForAnalysis {
     black_level_fix_ms: Option<f64>,
 }
 
-fn decode_raw_for_analysis(
-    bytes: &[u8],
+fn decode_raw_from_source(
+    rawfile: &RawSource,
     black_level_fix_enabled: bool,
 ) -> Result<DecodedRawForAnalysis, String> {
-    let rawfile = RawSource::new_from_slice(bytes);
     let decoder =
-        rawler::get_decoder(&rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
+        rawler::get_decoder(rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
     let raw = decoder
-        .raw_image(&rawfile, &RawDecodeParams::default(), false)
+        .raw_image(rawfile, &RawDecodeParams::default(), false)
         .map_err(|e| format!("RAW decode failed: {e}"))?;
 
     let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
@@ -11392,32 +12326,12 @@ fn decode_raw_for_analysis(
     })
 }
 
-fn analyze_decoded_raw(
-    decoded: DecodedRawForAnalysis,
+fn build_focus_af_box(
     exif: &NikonExifSummary,
-    ref_stats: &ReferenceStats,
-    params: &FocusParams,
-    gpu_engine: Option<&mut FocusGpuEngine>,
-    black_level_fix_enabled: bool,
-) -> Result<AnalysisMetrics, String> {
-    let DecodedRawForAnalysis {
-        data,
-        width,
-        height,
-        dev_params,
-        black_level,
-        black_level_fix,
-        black_level_fix_ms,
-    } = decoded;
-    let crop_area = dev_params.crop_rect;
-    let black = dev_params.black_bayer;
-    let white = dev_params.white_bayer;
-    let layout = dev_params.layout;
-    let as_shot_kelvin = wb::as_shot_kelvin(dev_params.wb_coeffs, dev_params.xyz_to_cam);
-    let crop_rect = crop_area.unwrap_or((0, 0, width, height));
-
+    crop_rect: (usize, usize, usize, usize),
+) -> Option<focus::AfBox> {
     // Never pass an AF box when FocusMode::Manual
-    let focus_af_box = if exif.focus_mode == FocusMode::Manual {
+    if exif.focus_mode == FocusMode::Manual {
         None
     } else if exif.vendor == Vendor::Sony {
         let dims_ok = exif
@@ -11478,123 +12392,23 @@ fn analyze_decoded_raw(
                 h: ab.h as f64 * sy,
             }
         })
-    };
-
-    let mut used_gpu = false;
-
-    let an = if let Some(engine) = gpu_engine {
-        match engine.analyze_image_u16(
-            &data,
-            width,
-            height,
-            layout,
-            black,
-            white,
-            crop_area,
-            focus_af_box,
-            ref_stats,
-            params,
-        ) {
-            Ok((analysis, _timing)) => {
-                used_gpu = true;
-                engine.set_last_develop_params(dev_params);
-                analysis
-            }
-            Err(_) => focus::analyze_image(
-                &data,
-                width,
-                height,
-                layout,
-                black,
-                white,
-                crop_area,
-                focus_af_box,
-                ref_stats,
-                params,
-            )?,
-        }
-    } else {
-        focus::analyze_image(
-            &data,
-            width,
-            height,
-            layout,
-            black,
-            white,
-            crop_area,
-            focus_af_box,
-            ref_stats,
-            params,
-        )?
-    };
-
-    let oi = Order::G.idx();
-    let af = &an.af[oi];
-    let fr = &an.frame[oi];
-
-    let mut cells = Vec::new();
-    for (idx, c) in an.cells.iter().enumerate() {
-        if let (Some(ln_r), Some(se_cov)) = (fr.cell_frame_ln_r[idx], fr.cell_frame_se[idx]) {
-            if ln_r.is_finite() && se_cov.is_finite() && se_cov <= HEATMAP_SE_KEEP {
-                cells.push(HeatmapCell {
-                    x0: c.x0,
-                    y0: c.y0,
-                    w_px: c.w_hr * 2,
-                    h_px: c.h_hr * 2,
-                    in_focus: fr.cell_in_focus[idx],
-                    ln_r,
-                    se_cov,
-                });
-            }
-        }
     }
-
-    Ok(AnalysisMetrics {
-        af_ln_r: af.aggregate.ln_r,
-        af_clipped_warn: af.af_clipped_warn,
-        low_snr: af.low_snr,
-        used_gpu,
-        black_level,
-        black_level_fix_enabled,
-        black_level_fix,
-        black_level_fix_ms,
-        as_shot_kelvin,
-        crop_rect,
-        cells,
-    })
 }
 
-fn run_stage2_analysis(
-    bytes: &[u8],
-    exif: &NikonExifSummary,
-    ref_stats: &ReferenceStats,
-    params: &FocusParams,
-    gpu_engine: Option<&mut FocusGpuEngine>,
-    black_level_fix_enabled: bool,
-) -> Result<AnalysisMetrics, String> {
-    let decoded = decode_raw_for_analysis(bytes, black_level_fix_enabled)?;
-    analyze_decoded_raw(
-        decoded,
-        exif,
-        ref_stats,
-        params,
-        gpu_engine,
-        black_level_fix_enabled,
-    )
+fn has_supported_raw_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("nef")
+                || ext.eq_ignore_ascii_case("arw")
+                || ext.eq_ignore_ascii_case("cr2")
+                || ext.eq_ignore_ascii_case("cr3")
+                || ext.eq_ignore_ascii_case("orf")
+        })
 }
 
 fn is_supported_raw_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("nef")
-                    || ext.eq_ignore_ascii_case("arw")
-                    || ext.eq_ignore_ascii_case("cr2")
-                    || ext.eq_ignore_ascii_case("cr3")
-                    || ext.eq_ignore_ascii_case("orf")
-            })
+    has_supported_raw_ext(path) && path.is_file()
 }
 
 fn scan_raw_files(folder: &Path) -> Result<Vec<PathBuf>, String> {
@@ -11604,7 +12418,15 @@ fn scan_raw_files(folder: &Path) -> Result<Vec<PathBuf>, String> {
     for entry_res in entries {
         if let Ok(entry) = entry_res {
             let path = entry.path();
-            if is_supported_raw_file(&path) {
+            if !has_supported_raw_ext(&path) {
+                continue;
+            }
+            let is_file = match entry.file_type() {
+                Ok(ft) if ft.is_file() => true,
+                Ok(ft) if ft.is_dir() => false,
+                _ => path.is_file(),
+            };
+            if is_file {
                 files.push(path);
             }
         }
@@ -12207,5 +13029,65 @@ mod tests {
         let mut with_inf = flat;
         with_inf[8] = f32::INFINITY;
         assert_eq!(flat_matrix_to_3x3(&with_inf), None);
+    }
+
+    #[test]
+    fn orient_rgba_buffer_zero_copy_identity_and_rotations() {
+        // 2x3 image: pixels labeled by (x, y) = [x, y, 0, 255]
+        let src: Vec<u8> = vec![
+            0, 0, 0, 255, 1, 0, 0, 255, // row 0
+            0, 1, 0, 255, 1, 1, 0, 255, // row 1
+            0, 2, 0, 255, 1, 2, 0, 255, // row 2
+        ];
+        let src_ptr = src.as_ptr();
+        let (ow, oh, out1) = orient_rgba_buffer(src.clone(), 2, 3, 1);
+        assert_eq!((ow, oh), (2, 3));
+        assert_eq!(out1, src);
+
+        // Passing owned Vec directly with orientation 1 moves without reallocating.
+        let (_, _, moved) = orient_rgba_buffer(src, 2, 3, 1);
+        assert_eq!(moved.as_ptr(), src_ptr);
+
+        // Orientation 6 (90 deg CW): dims 2x3 -> 3x2, (dx, dy) reads (sx=dy, sy=h-1-dx).
+        let (ow6, oh6, out6) = orient_rgba_buffer(moved.clone(), 2, 3, 6);
+        assert_eq!((ow6, oh6), (3, 2));
+        assert_eq!(
+            out6,
+            vec![
+                0, 2, 0, 255, 0, 1, 0, 255, 0, 0, 0, 255, // dy=0 -> sx=0, sy=2,1,0
+                1, 2, 0, 255, 1, 1, 0, 255, 1, 0, 0, 255, // dy=1 -> sx=1, sy=2,1,0
+            ]
+        );
+
+        // Orientation 3 (180 deg): dims 2x3 -> 2x3.
+        let (ow3, oh3, out3) = orient_rgba_buffer(moved, 2, 3, 3);
+        assert_eq!((ow3, oh3), (2, 3));
+        assert_eq!(
+            out3,
+            vec![
+                1, 2, 0, 255, 0, 2, 0, 255,
+                1, 1, 0, 255, 0, 1, 0, 255,
+                1, 0, 0, 255, 0, 0, 0, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn filmstrip_visible_range_virtualizes_with_overscan_and_bounds() {
+        // Empty and invalid step
+        assert_eq!(filmstrip_visible_range(0.0, 500.0, 120.0, 0, 4), 0..0);
+        assert_eq!(filmstrip_visible_range(0.0, 500.0, 0.0, 100, 4), 0..0);
+
+        // Viewport showing ~4 cards at the start of a 2000-photo folder
+        let r0 = filmstrip_visible_range(0.0, 480.0, 120.0, 2000, 4);
+        assert_eq!(r0, 0..9);
+
+        // Viewport scrolled to middle (x = 12000..12600 -> cards 100..105)
+        let r_mid = filmstrip_visible_range(12000.0, 12600.0, 120.0, 2000, 4);
+        assert_eq!(r_mid, 96..110);
+
+        // Clamped at the end of list
+        let r_end = filmstrip_visible_range(239_400.0, 240_500.0, 120.0, 2000, 4);
+        assert_eq!(r_end, 1991..2000);
     }
 }
