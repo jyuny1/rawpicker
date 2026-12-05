@@ -187,7 +187,7 @@ Desktop-first (`min 1280×720`, scales to 4K/5K). Three-band vertical shell:
 
 ### 4.1 TopNavBar (`h: 44px`, `bg: #1e2023`, `border-b: 1px #3c4a42`)
 Single non-wrapping horizontal bar divided into three zones (`px: 16px`):
-1. **Left:** Brand `rawpicker` (`16px` semibold) + divider + `folder_open` icon + folder name (`mono-md`) + `N RAWs` badge/readout.
+1. **Left:** Brand `rawpicker` (`16px` semibold) + divider + standalone `Open` button (`folder_open` icon + `Open`; solid `#10b981` CTA when no folder is loaded, `studio_toggle_pill` when loaded; opens the native RAW file picker to load the selected file's parent folder) + folder status (`No folder loaded`, or `folder name` (`mono-md`, full path tooltip) + `N RAWs` readout + `Thumbs: i/N`).
 2. **Center:** Two recessed segmented pills (`bg: #0c0e11`, `border: 1px #3c4a42`, `rounded: 8px`, `p: 2px`): `Grid | Single` and `RAW | JPEG`. Active segment uses `bg: #282a2d`, `text: #4edea3`, semibold.
 3. **Right:** `Color: sRGB ▾`, `Profile: Auto ▾`, `Heatmap` toggle, `AF Box` toggle (active: `border: #10b981` or `#4edea3/40`, `bg: #4edea3/10`, `text: #4edea3`), Zoom (`Fit` in Grid / `100%` in Single), `Export JPG` button (icon `download`, primary accent), and `more_horiz` overflow button.
 
@@ -222,9 +222,11 @@ Cards use `bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`, `p: 12px`, `gap
    - **Line 1 (Camera & Lens):** `Camera · Lens` (e.g. `EOS R5 · RF 100mm f/2.8L Macro IS USM`; falls back to focal length when lens model is absent), with hover tooltip showing untruncated camera, lens, and focal length.
    - **Line 2 (Pitch & Exposure):** `Pixel Pitch (µm) · Aperture · Shutter · ISO` (e.g. `4.39 µm · f/8.0 · 1/200s · ISO 100`).
 3. **Card 1 — Optics Performance:**
-   - Header: `Optics Performance` title only (no right-hand status/verdict pill).
-   - Sub-header row: `Effective Aperture` (or `Aperture vs. Diffraction Limit` when `NominalOnly`) + `Wet` diopter selector (`None`, `+5D`, `+10D`, `+15D`, `+20D`).
-   - Log-scale aperture gauge (`h: 7px` track, `rounded: 4px`, `bg: #333538`) always rendering per-body diffraction thresholds (`#4edea3` clear `<= onset_n_eff`, `#f59e0b` softening `onset..slight`, `#ef4444` diffracted `> slight`; `on-surface` dot fallback when `body_thresholds` is unavailable), with floating current-aperture label (`f/X.X` + source tag) above a `12px` circular dot (`2px` `#0c0e11` stroke) and 4 tick labels below (`f/2.0`, `f/{onset_n_eff}`, `f/{slight_n_eff}`, `f/16` or `f/32`).
+   - **Row 1 (Header):** `Optics Performance` title + right-aligned `Wet` diopter selector (`None`, `+5D`, `+10D`, `+15D`, `+20D`).
+   - **Row 2 (Readout):** `Effective Aperture` (or `Nominal Aperture` when `NominalOnly`) + right-aligned `f/{eff}` (`12.5px` `mono-md`, 3-zone semantic color when `body_thresholds` is present, `on-surface` otherwise) + muted `(est)` / `(nom)` source tag when applicable.
+   - **Row 3 (Gauge — hidden when `body_thresholds` is `None`):** Body-diffraction-centered open-ended 3-zone log gauge over `[0.25..4.00] × onset_n_eff` (`h: 7px` track, `rounded: 4px`, `bg: #333538`; emerald `Clear` `[0..50%]` `<= onset_n_eff`, amber `Softening` `[50..75%]` `onset..soft_n_eff`, coral red `Soft` `[75..100%]` `> soft_n_eff`; `1px × 3px` boundary ticks at `onset_n_eff` and `soft_n_eff`; `12px` circular dot with `2px` `#0c0e11` stroke clamped by `7.0px` inset so its `14px` outer diameter stays inside the track).
+   - **Row 4 (Ticks — hidden when `body_thresholds` is `None`):** 4 aligned `10px` mono ticks (`Clear` left, `f/{onset_n_eff}` at exact 50%, `f/{soft_n_eff}` at exact 75%, `Soft` right).
+   - **Hover Tooltip (Rows 2–4):** Aligned multi-line readout (Nominal/Effective aperture + source tag, Airy disk `µm`/`px`, 3-zone `100% zones` thresholds + out-of-scale note if `< 0.25×onset` or `> 4×onset`, and `4K` / `Phone/Web` output bands).
    - 3-column metric sub-tiles (`bg: #0c0e11`, `border: 1px #3c4a42/60`, `rounded: 8px`, `p: 6px`): `Focus Dist.`, `Magnification`, `Depth of Field` (`—` when unavailable; `std CoC` sub-label only for non-macro standard CoC DoF; wet-lens diopter is not repeated as a tile sub-label).
 4. **Conditional Card — Black Level Fix (-1 LSB) (Nikon Z8/Z9, only when BL Fix is triggered):**
    - Amber-themed card (`border: #f59e0b/40`, `bg: rgba(245,158,11,0.06)`, `rounded: 8px`, `p: 12px`).
@@ -265,8 +267,8 @@ Anchored `280px` floating popover (`bg: #1e2023`, `border: 1px #3c4a42`, `rounde
 3. **CLOUD & TOOLS:** `Backup to Google Drive...` entry opening Screen 9.
 
 ### 5.8 Empty & Welcome State (Screen 12 · `256191117f764b44a462391b25683618`)
-- On launch with no folder loaded, Right Inspector and Bottom Filmstrip are hidden; TopNavBar shows muted `No folder loaded` with view/export controls disabled.
-- Centered `460px` Welcome Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`): emerald emblem, title `rawpicker`, 4 format pills (`.NEF` | `.ARW` | `.CR3` | `.ORF`), solid `#10b981` `Open Folder...` CTA, and mono CLI hint (`rawpicker /path/to/raws`). No dashed drag-and-drop frame.
+- On launch with no folder loaded, Right Inspector and Bottom Filmstrip are hidden; TopNavBar shows the solid `#10b981` `Open` CTA button beside muted `No folder loaded` status text, with view/export controls disabled.
+- Centered `460px` Welcome Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`): emerald emblem, title `rawpicker`, 4 format pills (`.NEF` | `.ARW` | `.CR3` | `.ORF`), solid `#10b981` `Open RAW File...` CTA (native file dialog filtering `.NEF`/`.ARW`/`.CR2`/`.CR3`/`.ORF` that loads the picked file's parent folder), and mono CLI hint (`rawpicker /path/to/raws`). No dashed drag-and-drop frame.
 
 ### 5.9 System States, Metrics, Thresholds & Badge Matrix (Screens 13 & 14)
 Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, System States, Feedback & Overlays) and **Screen 14** (`9d33c5c941d54db48db83b97673745f5`, Metrics, Thresholds & Badge States).
@@ -314,5 +316,5 @@ Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, S
 ### 7.3 Required Custom-Painted Widgets (`src/ui/widgets.rs`)
 1. `studio_segmented_control`: Recessed `#0c0e11` container with `#282a2d` active pill and `#4edea3` text.
 2. `studio_slider`: `2px` `#3c4a42` track, `10px` `#e2e2e6` circular thumb with `2px` `#0c0e11` stroke (hover `#4edea3`), double-click to reset to default.
-3. `optics_gauge`: Log-scale bar (`f/2.0..f/16` or `f/2.0..f/32`), per-body diffraction zone overlays, floating mono label, and dot marker.
+3. `optics_gauge`: Body-diffraction-centered log-scale bar (`[0.25..4.00] × onset_n_eff`), 3-zone diffraction overlays (`Clear` / `Softening` / `Soft`), `1px × 3px` boundary ticks, `7.0px`-inset `12px` dot marker, and `Clear / f/{onset} / f/{soft} / Soft` tick row (omitted when `body_thresholds` is `None`).
 4. `af_reticle_overlay`: Painter implementation of all 12 geometries in Section 6.

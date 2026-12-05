@@ -1085,8 +1085,10 @@ impl RawPickerApp {
                 if self.files.is_empty() {
                     self.selected_idx = None;
                     self.last_nav_at = Instant::now();
-                    self.status_error =
-                        Some("No supported RAW (.NEF / .ARW) files found in folder.".to_string());
+                    self.status_error = Some(
+                        "No supported RAW (.NEF / .ARW / .CR2 / .CR3 / .ORF) files found in folder."
+                            .to_string(),
+                    );
                     return;
                 }
 
@@ -2765,12 +2767,29 @@ impl RawPickerApp {
     }
 
     fn open_folder_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new();
+        let mut dialog =
+            rfd::FileDialog::new().set_title("Open RAW File (loads entire folder)");
+        #[cfg(windows)]
+        {
+            dialog = dialog.add_filter("RAW Images", &["nef", "arw", "cr2", "cr3", "orf"]);
+        }
+        #[cfg(not(windows))]
+        {
+            dialog = dialog.add_filter(
+                "RAW Images",
+                &[
+                    "nef", "NEF", "arw", "ARW", "cr2", "CR2", "cr3", "CR3", "orf", "ORF",
+                ],
+            );
+        }
+        dialog = dialog.add_filter("All Files", &["*"]);
         if let Some(ref cur) = self.folder {
             dialog = dialog.set_directory(cur);
         }
-        if let Some(picked) = dialog.pick_folder() {
-            self.load_folder(picked, None);
+        if let Some(picked) = dialog.pick_file() {
+            if let Some(folder) = folder_from_picked_file(&picked) {
+                self.load_folder(folder, Some(&picked));
+            }
         }
     }
 
@@ -4324,40 +4343,40 @@ impl RawPickerApp {
                         ui::theme::OUTLINE_VARIANT,
                     );
 
+                    let open_clicked = if self.folder.is_some() {
+                        ui::widgets::studio_toggle_pill(
+                            ui,
+                            "Open",
+                            Some(ui::icons::Icon::Folder),
+                            false,
+                            true,
+                        )
+                        .on_hover_text("Open a RAW file to load its folder")
+                        .clicked()
+                    } else {
+                        ui::widgets::studio_cta_button(
+                            ui,
+                            "Open",
+                            Some(ui::icons::Icon::Folder),
+                            true,
+                            false,
+                        )
+                        .on_hover_text("Open a RAW file to load its folder")
+                        .clicked()
+                    };
+
                     if let Some(ref folder) = self.folder {
                         let folder_name = folder
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("Folder")
                             .to_owned();
-                        let folder_btn = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (ic_r, ic_resp) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 14.0),
-                                    egui::Sense::click(),
-                                );
-                                ui::icons::paint_icon(
-                                    ui.painter(),
-                                    ic_r,
-                                    ui::icons::Icon::Folder,
-                                    ui::theme::ON_SURFACE_VARIANT,
-                                );
-                                let lbl_resp = ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(truncate_label(&folder_name, 22))
-                                            .font(ui::theme::font_mono_medium(12.0))
-                                            .color(ui::theme::ON_SURFACE),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                );
-                                ic_resp.union(lbl_resp)
-                            })
-                            .inner
-                            .on_hover_text(format!("{} (click to open another folder)", folder.display()));
-                        if folder_btn.clicked() {
-                            self.open_folder_dialog();
-                        }
+                        ui.label(
+                            egui::RichText::new(truncate_label(&folder_name, 22))
+                                .font(ui::theme::font_mono_medium(12.0))
+                                .color(ui::theme::ON_SURFACE),
+                        )
+                        .on_hover_text(folder.display().to_string());
 
                         // Subtle N RAWs readout
                         ui.label(
@@ -4379,19 +4398,15 @@ impl RawPickerApp {
                             );
                         }
                     } else {
-                        let empty_resp = ui
-                            .add(
-                                egui::Label::new(
-                                    egui::RichText::new("No folder loaded")
-                                        .font(ui::theme::font_inter_medium(12.0))
-                                        .color(ui::theme::OUTLINE),
-                                )
-                                .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text("Click to open a folder of RAW files");
-                        if empty_resp.clicked() {
-                            self.open_folder_dialog();
-                        }
+                        ui.label(
+                            egui::RichText::new("No folder loaded")
+                                .font(ui::theme::font_inter_medium(12.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+                    }
+
+                    if open_clicked {
+                        self.open_folder_dialog();
                     }
 
                     ui.add_space(10.0);
@@ -4959,7 +4974,7 @@ impl RawPickerApp {
                         ui.add_space(20.0);
                         if ui::widgets::studio_cta_button(
                             ui,
-                            "Open Folder...",
+                            "Open RAW File...",
                             Some(ui::icons::Icon::Folder),
                             true,
                             true,
@@ -6142,31 +6157,12 @@ impl RawPickerApp {
             ui::widgets::studio_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                ui.label(
-                    egui::RichText::new("Optics Performance")
-                        .font(ui::theme::font_inter_semibold(14.0))
-                        .color(ui::theme::ON_SURFACE),
-                );
-                ui.add_space(6.0);
-
-                let source_tag = match opt.effective_source {
-                    optics::EffectiveApertureSource::EstimatedFromMagnification
-                    | optics::EffectiveApertureSource::EstimatedFromBellowsRatio => " (est)",
-                    optics::EffectiveApertureSource::NominalOnly => " (nom)",
-                    optics::EffectiveApertureSource::NikonExif
-                    | optics::EffectiveApertureSource::SonyFNumber2 => "",
-                };
+                // Row 1: Card Header ("Optics Performance" + Wet selector)
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(
-                            if opt.effective_source == optics::EffectiveApertureSource::NominalOnly {
-                                "Aperture vs. Diffraction Limit"
-                            } else {
-                                "Effective Aperture"
-                            },
-                        )
-                        .font(egui::FontId::proportional(11.5))
-                        .color(ui::theme::ON_SURFACE_VARIANT),
+                        egui::RichText::new("Optics Performance")
+                            .font(ui::theme::font_inter_semibold(14.0))
+                            .color(ui::theme::ON_SURFACE),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("optics_wet_lens")
@@ -6188,72 +6184,19 @@ impl RawPickerApp {
                         );
                     });
                 });
-                ui.add_space(2.0);
+                ui.add_space(6.0);
 
-                // Log-scale aperture range bar with floating current-aperture label & 12px dot
-                let bar_w = ui.available_width().max(120.0);
-                let (gauge_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(bar_w, 34.0), egui::Sense::hover());
-                let painter = ui.painter();
-                let track_y = gauge_rect.bottom() - 8.0;
-                let track_rect = egui::Rect::from_min_max(
-                    egui::pos2(gauge_rect.left(), track_y - 3.5),
-                    egui::pos2(gauge_rect.right(), track_y + 3.5),
-                );
-                painter.rect_filled(
-                    track_rect,
-                    egui::CornerRadius::same(4),
-                    ui::theme::SURFACE_HIGHEST,
-                );
-                let f_min = 2.0_f64;
-                let f_max = if opt.effective_f_number >= 16.0
-                    || opt
-                        .body_thresholds
-                        .is_some_and(|t| t.slight_n_eff > 14.0 || t.soft_n_eff > 15.0)
-                {
-                    32.0_f64
-                } else {
-                    16.0_f64
+                let source_tag = match opt.effective_source {
+                    optics::EffectiveApertureSource::EstimatedFromMagnification
+                    | optics::EffectiveApertureSource::EstimatedFromBellowsRatio => " (est)",
+                    optics::EffectiveApertureSource::NominalOnly => " (nom)",
+                    optics::EffectiveApertureSource::NikonExif
+                    | optics::EffectiveApertureSource::SonyFNumber2 => "",
                 };
-                let map_f = |f: f64| -> f32 {
-                    let t = ((f.clamp(f_min, f_max).ln() - f_min.ln())
-                        / (f_max.ln() - f_min.ln())) as f32;
-                    gauge_rect.left() + t * gauge_rect.width()
-                };
-                let cur_x = map_f(opt.effective_f_number);
-                let dot_color = if let Some(th) = opt.body_thresholds {
-                    let x_onset = map_f(th.onset_n_eff);
-                    let x_slight = map_f(th.slight_n_eff).max(x_onset + 4.0);
-                    let z_green = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 140);
-                    let z_amber = egui::Color32::from_rgba_unmultiplied(245, 158, 11, 140);
-                    let z_red = egui::Color32::from_rgba_unmultiplied(239, 68, 68, 140);
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(gauge_rect.left(), track_y - 3.5),
-                            egui::pos2(x_onset, track_y + 3.5),
-                        ),
-                        egui::CornerRadius::same(3),
-                        z_green,
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(x_onset, track_y - 3.5),
-                            egui::pos2(x_slight, track_y + 3.5),
-                        ),
-                        egui::CornerRadius::ZERO,
-                        z_amber,
-                    );
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(x_slight, track_y - 3.5),
-                            egui::pos2(gauge_rect.right(), track_y + 3.5),
-                        ),
-                        egui::CornerRadius::same(3),
-                        z_red,
-                    );
+                let aperture_color = if let Some(th) = opt.body_thresholds {
                     if opt.effective_f_number <= th.onset_n_eff {
                         ui::theme::PRIMARY
-                    } else if opt.effective_f_number <= th.slight_n_eff {
+                    } else if opt.effective_f_number <= th.soft_n_eff {
                         ui::theme::AMBER
                     } else {
                         ui::theme::REJECT
@@ -6262,58 +6205,214 @@ impl RawPickerApp {
                     ui::theme::ON_SURFACE
                 };
 
-                let cur_lbl = format!("f/{:.1}{source_tag}", opt.effective_f_number);
-                let lbl_x = cur_x.clamp(gauge_rect.left() + 26.0, gauge_rect.right() - 26.0);
-                painter.text(
-                    egui::pos2(lbl_x, track_y - 16.0),
-                    egui::Align2::CENTER_CENTER,
-                    cur_lbl,
-                    ui::theme::font_mono_medium(12.0),
-                    dot_color,
-                );
-                painter.circle(
-                    egui::pos2(cur_x, track_y),
-                    6.0,
-                    dot_color,
-                    egui::Stroke::new(2.0, ui::theme::SURFACE_LOWEST),
-                );
-
-                // 4 Tick labels below gauge (Section C)
-                let (ticks_r, _) =
-                    ui.allocate_exact_size(egui::vec2(bar_w, 16.0), egui::Sense::hover());
-                let max_lbl = if f_max > 20.0 { "f/32" } else { "f/16" };
-                ui.painter().text(
-                    egui::pos2(ticks_r.left(), ticks_r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "f/2.0",
-                    ui::theme::font_mono(10.0),
-                    ui::theme::OUTLINE,
-                );
+                let mut tip_lines = Vec::new();
+                if opt.effective_source == optics::EffectiveApertureSource::NominalOnly {
+                    tip_lines.push(format!("Nominal: f/{:.1} (nom)", opt.effective_f_number));
+                } else if let Some(nom) = opt
+                    .nominal_f_number
+                    .filter(|n| (n - opt.effective_f_number).abs() > 0.05)
+                {
+                    tip_lines.push(format!(
+                        "Nominal: f/{nom:.1} \u{00B7} Effective: f/{:.1} ({})",
+                        opt.effective_f_number,
+                        opt.effective_source.short_tag()
+                    ));
+                } else {
+                    tip_lines.push(format!(
+                        "Effective: f/{:.1} ({})",
+                        opt.effective_f_number,
+                        opt.effective_source.short_tag()
+                    ));
+                }
+                if let Some(airy_px) = opt.airy_disk_px {
+                    tip_lines.push(format!(
+                        "Airy disk: {:.1} \u{00B5}m ({airy_px:.1} px)",
+                        opt.airy_disk_um
+                    ));
+                } else {
+                    tip_lines.push(format!("Airy disk: {:.1} \u{00B5}m", opt.airy_disk_um));
+                }
                 if let Some(th) = opt.body_thresholds {
-                    let x0 = map_f(th.onset_n_eff).clamp(ticks_r.left() + 44.0, ticks_r.right() - 90.0);
-                    let x1 = map_f(th.slight_n_eff).clamp(x0 + 44.0, ticks_r.right() - 44.0);
+                    tip_lines.push(format!(
+                        "100% zones: Clear \u{2264} f/{:.1} \u{00B7} Softening f/{:.1}\u{2013}f/{:.1} \u{00B7} Soft > f/{:.1}",
+                        th.onset_n_eff, th.onset_n_eff, th.soft_n_eff, th.soft_n_eff
+                    ));
+                    let f_min = 0.25 * th.onset_n_eff;
+                    let f_max = 4.00 * th.onset_n_eff;
+                    if opt.effective_f_number < f_min {
+                        tip_lines.push(format!(
+                            "Note: wider than gauge scale (< f/{f_min:.1})"
+                        ));
+                    } else if opt.effective_f_number > f_max {
+                        tip_lines.push(format!(
+                            "Note: beyond gauge scale (> f/{f_max:.1})"
+                        ));
+                    }
+                }
+                tip_lines.push(format!(
+                    "4K output: {} \u{00B7} Phone/Web: {}",
+                    opt.sharpness_4k.label(),
+                    opt.sharpness_phone.label()
+                ));
+                let aperture_tooltip = tip_lines.join("\n");
+
+                // Row 2: Fixed Aperture Readout Row
+                let readout_row = ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            if opt.effective_source
+                                == optics::EffectiveApertureSource::NominalOnly
+                            {
+                                "Nominal Aperture"
+                            } else {
+                                "Effective Aperture"
+                            },
+                        )
+                        .font(egui::FontId::proportional(11.5))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !source_tag.is_empty() {
+                            ui.label(
+                                egui::RichText::new(source_tag.trim_start())
+                                    .font(ui::theme::font_mono(11.0))
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("f/{:.1}", opt.effective_f_number))
+                                .font(ui::theme::font_mono_medium(12.5))
+                                .color(aperture_color),
+                        );
+                    });
+                });
+                ui.interact(
+                    readout_row.response.rect,
+                    ui.make_persistent_id("optics_aperture_readout"),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(&aperture_tooltip);
+
+                // Rows 3 & 4: Open-Ended 3-Zone Log Gauge + Tick Row (only when body_thresholds is Some)
+                if let Some(th) = opt.body_thresholds {
+                    ui.add_space(4.0);
+                    let bar_w = ui.available_width().max(120.0);
+                    let (gauge_rect, gauge_resp) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, 18.0), egui::Sense::hover());
+                    let painter = ui.painter();
+                    let track_y = gauge_rect.center().y;
+                    let track_rect = egui::Rect::from_min_max(
+                        egui::pos2(gauge_rect.left(), track_y - 3.5),
+                        egui::pos2(gauge_rect.right(), track_y + 3.5),
+                    );
+                    painter.rect_filled(
+                        track_rect,
+                        egui::CornerRadius::same(4),
+                        ui::theme::SURFACE_HIGHEST,
+                    );
+
+                    let map_f = |f: f64| -> f32 {
+                        gauge_rect.left()
+                            + aperture_gauge_t(f, th.onset_n_eff) * gauge_rect.width()
+                    };
+                    let x_onset = map_f(th.onset_n_eff);
+                    let x_soft = map_f(th.soft_n_eff);
+                    let z_green = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 140);
+                    let z_amber = egui::Color32::from_rgba_unmultiplied(245, 158, 11, 140);
+                    let z_red = egui::Color32::from_rgba_unmultiplied(239, 68, 68, 140);
+
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(gauge_rect.left(), track_y - 3.5),
+                            egui::pos2(x_onset, track_y + 3.5),
+                        ),
+                        egui::CornerRadius {
+                            nw: 3,
+                            sw: 3,
+                            ne: 0,
+                            se: 0,
+                        },
+                        z_green,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x_onset, track_y - 3.5),
+                            egui::pos2(x_soft, track_y + 3.5),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        z_amber,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x_soft, track_y - 3.5),
+                            egui::pos2(gauge_rect.right(), track_y + 3.5),
+                        ),
+                        egui::CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: 3,
+                            se: 3,
+                        },
+                        z_red,
+                    );
+
+                    painter.line_segment(
+                        [
+                            egui::pos2(x_onset, track_y + 3.5),
+                            egui::pos2(x_onset, track_y + 6.5),
+                        ],
+                        egui::Stroke::new(1.0, ui::theme::PRIMARY),
+                    );
+                    painter.line_segment(
+                        [
+                            egui::pos2(x_soft, track_y + 3.5),
+                            egui::pos2(x_soft, track_y + 6.5),
+                        ],
+                        egui::Stroke::new(1.0, ui::theme::AMBER),
+                    );
+
+                    let dot_x = map_f(opt.effective_f_number)
+                        .clamp(track_rect.left() + 7.0, track_rect.right() - 7.0);
+                    painter.circle(
+                        egui::pos2(dot_x, track_y),
+                        6.0,
+                        aperture_color,
+                        egui::Stroke::new(2.0, ui::theme::SURFACE_LOWEST),
+                    );
+                    gauge_resp.on_hover_text(&aperture_tooltip);
+
+                    let (ticks_r, ticks_resp) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, 15.0), egui::Sense::hover());
                     ui.painter().text(
-                        egui::pos2(x0, ticks_r.center().y),
+                        egui::pos2(ticks_r.left(), ticks_r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "Clear",
+                        ui::theme::font_mono(10.0),
+                        ui::theme::OUTLINE,
+                    );
+                    ui.painter().text(
+                        egui::pos2(x_onset, ticks_r.center().y),
                         egui::Align2::CENTER_CENTER,
                         format!("f/{:.1}", th.onset_n_eff),
                         ui::theme::font_mono(10.0),
                         ui::theme::PRIMARY,
                     );
                     ui.painter().text(
-                        egui::pos2(x1, ticks_r.center().y),
+                        egui::pos2(x_soft, ticks_r.center().y),
                         egui::Align2::CENTER_CENTER,
-                        format!("f/{:.1}", th.slight_n_eff),
+                        format!("f/{:.1}", th.soft_n_eff),
                         ui::theme::font_mono(10.0),
                         ui::theme::AMBER,
                     );
+                    ui.painter().text(
+                        egui::pos2(ticks_r.right(), ticks_r.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        "Soft",
+                        ui::theme::font_mono(10.0),
+                        ui::theme::OUTLINE,
+                    );
+                    ticks_resp.on_hover_text(&aperture_tooltip);
                 }
-                ui.painter().text(
-                    egui::pos2(ticks_r.right(), ticks_r.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    max_lbl,
-                    ui::theme::font_mono(10.0),
-                    ui::theme::OUTLINE,
-                );
 
                 ui.add_space(8.0);
 
@@ -6684,9 +6783,9 @@ impl RawPickerApp {
                     ui.add_space((viewport_rect.height() * 0.35).max(20.0));
                     ui.heading("rawpicker - RAW Focus Culling");
                     ui.add_space(8.0);
-                    ui.weak("Open a folder of RAW (.NEF / .ARW) files or pass a path as CLI argument 1.");
+                    ui.weak("Open any RAW (.NEF / .ARW / .CR2 / .CR3 / .ORF) file to load its folder, or pass a path as CLI argument 1.");
                     ui.add_space(12.0);
-                    if ui.button("Open Folder...").clicked() {
+                    if ui.button("Open RAW File...").clicked() {
                         self.open_folder_dialog();
                     }
                 });
@@ -11530,6 +11629,22 @@ fn resolve_cli_arg(arg: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
     (None, Some(path))
 }
 
+fn folder_from_picked_file(picked: &Path) -> Option<PathBuf> {
+    picked
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+fn aperture_gauge_t(f_number: f64, onset_n_eff: f64) -> f32 {
+    let f_min = 0.25 * onset_n_eff;
+    let f_max = 4.00 * onset_n_eff;
+    if !f_number.is_finite() || !onset_n_eff.is_finite() || onset_n_eff <= 0.0 {
+        return 0.0;
+    }
+    ((f_number.clamp(f_min, f_max).ln() - f_min.ln()) / (f_max.ln() - f_min.ln())) as f32
+}
+
 fn main() {
     let arg1 = env::args_os().nth(1).map(PathBuf::from);
     let (initial_folder, initial_file) = resolve_cli_arg(arg1);
@@ -11688,5 +11803,40 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(vendor_af_primary_color(&afc_non_3d), nikon_red);
+    }
+
+    #[test]
+    fn aperture_gauge_t_maps_symmetric_body_window() {
+        for pitch_um in [3.31_f64, 4.35, 8.49] {
+            let th = optics::body_thresholds_100pct(pitch_um);
+            let t_min = aperture_gauge_t(0.25 * th.onset_n_eff, th.onset_n_eff);
+            let t_onset = aperture_gauge_t(th.onset_n_eff, th.onset_n_eff);
+            let t_soft = aperture_gauge_t(th.soft_n_eff, th.onset_n_eff);
+            let t_max = aperture_gauge_t(4.00 * th.onset_n_eff, th.onset_n_eff);
+
+            assert!((t_min - 0.0).abs() < 1e-6, "pitch={pitch_um}: t_min={t_min}");
+            assert!((t_onset - 0.5).abs() < 1e-6, "pitch={pitch_um}: t_onset={t_onset}");
+            assert!((t_soft - 0.75).abs() < 1e-6, "pitch={pitch_um}: t_soft={t_soft}");
+            assert!((t_max - 1.0).abs() < 1e-6, "pitch={pitch_um}: t_max={t_max}");
+
+            assert_eq!(aperture_gauge_t(0.10 * th.onset_n_eff, th.onset_n_eff), 0.0);
+            assert_eq!(aperture_gauge_t(8.00 * th.onset_n_eff, th.onset_n_eff), 1.0);
+        }
+
+        assert_eq!(aperture_gauge_t(f64::NAN, 8.0), 0.0);
+        assert_eq!(aperture_gauge_t(8.0, 0.0), 0.0);
+        assert_eq!(aperture_gauge_t(8.0, f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn folder_from_picked_file_returns_parent() {
+        let valid = Path::new("/photos/dive_2026/DSC_0001.NEF");
+        assert_eq!(
+            folder_from_picked_file(valid),
+            Some(PathBuf::from("/photos/dive_2026"))
+        );
+        assert_eq!(folder_from_picked_file(Path::new("DSC_0001.NEF")), None);
+        assert_eq!(folder_from_picked_file(Path::new("/")), None);
+        assert_eq!(folder_from_picked_file(Path::new("")), None);
     }
 }
