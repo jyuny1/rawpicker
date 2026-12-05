@@ -228,11 +228,11 @@ Cards use `bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`, `p: 12px`, `gap
      - **Diffraction-Only (Canon, no focus distance):** `f/2.8 .. f/32` 3-zone bar (`#4edea3/55` sharp, `#f59e0b/55` softening, `#ef4444/55` diffracted) + `No focus dist` caption.
      - **M4/3 Warning (Olympus OM-1):** `f/2.8 .. f/16` with emerald optimal band (`f/4.0–f/8.6`) + amber diffraction tail (`>f/8.6`) and amber glowing dot.
    - 3-column metric sub-tiles (`bg: #0c0e11`, `border: 1px #3c4a42/60`, `rounded: 8px`, `p: 8px`): `Focus Distance`, `Magnification`, `Depth of Field` (`—` when unavailable).
-4. **Conditional Card — Black Level Fix (-1 LSB) (Nikon Z8/Z9 only):**
+4. **Conditional Card — Black Level Fix (-1 LSB) (Nikon Z8/Z9, only when BL Fix is triggered):**
    - Amber-themed card (`border: #f59e0b/40`, `bg: rgba(245,158,11,0.06)`, `rounded: 8px`, `p: 12px`).
    - Header: `Black Level Fix (-1 LSB)` + `BL Fixed` amber pill.
-   - Detail row: `14,280 notched px corrected (+1 LSB)` + mono `ON`.
-   - Full-width amber button: `↓ Export Fixed NEF...`.
+   - Detail row: `Black level fix: applied (<N> px, thresholds [...])`.
+   - Full-width centered amber button: `↓ Export Fixed NEF` (no trailing ellipsis).
 5. **Card 2 — Focus Sharpness:**
    - Header: `Focus Sharpness` + level pill (`Sharp` / `Soft` / `OOF`).
    - Readout row: `20px` mono bold `{pct}%` + caption `AF-region score · Peak contrast`.
@@ -292,7 +292,7 @@ Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, S
   - Status pills: `RAW Ready` (`#4edea3`), `developing...` (amber spinner), `RAW fallback` (amber outline — showing embedded JPEG), `RAW unavailable` (`#fc7c78` outline).
   - Inline truncated error text: `DCP: <err>` (`#fc7c78`, max 26 chars + tooltip).
 - **Black Level Fix Card & Grid Indicators:**
-  - Inspector card states (Nikon Z8/Z9 lossless NEF writer): `Black level fix: off`, `pending`, `applied (<N> px, thresholds [...])` (amber `#f59e0b`), `not needed` (muted).
+  - Inspector card (Nikon Z8/Z9 lossless NEF writer): hidden when `off`, `pending`, or `not needed`; displayed only when BL fix is triggered (`applied (<N> px, thresholds [...])`, amber `#f59e0b`).
   - Grid thumbnail badges: amber `BL Issue` / teal `✓ BL Fixed` / violet `BL` pill (when applied without issue flag) with double-border highlight when selected.
 - **Tone Card — JPEG Mode Disabled State:**
   - When `JPEG` view is active, the 6-slider Tone card renders dimmed/disabled with the inline prompt `Switch to RAW [R] for live Tone adjustments`.
