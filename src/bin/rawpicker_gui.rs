@@ -5947,133 +5947,135 @@ impl RawPickerApp {
         let pw = 10.0 + pill_galley.size().x + 18.0 + 6.0;
         let ph = 22.0;
 
-        ui.horizontal(|ui| {
-            let max_name_w = (ui.available_width() - pw - 8.0).max(60.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(max_name_w, ph),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(filename)
-                                .font(ui::theme::font_inter_semibold(18.0))
-                                .color(ui::theme::ON_SURFACE),
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            ui.horizontal(|ui| {
+                let max_name_w = (ui.available_width() - pw - 8.0).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(max_name_w, ph),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(filename)
+                                    .font(ui::theme::font_inter_semibold(18.0))
+                                    .color(ui::theme::ON_SURFACE),
+                            )
+                            .truncate(),
                         )
-                        .truncate(),
-                    )
-                    .on_hover_text(&info_tip);
-                },
-            );
+                        .on_hover_text(&info_tip);
+                    },
+                );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (pr, presp) =
-                    ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
-                ui.painter().rect(
-                    pr,
-                    egui::CornerRadius::same(11),
-                    af_pill_bg,
-                    egui::Stroke::new(1.0, af_pill_border),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().galley(
-                    egui::pos2(pr.left() + 10.0, pr.center().y - pill_galley.size().y * 0.5),
-                    pill_galley,
-                    af_pill_fg,
-                );
-                let info_r = egui::Rect::from_center_size(
-                    egui::pos2(pr.right() - 12.0, pr.center().y),
-                    egui::vec2(12.0, 12.0),
-                );
-                ui::icons::paint_icon(
-                    ui.painter(),
-                    info_r,
-                    ui::icons::Icon::Info,
-                    ui::theme::OUTLINE,
-                );
-                presp.on_hover_text(&info_tip);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (pr, presp) =
+                        ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
+                    ui.painter().rect(
+                        pr,
+                        egui::CornerRadius::same(11),
+                        af_pill_bg,
+                        egui::Stroke::new(1.0, af_pill_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(pr.left() + 10.0, pr.center().y - pill_galley.size().y * 0.5),
+                        pill_galley,
+                        af_pill_fg,
+                    );
+                    let info_r = egui::Rect::from_center_size(
+                        egui::pos2(pr.right() - 12.0, pr.center().y),
+                        egui::vec2(12.0, 12.0),
+                    );
+                    ui::icons::paint_icon(
+                        ui.painter(),
+                        info_r,
+                        ui::icons::Icon::Info,
+                        ui::theme::OUTLINE,
+                    );
+                    presp.on_hover_text(&info_tip);
+                });
             });
-        });
 
-        // ── 2. EXIF Readout Lines (no card): two-line 11px mono EXIF + subtle divider ──
-        ui.add_space(4.0);
-        let cam_opt = photo
-            .exif
-            .camera_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let lens_opt = photo
-            .exif
-            .lens_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let fl_opt = photo
-            .exif
-            .focal_length_mm
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let format_fl = |fl: f64| -> String {
-            if (fl - fl.round()).abs() < 0.05 {
-                format!("{:.0}mm", fl.round())
-            } else {
-                format!("{fl:.1}mm")
+            // ── 2. EXIF Readout Lines (no card): two-line 11px mono EXIF + subtle divider ──
+            let cam_opt = photo
+                .exif
+                .camera_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let lens_opt = photo
+                .exif
+                .lens_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fl_opt = photo
+                .exif
+                .focal_length_mm
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let format_fl = |fl: f64| -> String {
+                if (fl - fl.round()).abs() < 0.05 {
+                    format!("{:.0}mm", fl.round())
+                } else {
+                    format!("{fl:.1}mm")
+                }
+            };
+
+            let mut line1_parts: Vec<String> = Vec::with_capacity(2);
+            if let Some(cam) = cam_opt {
+                line1_parts.push(cam.to_owned());
             }
-        };
+            if let Some(lens) = lens_opt {
+                line1_parts.push(lens.to_owned());
+            } else if let Some(fl) = fl_opt {
+                line1_parts.push(format_fl(fl));
+            }
+            let line1_text = if line1_parts.is_empty() {
+                "\u{2014}".to_owned()
+            } else {
+                line1_parts.join(" \u{B7} ")
+            };
 
-        let mut line1_parts: Vec<String> = Vec::with_capacity(2);
-        if let Some(cam) = cam_opt {
-            line1_parts.push(cam.to_owned());
-        }
-        if let Some(lens) = lens_opt {
-            line1_parts.push(lens.to_owned());
-        } else if let Some(fl) = fl_opt {
-            line1_parts.push(format_fl(fl));
-        }
-        let line1_text = if line1_parts.is_empty() {
-            "\u{2014}".to_owned()
-        } else {
-            line1_parts.join(" \u{B7} ")
-        };
+            let mut line1_tip_parts: Vec<String> = Vec::with_capacity(3);
+            if let Some(cam) = cam_opt {
+                line1_tip_parts.push(cam.to_owned());
+            }
+            if let Some(lens) = lens_opt {
+                line1_tip_parts.push(lens.to_owned());
+            }
+            if let Some(fl) = fl_opt {
+                line1_tip_parts.push(format_fl(fl));
+            }
+            let line1_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(line1_text)
+                        .font(ui::theme::font_mono(11.0))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                )
+                .truncate(),
+            );
+            if !line1_tip_parts.is_empty() {
+                line1_resp.on_hover_text(line1_tip_parts.join(" \u{B7} "));
+            }
 
-        let mut line1_tip_parts: Vec<String> = Vec::with_capacity(3);
-        if let Some(cam) = cam_opt {
-            line1_tip_parts.push(cam.to_owned());
-        }
-        if let Some(lens) = lens_opt {
-            line1_tip_parts.push(lens.to_owned());
-        }
-        if let Some(fl) = fl_opt {
-            line1_tip_parts.push(format_fl(fl));
-        }
-        let line1_resp = ui.add(
-            egui::Label::new(
-                egui::RichText::new(line1_text)
-                    .font(ui::theme::font_mono(11.0))
-                    .color(ui::theme::ON_SURFACE_VARIANT),
-            )
-            .truncate(),
-        );
-        if !line1_tip_parts.is_empty() {
-            line1_resp.on_hover_text(line1_tip_parts.join(" \u{B7} "));
-        }
-
-        ui.add_space(4.0);
-        let mut exif_parts: Vec<String> = Vec::new();
-        if let Some(pitch) = optics_report.as_ref().and_then(|o| o.pixel_pitch_um) {
-            exif_parts.push(format!("{pitch:.2} \u{00B5}m"));
-        }
-        let compact_exif = format_compact_exif_line(&photo.exif);
-        if !compact_exif.is_empty() {
-            exif_parts.push(compact_exif);
-        }
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(exif_parts.join(" \u{B7} "))
-                    .font(ui::theme::font_mono(11.0))
-                    .color(ui::theme::ON_SURFACE_VARIANT),
-            )
-            .truncate(),
-        );
+            let mut exif_parts: Vec<String> = Vec::new();
+            if let Some(pitch) = optics_report.as_ref().and_then(|o| o.pixel_pitch_um) {
+                exif_parts.push(format!("{pitch:.2} \u{00B5}m"));
+            }
+            let compact_exif = format_compact_exif_line(&photo.exif);
+            if !compact_exif.is_empty() {
+                exif_parts.push(compact_exif);
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(exif_parts.join(" \u{B7} "))
+                        .font(ui::theme::font_mono(11.0))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                )
+                .truncate(),
+            );
+        });
 
         let raw_state_badge = if self.display_source == DisplaySource::GpuRaw && photo.raw_preview.is_none() {
             if photo

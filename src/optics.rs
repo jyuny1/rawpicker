@@ -901,7 +901,7 @@ pub fn estimate_magnification_from_focus_distance_for_vendor(
         let u = d_mm / focal_length_mm - 2.0;
         let disc = u * u - 4.0;
         if disc > 0.0 {
-            let m = 0.5 * (u - disc.sqrt());
+            let m = 2.0 / (u + disc.sqrt());
             if m.is_finite() && m > 0.0 {
                 return Some(m);
             }
