@@ -5904,7 +5904,7 @@ impl RawPickerApp {
             }
         }
 
-        // ── 1. Identity Header (no card): 20px mono filename + right-aligned AF pill + info icon ──
+        // ── 1. Identity Header (no card): 18px Inter semibold filename + right-aligned AF pill + info icon ──
         let info_tip = tip_lines.join("\n");
         let af_pill_label = if photo.exif.focus_mode == FocusMode::Manual {
             "MF · Manual".to_owned()
@@ -5932,78 +5932,150 @@ impl RawPickerApp {
                     egui::Color32::from_rgba_premultiplied(6, 182, 212, 115),
                 ),
                 _ => (
-                    ui::theme::SURFACE_LOW,
+                    ui::theme::SURFACE_HIGH,
                     ui::theme::ON_SURFACE_VARIANT,
                     ui::theme::OUTLINE_VARIANT,
                 ),
             }
         };
 
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(truncate_label(filename, 18))
-                    .font(ui::theme::font_mono_medium(19.0))
-                    .color(ui::theme::ON_SURFACE),
-            )
-            .on_hover_text(&info_tip);
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let pill_galley = ui.painter().layout_no_wrap(
-                    truncate_label(&af_pill_label, 22),
-                    ui::theme::font_inter_medium(11.0),
-                    af_pill_fg,
-                );
-                let pw = 10.0 + pill_galley.size().x + 18.0 + 6.0;
-                let ph = 24.0;
-                let (pr, presp) =
-                    ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
-                ui.painter().rect(
-                    pr,
-                    egui::CornerRadius::same(12),
-                    af_pill_bg,
-                    egui::Stroke::new(1.0, af_pill_border),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().galley(
-                    egui::pos2(pr.left() + 10.0, pr.center().y - pill_galley.size().y * 0.5),
-                    pill_galley,
-                    af_pill_fg,
-                );
-                let info_r = egui::Rect::from_center_size(
-                    egui::pos2(pr.right() - 12.0, pr.center().y),
-                    egui::vec2(12.0, 12.0),
-                );
-                ui::icons::paint_icon(
-                    ui.painter(),
-                    info_r,
-                    ui::icons::Icon::Info,
-                    ui::theme::OUTLINE,
-                );
-                presp.on_hover_text(&info_tip);
-            });
-        });
-
-        // ── 2. Exposure Readout Row (no card): single-line 12px mono EXIF + subtle divider ──
-        ui.add_space(6.0);
-        let mut exif_parts: Vec<String> = Vec::new();
-        if let Some(ref model) = photo.exif.camera_model {
-            let trimmed = model.trim();
-            if !trimmed.is_empty() {
-                exif_parts.push(trimmed.to_owned());
-            }
-        }
-        if let Some(pitch) = optics_report.as_ref().and_then(|o| o.pixel_pitch_um) {
-            exif_parts.push(format!("{pitch:.2} \u{00B5}m"));
-        }
-        let compact_exif = format_compact_exif_line(&photo.exif);
-        if !compact_exif.is_empty() {
-            exif_parts.push(compact_exif);
-        }
-        ui.label(
-            egui::RichText::new(exif_parts.join(" \u{B7} "))
-                .font(ui::theme::font_mono(11.5))
-                .color(ui::theme::ON_SURFACE_VARIANT),
+        let pill_galley = ui.painter().layout_no_wrap(
+            truncate_label(&af_pill_label, 22),
+            ui::theme::font_inter_medium(11.0),
+            af_pill_fg,
         );
+        let pw = 10.0 + pill_galley.size().x + 18.0 + 6.0;
+        let ph = 22.0;
+
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            ui.horizontal(|ui| {
+                let max_name_w = (ui.available_width() - pw - 8.0).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(max_name_w, ph),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(filename)
+                                    .font(ui::theme::font_inter_semibold(18.0))
+                                    .color(ui::theme::ON_SURFACE),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&info_tip);
+                    },
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (pr, presp) =
+                        ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
+                    ui.painter().rect(
+                        pr,
+                        egui::CornerRadius::same(11),
+                        af_pill_bg,
+                        egui::Stroke::new(1.0, af_pill_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(pr.left() + 10.0, pr.center().y - pill_galley.size().y * 0.5),
+                        pill_galley,
+                        af_pill_fg,
+                    );
+                    let info_r = egui::Rect::from_center_size(
+                        egui::pos2(pr.right() - 12.0, pr.center().y),
+                        egui::vec2(12.0, 12.0),
+                    );
+                    ui::icons::paint_icon(
+                        ui.painter(),
+                        info_r,
+                        ui::icons::Icon::Info,
+                        ui::theme::OUTLINE,
+                    );
+                    presp.on_hover_text(&info_tip);
+                });
+            });
+
+            // ── 2. EXIF Readout Lines (no card): two-line 11px mono EXIF + subtle divider ──
+            let cam_opt = photo
+                .exif
+                .camera_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let lens_opt = photo
+                .exif
+                .lens_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fl_opt = photo
+                .exif
+                .focal_length_mm
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let format_fl = |fl: f64| -> String {
+                if (fl - fl.round()).abs() < 0.05 {
+                    format!("{:.0}mm", fl.round())
+                } else {
+                    format!("{fl:.1}mm")
+                }
+            };
+
+            let mut line1_parts: Vec<String> = Vec::with_capacity(2);
+            if let Some(cam) = cam_opt {
+                line1_parts.push(cam.to_owned());
+            }
+            if let Some(lens) = lens_opt {
+                line1_parts.push(lens.to_owned());
+            } else if let Some(fl) = fl_opt {
+                line1_parts.push(format_fl(fl));
+            }
+            let line1_text = if line1_parts.is_empty() {
+                "\u{2014}".to_owned()
+            } else {
+                line1_parts.join(" \u{B7} ")
+            };
+
+            let mut line1_tip_parts: Vec<String> = Vec::with_capacity(3);
+            if let Some(cam) = cam_opt {
+                line1_tip_parts.push(cam.to_owned());
+            }
+            if let Some(lens) = lens_opt {
+                line1_tip_parts.push(lens.to_owned());
+            }
+            if let Some(fl) = fl_opt {
+                line1_tip_parts.push(format_fl(fl));
+            }
+            let line1_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(line1_text)
+                        .font(ui::theme::font_mono(11.0))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                )
+                .truncate(),
+            );
+            if !line1_tip_parts.is_empty() {
+                line1_resp.on_hover_text(line1_tip_parts.join(" \u{B7} "));
+            }
+
+            let mut exif_parts: Vec<String> = Vec::new();
+            if let Some(pitch) = optics_report.as_ref().and_then(|o| o.pixel_pitch_um) {
+                exif_parts.push(format!("{pitch:.2} \u{00B5}m"));
+            }
+            let compact_exif = format_compact_exif_line(&photo.exif);
+            if !compact_exif.is_empty() {
+                exif_parts.push(compact_exif);
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(exif_parts.join(" \u{B7} "))
+                        .font(ui::theme::font_mono(11.0))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                )
+                .truncate(),
+            );
+        });
 
         let raw_state_badge = if self.display_source == DisplaySource::GpuRaw && photo.raw_preview.is_none() {
             if photo
@@ -6347,8 +6419,8 @@ impl RawPickerApp {
                 // 3-column metric sub-tiles (#0c0e11, 1px #3c4a42/60, rounded 8px)
                 let is_est_mag = opt.magnification_source
                     == Some(optics::MagnificationSource::EstimatedFromFocusDistance);
-                let est_prefix = if is_est_mag { "~" } else { "" };
                 let wet_active = self.wet_lens != optics::WetLensDiopter::None;
+                let approx_prefix = if wet_active || is_est_mag { "~" } else { "" };
                 let dist_col = if opt.focus_distance_m.is_some() {
                     ui::theme::ON_SURFACE
                 } else {
@@ -6369,7 +6441,7 @@ impl RawPickerApp {
                 } else {
                     None
                 };
-                let mag_opt = opt.magnification.filter(|&m| m > 1e-4);
+                let mag_opt = opt.effective_magnification.filter(|&m| m > 1e-4);
                 let mag_col = if mag_opt.is_some() {
                     if is_est_mag {
                         ui::theme::AMBER
@@ -6382,9 +6454,9 @@ impl RawPickerApp {
                 let mag_str = mag_opt
                     .map(|m| {
                         if m >= 1.0 {
-                            format!("{est_prefix}{m:.1}:1")
+                            format!("{approx_prefix}{m:.1}:1")
                         } else {
-                            format!("{est_prefix}1:{:.1}", 1.0 / m)
+                            format!("{approx_prefix}1:{:.1}", 1.0 / m)
                         }
                     })
                     .unwrap_or_else(|| "\u{2014}".to_owned());
@@ -6404,7 +6476,7 @@ impl RawPickerApp {
                         } else {
                             None
                         };
-                        (format!("{est_prefix}{d:.2} mm"), col, None, tip)
+                        (format!("{approx_prefix}{d:.2} mm"), col, None, tip)
                     } else if let Some(std_dof) = opt.standard_dof {
                         let s = match std_dof {
                             optics::StandardDofResult::FiniteMm(mm) => {
@@ -6425,19 +6497,23 @@ impl RawPickerApp {
                     } else {
                         ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT, None, None)
                     };
-                let mag_sub = if is_est_mag && mag_opt.is_some() {
+                let mag_sub = if wet_active && mag_opt.is_some() {
+                    Some(self.wet_lens.label())
+                } else if !wet_active && is_est_mag && mag_opt.is_some() {
                     Some("\u{00B1}10\u{2013}15% est.")
                 } else {
                     None
                 };
-                let est_tip = if is_est_mag && mag_opt.is_some() {
+                let mag_tip = if wet_active {
+                    Some("Effective magnification combines native magnification with (focal_length / 1000) \u{00D7} diopter")
+                } else if is_est_mag && mag_opt.is_some() {
                     Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)")
                 } else {
                     None
                 };
                 let tiles: [(&str, String, egui::Color32, Option<&str>, Option<&str>); 3] = [
                     ("Focus Dist.", dist_str, dist_col, dist_sub, None),
-                    ("Magnification", mag_str, mag_col, mag_sub, est_tip),
+                    ("Magnification", mag_str, mag_col, mag_sub, mag_tip),
                     ("Depth of Field", dof_str, dof_col, dof_sub, dof_tip),
                 ];
 
@@ -8486,19 +8562,15 @@ fn af_area_mode_pill(mode: AfAreaMode) -> Option<&'static str> {
 fn format_compact_exif_line(exif: &NikonExifSummary) -> String {
     let mut parts = Vec::with_capacity(3);
     if let Some(f) = exif.f_number {
-        if (f * 10.0).round() as i64 % 10 == 0 {
-            parts.push(format!("f/{:.0}", f));
-        } else {
-            parts.push(format!("f/{f:.1}"));
-        }
+        parts.push(format!("f/{f:.1}"));
     }
     if let Some((num, den)) = exif.exposure_time {
         if den > 0 {
             if num == 1 && den > 1 {
-                parts.push(format!("1/{den}"));
+                parts.push(format!("1/{den}s"));
             } else if num < den && num > 0 {
                 let recip = (den as f64 / num as f64).round() as u32;
-                parts.push(format!("1/{recip}"));
+                parts.push(format!("1/{recip}s"));
             } else {
                 let secs = num as f64 / den as f64;
                 parts.push(format!("{secs:.1}s"));

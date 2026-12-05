@@ -264,6 +264,7 @@ pub struct OpticsReport {
     pub effective_f_number: f64,
     pub effective_source: EffectiveApertureSource,
     pub magnification: Option<f64>,
+    pub effective_magnification: Option<f64>,
     pub magnification_source: Option<MagnificationSource>,
     pub is_infinity: bool,
     pub focus_distance_m: Option<f32>,
@@ -432,20 +433,31 @@ pub fn pixel_pitch_um(sensor_w_mm: f64, image_w_px: usize) -> Option<f64> {
     Some((sensor_w_mm * 1000.0) / image_w_px as f64)
 }
 
-/// Decodes Sony magnification `m` and infinity flag from `sony_focus_position2`.
+/// Decodes Sony magnification `m` and infinity flag from `sony_focus_position2`,
+/// dividing raw full-frame magnification by `crop_factor`.
 ///
 /// Returns `(magnification, is_infinity)`. Values outside `(0.0, 1.2]` are discarded.
-pub fn sony_magnification_from_focus_position2(fp: u8) -> (Option<f64>, bool) {
+pub fn sony_magnification_from_focus_position2_with_crop(
+    fp: u8,
+    crop_factor: f64,
+) -> (Option<f64>, bool) {
     if fp == 255 {
         return (None, true);
     }
-    if (1..255).contains(&fp) {
-        let m = 2.0_f64.powf(5.0 - f64::from(fp) / 16.0);
+    if (1..255).contains(&fp) && crop_factor.is_finite() && crop_factor > 0.0 {
+        let m = 2.0_f64.powf(5.0 - f64::from(fp) / 16.0) / crop_factor;
         if m.is_finite() && m > 0.0 && m <= 1.2 {
             return (Some(m), false);
         }
     }
     (None, false)
+}
+
+/// Decodes Sony magnification `m` and infinity flag from `sony_focus_position2` (full-frame).
+///
+/// Returns `(magnification, is_infinity)`. Values outside `(0.0, 1.2]` are discarded.
+pub fn sony_magnification_from_focus_position2(fp: u8) -> (Option<f64>, bool) {
+    sony_magnification_from_focus_position2_with_crop(fp, 1.0)
 }
 
 /// Resolves effective aperture `N_eff` and its source according to vendor precedence.
@@ -886,9 +898,13 @@ pub fn estimate_magnification_from_focus_distance_for_vendor(
     }
 
     if d_mm > 4.5 * focal_length_mm {
-        let m = focal_length_mm / (d_mm - focal_length_mm);
-        if m.is_finite() && m > 0.0 {
-            return Some(m);
+        let u = d_mm / focal_length_mm - 2.0;
+        let disc = u * u - 4.0;
+        if disc > 0.0 {
+            let m = 2.0 / (u + disc.sqrt());
+            if m.is_finite() && m > 0.0 {
+                return Some(m);
+            }
         }
     }
     None
@@ -896,10 +912,29 @@ pub fn estimate_magnification_from_focus_distance_for_vendor(
 
 /// Computes the complete optical and diffraction readout for a frame.
 pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
+    let sony_crop = match (input.focal_length_mm, input.focal_length_35mm) {
+        (Some(fl), Some(fl35))
+            if fl.is_finite() && fl > 0.0 && fl35.is_finite() && fl35 > 0.0 =>
+        {
+            let raw_crop = f64::from(fl35) / fl;
+            if (0.95..=1.05).contains(&raw_crop) {
+                1.0
+            } else if (0.9..=2.5).contains(&raw_crop) {
+                raw_crop
+            } else if is_apsc_model(input.model) {
+                1.5
+            } else {
+                1.0
+            }
+        }
+        _ if is_apsc_model(input.model) => 1.5,
+        _ => 1.0,
+    };
+
     let (mut magnification, sony_is_inf) = match input.vendor {
         Vendor::Sony => input
             .sony_focus_position2
-            .map(sony_magnification_from_focus_position2)
+            .map(|fp| sony_magnification_from_focus_position2_with_crop(fp, sony_crop))
             .unwrap_or((None, false)),
         _ => (None, false),
     };
@@ -1016,6 +1051,7 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         effective_f_number,
         effective_source,
         magnification,
+        effective_magnification: effective_mag,
         magnification_source,
         is_infinity: effective_is_infinity,
         focus_distance_m: display_focus_distance_m,
@@ -1330,7 +1366,58 @@ mod tests {
             EffectiveApertureSource::EstimatedFromMagnification
         );
         assert!((est.sensor_width_mm - 23.5).abs() < 0.01);
+        let expected_apsc_m = 2.0_f64.powf(5.0 - 109.0 / 16.0) / 1.5;
+        assert!((est.magnification.unwrap() - expected_apsc_m).abs() < 1e-6);
+        assert!((est.magnification.unwrap() - 0.190).abs() < 0.002);
         assert!((est.effective_f_number - 4.0 * (1.0 + est.magnification.unwrap())).abs() < 1e-6);
+
+        // Explicit fl=90, fl35=135 on APS-C ILCE-6700 yields the same 1.5x crop-scaled magnification
+        let est_explicit = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-6700"),
+            f_number: Some(4.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(135.0),
+            sony_focus_position2: Some(109),
+            focus_distance_m: None,
+            image_width_px: 6192,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
+            is_infinity: false,
+            sensor_pixel_pitch_um: None,
+            medium: Medium::Underwater,
+            wet_lens: WetLensDiopter::None,
+        })
+        .unwrap();
+        assert!((est_explicit.magnification.unwrap() - expected_apsc_m).abs() < 1e-6);
+
+        // Full-frame ILCE-7RM5 with fp=109 remains unscaled (~0.285)
+        let ff_7rm5 = analyze_optics(&OpticsInput {
+            vendor: Vendor::Sony,
+            model: Some("ILCE-7RM5"),
+            f_number: Some(4.0),
+            sony_f_number_2: Some(5.16),
+            focal_length_mm: Some(90.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: Some(109),
+            focus_distance_m: None,
+            image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
+            is_infinity: false,
+            sensor_pixel_pitch_um: None,
+            medium: Medium::Underwater,
+            wet_lens: WetLensDiopter::None,
+        })
+        .unwrap();
+        assert!((ff_7rm5.magnification.unwrap() - 0.285).abs() < 0.002);
 
         // Nikon D750 is FF while D7500 is APS-C
         assert!((infer_sensor_width_mm(None, None, Some("NIKON D750")) - 35.9).abs() < 0.01);
@@ -1683,10 +1770,14 @@ mod tests {
             estimate_magnification_from_focus_distance(0.20, 50.0, Some("Unknown 50mm")),
             None
         );
-        // Unlisted lens far beyond 4.5*f uses thin lens approximation
+        // Unlisted lens far beyond 4.5*f uses exact sensor-to-subject thin lens formula
         let m_far = estimate_magnification_from_focus_distance(1.0, 50.0, Some("Unknown 50mm"))
             .expect("far thin lens");
-        assert!((m_far - 50.0 / 950.0).abs() < 1e-6);
+        assert!((m_far - (18.0 - 320.0_f64.sqrt()) * 0.5).abs() < 1e-9);
+
+        let m_half = estimate_magnification_from_focus_distance(0.5, 100.0, Some("Unknown 100mm"))
+            .expect("0.5m 100mm thin lens");
+        assert!((m_half - (3.0 - 5.0_f64.sqrt()) * 0.5).abs() < 1e-9);
     }
 
     #[test]
@@ -1805,6 +1896,7 @@ mod tests {
         };
         let dry = analyze_optics(&base_input).expect("dry");
         let native_mag = dry.magnification.expect("native mag");
+        assert_eq!(dry.effective_magnification, dry.magnification);
         assert!(native_mag < MACRO_VERDICT_MIN_MAGNIFICATION);
         assert!(dry.shot_balanced_dof_mm.is_none());
         assert!(dry.standard_dof.is_some());
@@ -1816,6 +1908,7 @@ mod tests {
         let plus10 = analyze_optics(&plus10_input).expect("plus10");
         // Native magnification and effective aperture remain unchanged
         assert!((plus10.magnification.unwrap() - native_mag).abs() < 1e-9);
+        assert!((plus10.effective_magnification.unwrap() - (native_mag + 0.105 * 10.0)).abs() < 1e-9);
         assert!((plus10.effective_f_number - dry.effective_f_number).abs() < 1e-9);
         // Working distance becomes 1 / (10 + 1/1.0) = 1/11 ≈ 0.0909 m
         assert!((plus10.focus_distance_m.unwrap() - (1.0 / 11.0) as f32).abs() < 1e-4);
@@ -1832,6 +1925,7 @@ mod tests {
         let plus20 = analyze_optics(&plus20_inf).expect("plus20");
         assert!(!plus20.is_infinity);
         assert_eq!(plus20.magnification, None);
+        assert!((plus20.effective_magnification.unwrap() - (0.105 * 20.0)).abs() < 1e-9);
         assert!((plus20.effective_f_number - 11.0).abs() < 1e-9);
         assert!((plus20.focus_distance_m.unwrap() - 0.05).abs() < 1e-4);
         assert!(plus20.shot_balanced_dof_mm.is_some());
