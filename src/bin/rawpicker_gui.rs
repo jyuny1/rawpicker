@@ -6560,7 +6560,7 @@ impl RawPickerApp {
             });
         }
 
-        // ── 4. Conditional Card — Black Level Fix (-1 LSB) (Nikon Z8/Z9 only) ──
+        // ── 4. Conditional Card — Black Level Fix (-1 LSB) (Nikon Z8/Z9, only when triggered) ──
         let mut export_clicked = false;
         let export_src_path = photo.path.clone();
         let export_black_level = photo
@@ -6568,8 +6568,16 @@ impl RawPickerApp {
             .as_ref()
             .map(|a| a.black_level)
             .unwrap_or(black_level_fix::BLACK_LEVEL_DEFAULT);
+        let show_bl_fix_card = should_show_bl_fix_card(
+            photo_caps.lossless_nef_writer,
+            self.black_level_fix_enabled,
+            photo
+                .analysis
+                .as_ref()
+                .and_then(|a| a.black_level_fix.as_ref()),
+        );
 
-        if photo_caps.lossless_nef_writer {
+        if show_bl_fix_card {
             ui.add_space(12.0);
             ui::widgets::studio_amber_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -6582,11 +6590,7 @@ impl RawPickerApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         draw_pill(
                             ui,
-                            if self.black_level_fix_enabled {
-                                "BL Fixed"
-                            } else {
-                                "OFF"
-                            },
+                            "BL Fixed",
                             ui::theme::AMBER_DARK_BG,
                             ui::theme::AMBER,
                         );
@@ -6596,23 +6600,11 @@ impl RawPickerApp {
 
                 if let Some(ref metrics) = photo.analysis {
                     render_black_level_fix_status(ui, metrics);
-                } else if !self.black_level_fix_enabled {
-                    ui.colored_label(ui::theme::OUTLINE, "Black level fix: off");
-                } else {
-                    ui.colored_label(ui::theme::OUTLINE, "Black level fix: pending");
                 }
 
                 ui.add_space(8.0);
-                let btn = egui::Button::new(
-                    egui::RichText::new("\u{2193} Export Fixed NEF...")
-                        .font(ui::theme::font_inter_semibold(12.0))
-                        .color(ui::theme::AMBER_DARK_BG),
-                )
-                .fill(ui::theme::AMBER)
-                .stroke(egui::Stroke::new(1.0, ui::theme::AMBER))
-                .corner_radius(egui::CornerRadius::same(6))
-                .min_size(egui::vec2(ui.available_width(), 30.0));
-                export_clicked = ui.add_enabled(!self.export_in_progress, btn).clicked();
+                export_clicked =
+                    render_export_fixed_nef_button(ui, !self.export_in_progress).clicked();
 
                 if let Some(ref status) = self.export_status {
                     ui.add_space(4.0);
@@ -7569,6 +7561,38 @@ fn render_focus_sharpness_card(ui: &mut egui::Ui, m: &AnalysisMetrics) {
             }
         });
     }
+}
+
+const EXPORT_FIXED_NEF_BUTTON_LABEL: &str = "\u{2193} Export Fixed NEF";
+
+fn should_show_bl_fix_card(
+    lossless_nef_writer: bool,
+    black_level_fix_enabled: bool,
+    black_level_fix: Option<&BlackLevelFixResult>,
+) -> bool {
+    lossless_nef_writer
+        && black_level_fix_enabled
+        && black_level_fix.is_some_and(|bl| bl.applied)
+}
+
+fn render_export_fixed_nef_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let btn_width = ui.available_width();
+    ui.with_layout(
+        egui::Layout::top_down_justified(egui::Align::Center),
+        |ui| {
+            let btn = egui::Button::new(
+                egui::RichText::new(EXPORT_FIXED_NEF_BUTTON_LABEL)
+                    .font(ui::theme::font_inter_semibold(12.0))
+                    .color(ui::theme::AMBER_DARK_BG),
+            )
+            .fill(ui::theme::AMBER)
+            .stroke(egui::Stroke::new(1.0_f32, ui::theme::AMBER))
+            .corner_radius(egui::CornerRadius::same(6))
+            .min_size(egui::vec2(btn_width, 30.0));
+            ui.add_enabled(enabled, btn)
+        },
+    )
+    .inner
 }
 
 fn render_black_level_fix_status(ui: &mut egui::Ui, m: &AnalysisMetrics) {
@@ -11835,5 +11859,74 @@ fn main() {
     ) {
         eprintln!("Failed to launch rawpicker_gui: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bl_fix_card_shows_only_when_bl_fix_triggered() {
+        let applied = BlackLevelFixResult {
+            applied: true,
+            pixels_fixed: 42,
+            ..Default::default()
+        };
+        let not_needed = BlackLevelFixResult {
+            applied: false,
+            pixels_fixed: 0,
+            ..Default::default()
+        };
+
+        assert!(should_show_bl_fix_card(true, true, Some(&applied)));
+        assert!(!should_show_bl_fix_card(true, true, Some(&not_needed)));
+        assert!(!should_show_bl_fix_card(true, true, None));
+        assert!(!should_show_bl_fix_card(true, false, Some(&applied)));
+        assert!(!should_show_bl_fix_card(false, true, Some(&applied)));
+    }
+
+    #[test]
+    fn export_fixed_nef_button_is_centered_and_has_no_ellipsis() {
+        assert_eq!(EXPORT_FIXED_NEF_BUTTON_LABEL, "\u{2193} Export Fixed NEF");
+        assert!(!EXPORT_FIXED_NEF_BUTTON_LABEL.contains("..."));
+        assert!(!EXPORT_FIXED_NEF_BUTTON_LABEL.contains('\u{2026}'));
+
+        let ctx = egui::Context::default();
+        ui::theme::apply_obsidian_theme(&ctx);
+        let mut btn_rect = egui::Rect::NOTHING;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(300.0);
+                ui::widgets::studio_amber_card_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    btn_rect = render_export_fixed_nef_button(ui, true).rect;
+                });
+            });
+        });
+
+        let mut text_rect = None;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text_shape) = &clipped.shape {
+                if text_shape.galley.text() == EXPORT_FIXED_NEF_BUTTON_LABEL {
+                    text_rect = Some(egui::Rect::from_min_size(
+                        text_shape.pos,
+                        text_shape.galley.size(),
+                    ));
+                }
+            }
+        }
+
+        let text_rect = text_rect.expect("Export Fixed NEF text shape should be painted");
+        let dx = (text_rect.center().x - btn_rect.center().x).abs();
+        let dy = (text_rect.center().y - btn_rect.center().y).abs();
+        assert!(
+            dx <= 1.5,
+            "expected button label to be horizontally centered (dx={dx:.2}, text={text_rect:?}, btn={btn_rect:?})"
+        );
+        assert!(
+            dy <= 1.5,
+            "expected button label to be vertically centered (dy={dy:.2}, text={text_rect:?}, btn={btn_rect:?})"
+        );
     }
 }
