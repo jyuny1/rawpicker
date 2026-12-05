@@ -11,7 +11,6 @@ pub enum Icon {
     Single,
     Download,
     MoreHoriz,
-    Sparkle,
     Sort,
     Focus,
     Heatmap,
@@ -98,22 +97,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(pos2(c.x - dx, c.y), r, color);
             painter.circle_filled(c, r, color);
             painter.circle_filled(pos2(c.x + dx, c.y), r, color);
-        }
-        Icon::Sparkle => {
-            let r = s * 0.34;
-            let ir = s * 0.11;
-            let pts = vec![
-                pos2(c.x, c.y - r),
-                pos2(c.x + ir, c.y - ir),
-                pos2(c.x + r, c.y),
-                pos2(c.x + ir, c.y + ir),
-                pos2(c.x, c.y + r),
-                pos2(c.x - ir, c.y + ir),
-                pos2(c.x - r, c.y),
-                pos2(c.x - ir, c.y - ir),
-                pos2(c.x, c.y - r),
-            ];
-            painter.add(egui::Shape::line(pts, stroke));
         }
         Icon::Sort => {
             let x0 = c.x - s * 0.30;

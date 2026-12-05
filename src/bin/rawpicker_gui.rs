@@ -79,7 +79,7 @@ enum ViewMode {
     Grid,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DisplaySource {
     EmbeddedJpeg,
     GpuRaw,
@@ -340,7 +340,7 @@ fn tone_from_bits(b: [u32; 5]) -> ToneAdjustments {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExactScaleKey {
     path: PathBuf,
     display_source: DisplaySource,
@@ -6561,6 +6561,7 @@ impl RawPickerApp {
         let prev_edit = self.tone_input_edit.clone();
         let mut next_edit = self.tone_input_edit.clone();
         let mut commit_input: Option<(ToneInputField, String, String)> = None;
+        let mut slider_changed_field: Option<ToneInputField> = None;
 
         ui::widgets::studio_card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -6634,10 +6635,12 @@ impl RawPickerApp {
                                     next_wb_override = None;
                                     tone_changed = true;
                                 }
+                                slider_changed_field = Some(ToneInputField::Temp);
                                 next_edit = None;
                             } else if sresp.changed() {
                                 next_wb_override = Some(temp_val);
                                 tone_changed = true;
+                                slider_changed_field = Some(ToneInputField::Temp);
                                 next_edit = None;
                             }
                         }
@@ -6696,6 +6699,7 @@ impl RawPickerApp {
                             .changed()
                             {
                                 tone_changed = true;
+                                slider_changed_field = Some(field);
                                 next_edit = None;
                             }
                         });
@@ -6793,7 +6797,7 @@ impl RawPickerApp {
             next_wb_override = None;
             tone_changed = true;
         } else if let Some((field, buf, initial)) = commit_input {
-            if buf.trim() != initial.trim() {
+            if slider_changed_field != Some(field) && buf.trim() != initial.trim() {
                 if let Some(parsed) = parse_tone_input(field, &buf) {
                     match field {
                         ToneInputField::Temp => {
@@ -8875,7 +8879,7 @@ fn draw_grid_card(
         egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT_SUBTLE),
     );
 
-    // Top-left pills: Triage badge + BL status + MF / CLIP / LOW SNR
+    // Top-left pills: Triage badge + BL status + MF
     let mut px = img_box.left() + 8.0;
     let py = img_box.top() + 8.0;
     match mark {
@@ -11143,6 +11147,41 @@ fn build_color_image_from_rgba(
     }
 }
 
+fn flat_matrix_to_3x3(flat: &[f32]) -> Option<[[f32; 3]; 3]> {
+    if flat.len() < 9 || !flat[..9].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some([
+        [flat[0], flat[1], flat[2]],
+        [flat[3], flat[4], flat[5]],
+        [flat[6], flat[7], flat[8]],
+    ])
+}
+
+fn extract_xyz_to_cam(raw: &rawler::RawImage) -> [[f32; 3]; 3] {
+    use rawler::imgop::xyz::Illuminant;
+    if let Some((_, mat)) = raw.color_matrix_find_first([
+        Illuminant::D65,
+        Illuminant::D55,
+        Illuminant::D50,
+        Illuminant::Daylight,
+        Illuminant::FineWeather,
+        Illuminant::A,
+    ]) {
+        if let Some(m) = flat_matrix_to_3x3(&mat) {
+            return m;
+        }
+    }
+    if let Some(m) = raw
+        .color_matrix
+        .values()
+        .find_map(|mat| flat_matrix_to_3x3(mat))
+    {
+        return m;
+    }
+    [raw.xyz_to_cam[0], raw.xyz_to_cam[1], raw.xyz_to_cam[2]]
+}
+
 fn upload_path_to_gpu_for_develop(
     path: &Path,
     engine: &mut FocusGpuEngine,
@@ -11157,7 +11196,7 @@ fn upload_path_to_gpu_for_develop(
         .raw_image(&rawfile, &RawDecodeParams::default(), false)
         .map_err(|e| format!("RAW decode failed: {e}"))?;
     let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
-    let xyz_to_cam = [raw.xyz_to_cam[0], raw.xyz_to_cam[1], raw.xyz_to_cam[2]];
+    let xyz_to_cam = extract_xyz_to_cam(&raw);
     let wb_coeffs = raw.wb_coeffs;
     let width = raw.width;
     let height = raw.height;
@@ -11280,7 +11319,7 @@ fn decode_raw_for_analysis(
         .map_err(|e| format!("RAW decode failed: {e}"))?;
 
     let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
-    let xyz_to_cam = [raw.xyz_to_cam[0], raw.xyz_to_cam[1], raw.xyz_to_cam[2]];
+    let xyz_to_cam = extract_xyz_to_cam(&raw);
     let wb_coeffs = raw.wb_coeffs;
     let width = raw.width;
     let height = raw.height;
@@ -12134,5 +12173,39 @@ mod tests {
         };
         assert_ne!(base, k5500);
         assert_ne!(k5500, k6500);
+    }
+
+    #[test]
+    fn flat_matrix_to_3x3_reshapes_and_rejects_invalid() {
+        let flat = [
+            0.8691f32, -0.2738, -0.0725, -0.4535, 1.2421, 0.2367, -0.0882, 0.1725, 0.6540,
+        ];
+        assert_eq!(
+            flat_matrix_to_3x3(&flat),
+            Some([
+                [0.8691, -0.2738, -0.0725],
+                [-0.4535, 1.2421, 0.2367],
+                [-0.0882, 0.1725, 0.6540],
+            ])
+        );
+
+        // 4-channel (12-element) matrix takes first 9 row-major entries cleanly
+        let flat12 = [
+            1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ];
+        assert_eq!(
+            flat_matrix_to_3x3(&flat12),
+            Some([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
+        );
+
+        // Reject short slices and non-finite entries
+        assert_eq!(flat_matrix_to_3x3(&flat[..8]), None);
+        assert_eq!(flat_matrix_to_3x3(&[]), None);
+        let mut with_nan = flat;
+        with_nan[4] = f32::NAN;
+        assert_eq!(flat_matrix_to_3x3(&with_nan), None);
+        let mut with_inf = flat;
+        with_inf[8] = f32::INFINITY;
+        assert_eq!(flat_matrix_to_3x3(&with_inf), None);
     }
 }

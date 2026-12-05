@@ -45,8 +45,6 @@ pub const OLYMPUS_CYAN: Color32 = Color32::from_rgb(6, 182, 212); // #06b6d4
 
 // ── 6-Tier Focus Sharpness & Heatmap Spectrum (Section C / D) ────────────────
 pub const SHARP_PEAK: Color32 = Color32::from_rgb(56, 189, 248); // #38bdf8 · Sky Blue
-pub const SHARP_PEAK_TINT_BG: Color32 = Color32::from_rgba_premultiplied(8, 28, 37, 38);
-pub const SHARP_PEAK_TINT_BORDER: Color32 = Color32::from_rgba_premultiplied(22, 76, 99, 102);
 pub const SHARP_OPTIMAL: Color32 = Color32::from_rgb(163, 230, 53); // #a3e635 · Lime
 pub const SHARP_ACCEPTABLE: Color32 = Color32::from_rgb(250, 204, 21); // #facc15 · Yellow
 pub const SHARP_SOFT: Color32 = Color32::from_rgb(251, 146, 60); // #fb923c · Light Orange
