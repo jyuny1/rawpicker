@@ -44,6 +44,7 @@ pub enum AfAreaMode {
     AutoArea,
     Tracking3D,
     Sony(&'static str),
+    Canon(&'static str),
     Unknown(u8),
 }
 
@@ -87,6 +88,7 @@ impl AfAreaMode {
             Self::AutoArea => Some("Auto-area AF"),
             Self::Tracking3D => Some("3D-tracking"),
             Self::Sony(s) => Some(*s),
+            Self::Canon(s) => Some(*s),
             Self::Unknown(_) => Some("Unknown"),
             Self::DynamicPoints(_)
             | Self::DynamicPoints3D(_)

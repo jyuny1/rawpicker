@@ -48,6 +48,7 @@ pub enum EffectiveApertureSource {
     NikonExif,
     SonyFNumber2,
     EstimatedFromMagnification,
+    EstimatedFromBellowsRatio,
     NominalOnly,
 }
 
@@ -56,7 +57,7 @@ impl EffectiveApertureSource {
     pub fn short_tag(self) -> &'static str {
         match self {
             Self::NikonExif | Self::SonyFNumber2 => "cam",
-            Self::EstimatedFromMagnification => "est",
+            Self::EstimatedFromMagnification | Self::EstimatedFromBellowsRatio => "est",
             Self::NominalOnly => "nom",
         }
     }
@@ -100,10 +101,17 @@ pub struct DofTierRecommendation {
     pub stop_delta_from_shot: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MagnificationSource {
+    SonyFocusPosition2,
+    EstimatedFromFocusDistance,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct OpticsInput<'a> {
     pub vendor: Vendor,
     pub model: Option<&'a str>,
+    pub lens_model: Option<&'a str>,
     pub f_number: Option<f64>,
     pub sony_f_number_2: Option<f32>,
     pub focal_length_mm: Option<f64>,
@@ -111,6 +119,10 @@ pub struct OpticsInput<'a> {
     pub sony_focus_position2: Option<u8>,
     pub focus_distance_m: Option<f32>,
     pub image_width_px: usize,
+    pub image_height_px: Option<usize>,
+    pub focal_plane_diagonal_mm: Option<f32>,
+    pub focal_plane_x_res_ppmm: Option<f64>,
+    pub olympus_effective_aperture_ratio: Option<f64>,
     pub medium: Medium,
 }
 
@@ -201,6 +213,7 @@ pub struct OpticsReport {
     pub effective_f_number: f64,
     pub effective_source: EffectiveApertureSource,
     pub magnification: Option<f64>,
+    pub magnification_source: Option<MagnificationSource>,
     pub is_infinity: bool,
     pub focus_distance_m: Option<f32>,
     pub sensor_width_mm: f64,
@@ -235,6 +248,49 @@ fn is_apsc_model(model: Option<&str>) -> bool {
     upper.contains("D70") && !upper.contains("D700")
 }
 
+fn is_canon_apsc_model(model: Option<&str>) -> bool {
+    let Some(raw) = model else {
+        return false;
+    };
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    const PATTERNS: &[&str] = &[
+        "EOS R7", "EOS R10", "EOS R50", "EOS R100", "EOS M", "EOS 90D", "EOS 80D", "EOS 70D",
+        "EOS 77D", "EOS 7D", "REBEL", "KISS", "100D", "200D", "250D", "750D", "800D", "850D",
+    ];
+    PATTERNS.iter().any(|p| upper.contains(p))
+}
+
+fn is_canon_ff_model(model: Option<&str>) -> bool {
+    let Some(raw) = model else {
+        return false;
+    };
+    let upper = raw.trim().to_ascii_uppercase();
+    const PATTERNS: &[&str] = &[
+        "5D", "6D", "1D X", "1DX", "1DS", "EOS R1", "EOS R3", "EOS R5", "EOS R6", "EOS R8",
+        "EOS RP", "EOS R",
+    ];
+    !is_canon_apsc_model(model) && PATTERNS.iter().any(|p| upper.contains(p))
+}
+
+fn is_m43_model(vendor: Vendor, model: Option<&str>) -> bool {
+    if vendor == Vendor::Olympus {
+        return true;
+    }
+    let Some(raw) = model else {
+        return false;
+    };
+    let upper = raw.trim().to_ascii_uppercase();
+    upper.contains("OM-1")
+        || upper.contains("OM-5")
+        || upper.contains("E-M1")
+        || upper.contains("E-M5")
+        || upper.contains("GH")
+        || upper.contains("G9")
+}
+
 /// Infers sensor width in mm from `(focal_length_mm, focal_length_35mm)` crop ratio when
 /// valid in `[0.9, 2.5]`, falling back to known APS-C (`23.5 mm`) vs full-frame (`35.9 mm`).
 pub fn infer_sensor_width_mm(
@@ -242,6 +298,41 @@ pub fn infer_sensor_width_mm(
     fl35_mm: Option<f32>,
     model: Option<&str>,
 ) -> f64 {
+    infer_sensor_width_mm_ex(
+        Vendor::Other,
+        fl_mm,
+        fl35_mm,
+        model,
+        None,
+        0,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn infer_sensor_width_mm_ex(
+    vendor: Vendor,
+    fl_mm: Option<f32>,
+    fl35_mm: Option<f32>,
+    model: Option<&str>,
+    focal_plane_diagonal_mm: Option<f32>,
+    image_w_px: usize,
+    image_h_px: Option<usize>,
+    focal_plane_x_res_ppmm: Option<f64>,
+) -> f64 {
+    // 1. Exact FocalPlaneDiagonal + aspect ratio (e.g. Olympus OM-1 = 21.6 mm -> 17.28 mm width)
+    if let (Some(diag), Some(h_px)) = (focal_plane_diagonal_mm, image_h_px) {
+        if diag.is_finite() && diag > 4.0 && image_w_px > 0 && h_px > 0 {
+            let w = image_w_px as f64;
+            let h = h_px as f64;
+            let sensor_w = f64::from(diag) * w / w.hypot(h);
+            if sensor_w.is_finite() && (8.0..=60.0).contains(&sensor_w) {
+                return sensor_w;
+            }
+        }
+    }
+    // 2. EXIF 35mm equivalent crop ratio
     if let (Some(fl), Some(fl35)) = (fl_mm, fl35_mm) {
         if fl > 0.0 && fl35 > 0.0 && fl.is_finite() && fl35.is_finite() {
             let crop = f64::from(fl35) / f64::from(fl);
@@ -250,11 +341,32 @@ pub fn infer_sensor_width_mm(
             }
         }
     }
-    if is_apsc_model(model) {
-        23.5
-    } else {
-        35.9
+    // 3. Known vendor / model sensor format table
+    if is_m43_model(vendor, model) {
+        return 17.3;
     }
+    if vendor == Vendor::Canon || is_canon_apsc_model(model) || is_canon_ff_model(model) {
+        if is_canon_apsc_model(model) {
+            return 22.3;
+        }
+        if is_canon_ff_model(model) {
+            return 36.0;
+        }
+    }
+    if is_apsc_model(model) {
+        return 23.5;
+    }
+    // 4. FocalPlaneXResolution fallback when no model/crop match exists
+    if let Some(ppmm) = focal_plane_x_res_ppmm {
+        if ppmm.is_finite() && ppmm > 10.0 && image_w_px > 0 {
+            let sensor_w = image_w_px as f64 / ppmm;
+            if (10.0..=55.0).contains(&sensor_w) {
+                return sensor_w;
+            }
+        }
+    }
+    // 5. Default full-frame width
+    35.9
 }
 
 /// Computes sensor pixel pitch in micrometers (`um`).
@@ -288,11 +400,22 @@ pub fn resolve_effective_aperture(
     sony_f_number_2: Option<f32>,
     magnification: Option<f64>,
 ) -> Option<(f64, EffectiveApertureSource)> {
+    resolve_effective_aperture_ex(vendor, f_number, sony_f_number_2, magnification, None)
+}
+
+pub fn resolve_effective_aperture_ex(
+    vendor: Vendor,
+    f_number: Option<f64>,
+    sony_f_number_2: Option<f32>,
+    magnification: Option<f64>,
+    olympus_bellows_ratio: Option<f64>,
+) -> Option<(f64, EffectiveApertureSource)> {
     let valid_f = f_number.filter(|v| v.is_finite() && *v > 0.0);
     let valid_sony_f2 = sony_f_number_2
         .map(f64::from)
         .filter(|v| v.is_finite() && *v > 0.0);
     let valid_m = magnification.filter(|m| m.is_finite() && *m > 0.0 && *m <= 1.2);
+    let valid_ratio = olympus_bellows_ratio.filter(|r| r.is_finite() && *r > 1.01 && *r <= 4.0);
 
     match vendor {
         Vendor::Nikon => valid_f.map(|f| (f, EffectiveApertureSource::NikonExif)),
@@ -305,7 +428,14 @@ pub fn resolve_effective_aperture(
                 valid_f.map(|f| (f, EffectiveApertureSource::NominalOnly))
             }
         }
-        Vendor::Other => {
+        Vendor::Olympus => {
+            if let (Some(f), Some(ratio)) = (valid_f, valid_ratio) {
+                Some((f * ratio, EffectiveApertureSource::EstimatedFromBellowsRatio))
+            } else {
+                valid_f.map(|f| (f, EffectiveApertureSource::NominalOnly))
+            }
+        }
+        Vendor::Canon | Vendor::Other => {
             if let (Some(f), Some(m)) = (valid_f, valid_m) {
                 Some((f * (1.0 + m), EffectiveApertureSource::EstimatedFromMagnification))
             } else {
@@ -484,27 +614,195 @@ pub fn compute_aperture_verdict(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MacroLensSpec {
+    keywords: &'static [&'static str],
+    focal_mm: Option<f64>,
+    mod_mm: f64,
+    max_mag: f64,
+}
+
+const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
+    MacroLensSpec {
+        keywords: &["Z MC 50"],
+        focal_mm: Some(50.0),
+        mod_mm: 160.0,
+        max_mag: 1.0,
+    },
+    MacroLensSpec {
+        keywords: &["Z MC 105"],
+        focal_mm: Some(105.0),
+        mod_mm: 290.0,
+        max_mag: 1.0,
+    },
+    MacroLensSpec {
+        keywords: &["MICRO-NIKKOR 105", "105MM F/2.8G", "105MM F2.8"],
+        focal_mm: Some(105.0),
+        mod_mm: 314.0,
+        max_mag: 1.0,
+    },
+    MacroLensSpec {
+        keywords: &["MICRO", "60MM"],
+        focal_mm: Some(60.0),
+        mod_mm: 185.0,
+        max_mag: 1.0,
+    },
+    MacroLensSpec {
+        keywords: &["90MM F3.5", "OM 90MM"],
+        focal_mm: Some(90.0),
+        mod_mm: 224.0,
+        max_mag: 2.0,
+    },
+    MacroLensSpec {
+        keywords: &["60MM F2.8"],
+        focal_mm: Some(60.0),
+        mod_mm: 190.0,
+        max_mag: 1.0,
+    },
+    MacroLensSpec {
+        keywords: &["30MM F3.5"],
+        focal_mm: Some(30.0),
+        mod_mm: 95.0,
+        max_mag: 1.25,
+    },
+    MacroLensSpec {
+        keywords: &["RF100MM", "RF 100MM"],
+        focal_mm: Some(100.0),
+        mod_mm: 260.0,
+        max_mag: 1.4,
+    },
+    MacroLensSpec {
+        keywords: &["EF100MM", "EF 100MM"],
+        focal_mm: Some(100.0),
+        mod_mm: 300.0,
+        max_mag: 1.0,
+    },
+    MacroLensSpec {
+        keywords: &["FE 90MM"],
+        focal_mm: Some(90.0),
+        mod_mm: 280.0,
+        max_mag: 1.0,
+    },
+    MacroLensSpec {
+        keywords: &["FE 50MM F2.8 MACRO"],
+        focal_mm: Some(50.0),
+        mod_mm: 160.0,
+        max_mag: 1.0,
+    },
+];
+
+fn lookup_macro_lens_spec(
+    lens_model: Option<&str>,
+    focal_length_mm: Option<f64>,
+) -> Option<MacroLensSpec> {
+    let raw = lens_model?;
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    MACRO_LENS_SPECS.iter().copied().find(|spec| {
+        let kw_match = spec.keywords.iter().all(|kw| upper.contains(kw));
+        let fl_match = spec
+            .focal_mm
+            .zip(focal_length_mm)
+            .is_none_or(|(sf, ef)| (sf - ef).abs() <= 5.0);
+        kw_match && fl_match
+    })
+}
+
+/// Estimates optical magnification `m` from `FocusDistance` using a linear focus-breathing
+/// model parameterized by known macro lens `(MOD, max_mag)` specs (`±10–15%` uncertainty).
+pub fn estimate_magnification_from_focus_distance(
+    focus_distance_m: f32,
+    focal_length_mm: f64,
+    lens_model: Option<&str>,
+) -> Option<f64> {
+    let d_mm = f64::from(focus_distance_m) * 1000.0;
+    if !d_mm.is_finite() || d_mm <= 0.0 || !focal_length_mm.is_finite() || focal_length_mm <= 0.0 {
+        return None;
+    }
+    if let Some(spec) = lookup_macro_lens_spec(lens_model, Some(focal_length_mm)) {
+        if d_mm < spec.mod_mm * 0.5 {
+            return None;
+        }
+        if d_mm <= spec.mod_mm * 1.005 {
+            return Some(spec.max_mag);
+        }
+        let f_min =
+            (spec.mod_mm / (2.0 + spec.max_mag + 1.0 / spec.max_mag)).min(focal_length_mm);
+        let dist_for_m = |m: f64| -> f64 {
+            let f_eff = focal_length_mm - (focal_length_mm - f_min) * (m / spec.max_mag);
+            f_eff * (2.0 + m + 1.0 / m)
+        };
+        if d_mm > dist_for_m(1e-4) {
+            return None;
+        }
+        let mut lo = 1e-4_f64;
+        let mut hi = spec.max_mag;
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if dist_for_m(mid) > d_mm {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let m = 0.5 * (lo + hi);
+        return if m.is_finite() && m > 0.0 {
+            Some(m)
+        } else {
+            None
+        };
+    }
+
+    if d_mm > 4.5 * focal_length_mm {
+        let m = focal_length_mm / (d_mm - focal_length_mm);
+        if m.is_finite() && m > 0.0 {
+            return Some(m);
+        }
+    }
+    None
+}
+
 /// Computes the complete optical and diffraction readout for a frame.
 pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
-    let (magnification, is_infinity) = match input.vendor {
+    let (mut magnification, is_infinity) = match input.vendor {
         Vendor::Sony => input
             .sony_focus_position2
             .map(sony_magnification_from_focus_position2)
             .unwrap_or((None, false)),
         _ => (None, false),
     };
+    let mut magnification_source = magnification.map(|_| MagnificationSource::SonyFocusPosition2);
 
-    let (effective_f_number, effective_source) = resolve_effective_aperture(
+    if !is_infinity && magnification.is_none() {
+        if let (Some(dist_m), Some(fl_mm)) = (input.focus_distance_m, input.focal_length_mm) {
+            if let Some(est_m) =
+                estimate_magnification_from_focus_distance(dist_m, fl_mm, input.lens_model)
+            {
+                magnification = Some(est_m);
+                magnification_source = Some(MagnificationSource::EstimatedFromFocusDistance);
+            }
+        }
+    }
+
+    let (effective_f_number, effective_source) = resolve_effective_aperture_ex(
         input.vendor,
         input.f_number,
         input.sony_f_number_2,
         magnification,
+        input.olympus_effective_aperture_ratio,
     )?;
 
-    let sensor_width_mm = infer_sensor_width_mm(
+    let sensor_width_mm = infer_sensor_width_mm_ex(
+        input.vendor,
         input.focal_length_mm.map(|v| v as f32),
         input.focal_length_35mm,
         input.model,
+        input.focal_plane_diagonal_mm,
+        input.image_width_px,
+        input.image_height_px,
+        input.focal_plane_x_res_ppmm,
     );
     let pitch_um = pixel_pitch_um(sensor_width_mm, input.image_width_px);
     let airy_um = airy_disk_um(effective_f_number);
@@ -546,6 +844,7 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         effective_f_number,
         effective_source,
         magnification,
+        magnification_source,
         is_infinity,
         focus_distance_m: if is_infinity {
             None
@@ -572,16 +871,31 @@ pub fn analyze_optics_from_exif(
     image_width_px: usize,
     medium: Medium,
 ) -> Option<OpticsReport> {
+    let (resolved_w, resolved_h) = if image_width_px > 0 {
+        (
+            image_width_px,
+            exif.image_dims_exif.map(|(_, h)| h as usize),
+        )
+    } else if let Some((w, h)) = exif.image_dims_exif {
+        (w as usize, Some(h as usize))
+    } else {
+        (0, None)
+    };
     let input = OpticsInput {
         vendor: exif.vendor,
         model: exif.camera_model.as_deref(),
+        lens_model: exif.lens_model.as_deref(),
         f_number: exif.f_number,
         sony_f_number_2: exif.sony_f_number_2,
         focal_length_mm: exif.focal_length_mm,
         focal_length_35mm: exif.focal_length_35mm,
         sony_focus_position2: exif.sony_focus_position2,
         focus_distance_m: exif.focus_distance_m,
-        image_width_px,
+        image_width_px: resolved_w,
+        image_height_px: resolved_h,
+        focal_plane_diagonal_mm: exif.focal_plane_diagonal_mm,
+        focal_plane_x_res_ppmm: exif.focal_plane_x_res_ppmm,
+        olympus_effective_aperture_ratio: exif.olympus_effective_aperture_ratio,
         medium,
     };
     analyze_optics(&input)
@@ -614,6 +928,11 @@ mod tests {
             sony_focus_position2: None,
             focus_distance_m: None,
             image_width_px: 8256,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .expect("z8 report");
@@ -632,6 +951,11 @@ mod tests {
             sony_focus_position2: None,
             focus_distance_m: None,
             image_width_px: 8256,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .expect("z8 f16");
@@ -656,6 +980,11 @@ mod tests {
             sony_focus_position2: Some(109),
             focus_distance_m: Some(0.41),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .expect("7rm5");
@@ -683,6 +1012,11 @@ mod tests {
             sony_focus_position2: Some(106),
             focus_distance_m: Some(0.28),
             image_width_px: 4240,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .expect("7sm3");
@@ -704,6 +1038,11 @@ mod tests {
             sony_focus_position2: None,
             focus_distance_m: None,
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -718,6 +1057,11 @@ mod tests {
             sony_focus_position2: None,
             focus_distance_m: None,
             image_width_px: 4240,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -742,6 +1086,11 @@ mod tests {
             sony_focus_position2: Some(255),
             focus_distance_m: Some(99.0),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Air,
         })
         .unwrap();
@@ -762,6 +1111,11 @@ mod tests {
             sony_focus_position2: Some(109),
             focus_distance_m: None,
             image_width_px: 6192,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -802,6 +1156,11 @@ mod tests {
             sony_focus_position2: Some(109), // m ≈ 0.285
             focus_distance_m: Some(0.41),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .expect("DSC09047 report");
@@ -822,6 +1181,11 @@ mod tests {
             sony_focus_position2: Some(96),
             focus_distance_m: Some(0.28),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -843,6 +1207,11 @@ mod tests {
             sony_focus_position2: Some(96),
             focus_distance_m: Some(0.28),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -864,6 +1233,11 @@ mod tests {
             sony_focus_position2: Some(96),
             focus_distance_m: Some(0.28),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -920,6 +1294,11 @@ mod tests {
             sony_focus_position2: Some(76),
             focus_distance_m: Some(0.24),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -946,6 +1325,11 @@ mod tests {
             sony_focus_position2: Some(133),
             focus_distance_m: Some(1.1),
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -969,6 +1353,11 @@ mod tests {
             sony_focus_position2: Some(255),
             focus_distance_m: None,
             image_width_px: 9504,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -991,6 +1380,11 @@ mod tests {
             sony_focus_position2: None,
             focus_distance_m: None,
             image_width_px: 8256,
+            image_height_px: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            lens_model: None,
+            olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
         })
         .unwrap();
@@ -1034,5 +1428,134 @@ mod tests {
                 band: SharpnessBand::Clear
             }
         );
+    }
+
+    #[test]
+    fn magnification_estimator_handles_macro_lenses_and_fallbacks() {
+        let m_z50 = estimate_magnification_from_focus_distance(
+            0.1944,
+            50.0,
+            Some("NIKKOR Z MC 50mm f/2.8"),
+        )
+        .expect("z mc 50");
+        assert!((m_z50 - 0.55).abs() < 0.08, "m_z50={m_z50}");
+
+        let m_om90 = estimate_magnification_from_focus_distance(
+            0.235,
+            90.0,
+            Some("OM 90mm F3.5"),
+        )
+        .expect("om 90");
+        assert!((m_om90 - 1.78).abs() < 0.15, "m_om90={m_om90}");
+
+        // Unlisted lens inside focus-breathing regime returns None
+        assert_eq!(
+            estimate_magnification_from_focus_distance(0.20, 50.0, Some("Unknown 50mm")),
+            None
+        );
+        // Unlisted lens far beyond 4.5*f uses thin lens approximation
+        let m_far = estimate_magnification_from_focus_distance(1.0, 50.0, Some("Unknown 50mm"))
+            .expect("far thin lens");
+        assert!((m_far - 50.0 / 950.0).abs() < 1e-6);
+    }
+
+    #[test]
+    #[ignore = "requires /mnt/e/rawpicker/sample_raw local files"]
+    fn verify_sample_raw_four_vendors() {
+        let base = std::path::Path::new("/mnt/e/rawpicker/sample_raw");
+        if !base.exists() {
+            return;
+        }
+        let cases = [
+            "_BWD1286.NEF",
+            "PB090191.ORF",
+            "DSC09047.ARW",
+            "DSC01381.ARW",
+            "5F1A6868.CR2",
+        ];
+        for name in cases {
+            let p = base.join(name);
+            let bytes = std::fs::read(&p).expect(name);
+            let exif = crate::meta::parse_nikon_metadata(&bytes).expect(name);
+            let raw = rawler::decode_file(&p).expect(name);
+            let img_w = exif
+                .image_dims_exif
+                .map(|(w, _)| w as usize)
+                .unwrap_or(raw.width);
+            let report = analyze_optics_from_exif(&exif, img_w, Medium::Underwater)
+                .expect(name);
+            println!(
+                "{name}: vendor={:?} model={:?} raw={}x{} pitch={:?} n_eff={:.2} ({:?}) m={:?} dist={:?} af_regions={} focus_mode={:?} verdict={:?}",
+                exif.vendor,
+                exif.camera_model,
+                raw.width,
+                raw.height,
+                report.pixel_pitch_um,
+                report.effective_f_number,
+                report.effective_source,
+                report.magnification,
+                report.focus_distance_m,
+                exif.af_regions.len(),
+                exif.focus_mode,
+                report.verdict
+            );
+            match name {
+                "PB090191.ORF" => {
+                    assert_eq!(exif.vendor, Vendor::Olympus);
+                    let pitch = report.pixel_pitch_um.unwrap();
+                    assert!((pitch - 3.31).abs() < 0.05, "OM-1 pitch={pitch}");
+                    let dist = report.focus_distance_m.unwrap();
+                    assert!((dist - 0.235).abs() < 0.02, "OM-1 dist={dist}");
+                    assert_eq!(
+                        report.effective_source,
+                        EffectiveApertureSource::EstimatedFromBellowsRatio
+                    );
+                    assert!(
+                        report.effective_f_number > 30.0,
+                        "OM-1 n_eff={}",
+                        report.effective_f_number
+                    );
+                    let m = report.magnification.expect("OM-1 mag");
+                    assert!((1.5..=2.0).contains(&m), "OM-1 m={m}");
+                    assert_eq!(
+                        report.magnification_source,
+                        Some(MagnificationSource::EstimatedFromFocusDistance)
+                    );
+                    assert!(report.verdict.target_range().is_some());
+                    assert!(!exif.af_regions.is_empty(), "OM-1 AF regions empty");
+                }
+                "5F1A6868.CR2" => {
+                    assert_eq!(exif.vendor, Vendor::Canon);
+                    let pitch = report.pixel_pitch_um.unwrap();
+                    assert!((pitch - 5.36).abs() < 0.05, "5D4 pitch={pitch}");
+                    assert!((report.effective_f_number - 8.0).abs() < 0.01);
+                    assert_eq!(report.effective_source, EffectiveApertureSource::NominalOnly);
+                    assert_eq!(exif.focus_mode, crate::meta::FocusMode::AfC);
+                    assert!(!exif.af_regions.is_empty(), "5D4 AF regions empty");
+                }
+                "_BWD1286.NEF" => {
+                    assert_eq!(exif.vendor, Vendor::Nikon);
+                    let pitch = report.pixel_pitch_um.unwrap();
+                    assert!((pitch - 4.35).abs() < 0.05, "Z8 pitch={pitch}");
+                    assert!((report.effective_f_number - 14.0).abs() < 0.01);
+                    assert_eq!(report.effective_source, EffectiveApertureSource::NikonExif);
+                    let dist = report.focus_distance_m.unwrap();
+                    assert!((dist - 0.1944).abs() < 0.005, "Z8 dist={dist}");
+                    let m = report.magnification.expect("Z8 mag");
+                    assert!((0.45..=0.65).contains(&m), "Z8 m={m}");
+                    assert_eq!(
+                        report.magnification_source,
+                        Some(MagnificationSource::EstimatedFromFocusDistance)
+                    );
+                    assert!(report.verdict.target_range().is_some());
+                }
+                "DSC09047.ARW" | "DSC01381.ARW" => {
+                    assert_eq!(exif.vendor, Vendor::Sony);
+                    assert!(report.magnification.is_some());
+                    assert!(report.verdict.target_range().is_some());
+                }
+                _ => {}
+            }
+        }
     }
 }

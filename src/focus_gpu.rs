@@ -296,7 +296,7 @@ fn backend_rank(backend: wgpu::Backend) -> u8 {
         wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
         wgpu::Backend::BrowserWebGpu => 1,
         wgpu::Backend::Gl => 2,
-        wgpu::Backend::Empty => 3,
+        wgpu::Backend::Noop => 3,
     }
 }
 
@@ -372,7 +372,9 @@ fn read_mapped_buffer<T>(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("wgpu device poll failed: {e}"))?;
     let map_res = rx
         .recv()
         .map_err(|e| format!("Failed to receive staging buffer map status: {e}"))?;
@@ -526,16 +528,16 @@ impl FocusGpuEngine {
         required_limits.max_storage_buffer_binding_size =
             adapter_limits.max_storage_buffer_binding_size;
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("rawpicker-focus-gpu-device"),
                 required_features: wgpu::Features::empty(),
                 required_limits,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
+                trace: wgpu::Trace::Off,
+            }))
+            .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("focus_v12_shader"),
@@ -1380,7 +1382,9 @@ impl FocusGpuEngine {
             .write_buffer(&self.kernels_buf, 0, bytemuck::cast_slice(&kernels));
         self.queue.write_buffer(&scratch.raw_buf, 0, raw_bytes);
         self.queue.submit(None);
-        self.device.poll(wgpu::Maintain::Wait);
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("wgpu device poll failed: {e}"))?;
         let upload_ms = t_upload.elapsed().as_secs_f64() * 1000.0;
         self.last_raw = Some(LastUploadedRaw {
             width,
@@ -1435,7 +1439,9 @@ impl FocusGpuEngine {
         }
 
         self.queue.submit(Some(encoder.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("wgpu device poll failed: {e}"))?;
         let compute_ms = t_compute.elapsed().as_secs_f64() * 1000.0;
 
         let t_readback = Instant::now();
@@ -1562,7 +1568,9 @@ impl FocusGpuEngine {
             .ok_or_else(|| "GPU scratch buffers missing after allocation".to_string())?;
         self.queue.write_buffer(&scratch.raw_buf, 0, raw_bytes);
         self.queue.submit(None);
-        self.device.poll(wgpu::Maintain::Wait);
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("wgpu device poll failed: {e}"))?;
 
         self.last_raw = Some(LastUploadedRaw {
             width,

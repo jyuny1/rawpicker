@@ -40,6 +40,8 @@ pub enum AfRegionRole {
     Selected,
     /// Only used when the metadata format explicitly records focus confirmation for this region.
     InFocus,
+    /// Detected face, eye, or AI subject tracking frame.
+    Face,
 }
 
 /// Spatial precision of an AF region.

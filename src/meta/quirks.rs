@@ -7,6 +7,8 @@ pub enum Vendor {
     Other,
     Nikon,
     Sony,
+    Canon,
+    Olympus,
 }
 
 /// Resolves [`Vendor`] from a camera `make` string (case-insensitive).
@@ -16,6 +18,10 @@ pub fn vendor_from_make(make: &str) -> Vendor {
         Vendor::Nikon
     } else if lower.contains("sony") {
         Vendor::Sony
+    } else if lower.contains("canon") {
+        Vendor::Canon
+    } else if lower.contains("olympus") || lower.contains("om digital") {
+        Vendor::Olympus
     } else {
         Vendor::Other
     }
@@ -46,7 +52,10 @@ pub fn caps_for_vendor_model(vendor: Vendor, model: &str) -> CameraCaps {
         lossless_nef_writer: is_z8_z9,
         picture_control_lut: vendor == Vendor::Nikon,
         has_camera_focus_result: vendor == Vendor::Nikon,
-        af_regions: matches!(vendor, Vendor::Nikon | Vendor::Sony),
+        af_regions: matches!(
+            vendor,
+            Vendor::Nikon | Vendor::Sony | Vendor::Canon | Vendor::Olympus
+        ),
     }
 }
 
@@ -141,7 +150,9 @@ mod tests {
         assert_eq!(vendor_from_make("Nikon"), Vendor::Nikon);
         assert_eq!(vendor_from_make("SONY"), Vendor::Sony);
         assert_eq!(vendor_from_make("Sony Corporation"), Vendor::Sony);
-        assert_eq!(vendor_from_make("Canon"), Vendor::Other);
+        assert_eq!(vendor_from_make("Canon"), Vendor::Canon);
+        assert_eq!(vendor_from_make("OM Digital Solutions"), Vendor::Olympus);
+        assert_eq!(vendor_from_make("OLYMPUS CORPORATION"), Vendor::Olympus);
         assert_eq!(vendor_from_make(""), Vendor::Other);
     }
 
@@ -193,7 +204,30 @@ mod tests {
         assert_eq!(a7s3, a7rv);
 
         let canon = caps_for("Canon", "EOS R5");
-        assert_eq!(canon, CameraCaps::default());
+        assert_eq!(
+            canon,
+            CameraCaps {
+                vendor: Vendor::Canon,
+                black_level_notch_fix: false,
+                lossless_nef_writer: false,
+                picture_control_lut: false,
+                has_camera_focus_result: false,
+                af_regions: true,
+            }
+        );
+
+        let om = caps_for("OM Digital Solutions", "OM-1");
+        assert_eq!(
+            om,
+            CameraCaps {
+                vendor: Vendor::Olympus,
+                black_level_notch_fix: false,
+                lossless_nef_writer: false,
+                picture_control_lut: false,
+                has_camera_focus_result: false,
+                af_regions: true,
+            }
+        );
     }
 
     #[test]

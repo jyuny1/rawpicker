@@ -86,7 +86,7 @@ fn backend_rank(backend: wgpu::Backend) -> u8 {
         wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
         wgpu::Backend::BrowserWebGpu => 1,
         wgpu::Backend::Gl => 2,
-        wgpu::Backend::Empty => 3,
+        wgpu::Backend::Noop => 3,
     }
 }
 
@@ -100,7 +100,9 @@ fn read_mapped_buffer<T>(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("wgpu device poll failed: {e}"))?;
     let map_res = rx
         .recv()
         .map_err(|e| format!("Failed to receive staging buffer map status: {e}"))?;
@@ -202,15 +204,14 @@ pub fn run_gpu_benchmark(data: &[u16], config: &GpuBenchConfig) -> Result<GpuBen
         adapter_limits.max_storage_buffer_binding_size;
     required_limits.max_buffer_size = adapter_limits.max_buffer_size;
 
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("rawpicker-gpu-device"),
-            required_features: wgpu::Features::empty(),
-            required_limits,
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("rawpicker-gpu-device"),
+        required_features: wgpu::Features::empty(),
+        required_limits,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
     .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -417,13 +418,15 @@ pub fn run_gpu_benchmark(data: &[u16], config: &GpuBenchConfig) -> Result<GpuBen
     queue.write_buffer(&raw_buffer, 0, raw_bytes);
     queue.write_buffer(&stats_buffer, 0, &[0u8; 32]);
     queue.submit(None);
-    device.poll(wgpu::Maintain::Wait);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("wgpu device poll failed: {e}"))?;
     let upload_ms = t_upload.elapsed().as_secs_f64() * 1000.0;
 
     let wg_x = (out_width as u32).div_ceil(16);
     let wg_y = (out_height as u32).div_ceil(16);
 
-    let dispatch_once = || {
+    let dispatch_once = || -> Result<(), String> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("demosaic_compute_encoder"),
         });
@@ -438,17 +441,20 @@ pub fn run_gpu_benchmark(data: &[u16], config: &GpuBenchConfig) -> Result<GpuBen
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         queue.submit(Some(encoder.finish()));
-        device.poll(wgpu::Maintain::Wait);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("wgpu device poll failed: {e}"))?;
+        Ok(())
     };
 
     let t_cold = Instant::now();
-    dispatch_once();
+    dispatch_once()?;
     let dispatch_cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
 
     const WARM_ITERS: usize = 5;
     let t_warm = Instant::now();
     for _ in 0..WARM_ITERS {
-        dispatch_once();
+        dispatch_once()?;
     }
     let dispatch_warm_ms = (t_warm.elapsed().as_secs_f64() * 1000.0) / (WARM_ITERS as f64);
 

@@ -3999,6 +3999,43 @@ pub enum SharpnessGrade {
     Oof,
 }
 
+/// 6-tier Focus Sharpness spectrum aligned with Obsidian Studio Section C.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharpnessTier {
+    Peak,
+    Optimal,
+    Acceptable,
+    Soft,
+    DiffractionSoft,
+    Oof,
+}
+
+impl SharpnessTier {
+    #[inline]
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Peak => "Peak contrast",
+            Self::Optimal => "Balanced acuity",
+            Self::Acceptable => "Moderate acuity",
+            Self::Soft => "Reduced contrast",
+            Self::DiffractionSoft => "Low micro-contrast",
+            Self::Oof => "Severe OOF",
+        }
+    }
+}
+
+/// Maps a sharpness percentage to the 6-tier spectrum (`90 / 75 / 60 / 45 / 30`).
+pub fn sharpness_tier_from_percent(pct: u8) -> SharpnessTier {
+    match pct {
+        90.. => SharpnessTier::Peak,
+        75.. => SharpnessTier::Optimal,
+        60.. => SharpnessTier::Acceptable,
+        45.. => SharpnessTier::Soft,
+        30.. => SharpnessTier::DiffractionSoft,
+        _ => SharpnessTier::Oof,
+    }
+}
+
 /// Maps an AF `ln(r)` value to a sharpness percentage in `0..=100`.
 ///
 /// Non-finite input maps to `0`. Values `>= 0.0` map to `100`; `<= -1.0` map to `0`.
@@ -4048,6 +4085,28 @@ mod tests {
         assert_eq!(sharpness_grade_from_percent(55), SharpnessGrade::Soft);
         assert_eq!(sharpness_grade_from_percent(54), SharpnessGrade::Oof);
         assert_eq!(sharpness_grade_from_percent(0), SharpnessGrade::Oof);
+    }
+
+    #[test]
+    fn sharpness_tier_boundaries() {
+        assert_eq!(sharpness_tier_from_percent(100), SharpnessTier::Peak);
+        assert_eq!(sharpness_tier_from_percent(90), SharpnessTier::Peak);
+        assert_eq!(sharpness_tier_from_percent(89), SharpnessTier::Optimal);
+        assert_eq!(sharpness_tier_from_percent(75), SharpnessTier::Optimal);
+        assert_eq!(sharpness_tier_from_percent(74), SharpnessTier::Acceptable);
+        assert_eq!(sharpness_tier_from_percent(60), SharpnessTier::Acceptable);
+        assert_eq!(sharpness_tier_from_percent(59), SharpnessTier::Soft);
+        assert_eq!(sharpness_tier_from_percent(45), SharpnessTier::Soft);
+        assert_eq!(
+            sharpness_tier_from_percent(44),
+            SharpnessTier::DiffractionSoft
+        );
+        assert_eq!(
+            sharpness_tier_from_percent(30),
+            SharpnessTier::DiffractionSoft
+        );
+        assert_eq!(sharpness_tier_from_percent(29), SharpnessTier::Oof);
+        assert_eq!(sharpness_tier_from_percent(0), SharpnessTier::Oof);
     }
     use crate::synth::{
         add_sensor_noise, blur_separable, generate_multilevel_flat, Iso, BLACK_LEVEL, HEIGHT,

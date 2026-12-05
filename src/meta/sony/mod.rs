@@ -93,6 +93,16 @@ fn sony_af_tracking(code: u16) -> Option<&'static str> {
     }
 }
 
+fn is_sony_apsc_model(model: Option<&str>) -> bool {
+    let Some(raw) = model else {
+        return false;
+    };
+    let upper = raw.trim().to_ascii_uppercase();
+    ["ILCE-6", "ILCE-5", "NEX-", "ZV-E10", "ILME-FX30", "A6", "SLT-A"]
+        .iter()
+        .any(|p| upper.contains(p))
+}
+
 fn parse_ascii_trimmed(bytes: &[u8]) -> Option<String> {
     let before_nul = match bytes.iter().position(|&b| b == 0) {
         Some(idx) => bytes.get(0..idx)?,
@@ -188,7 +198,22 @@ pub(crate) fn parse_sony_makernote(
                             let fp = decipher_byte(bytes[0x2D]);
                             summary.sony_focus_position2 = Some(fp);
                             if (1..255).contains(&fp) {
-                                if let Some(fl35) = summary.focal_length_35mm {
+                                let fl35 = summary
+                                    .focal_length_35mm
+                                    .filter(|&v| v > 0.0)
+                                    .or_else(|| {
+                                        summary.focal_length_mm.filter(|&fl| fl > 0.0).map(|fl| {
+                                            let crop = if is_sony_apsc_model(
+                                                summary.camera_model.as_deref(),
+                                            ) {
+                                                1.5
+                                            } else {
+                                                1.0
+                                            };
+                                            (fl * crop) as f32
+                                        })
+                                    });
+                                if let Some(fl35) = fl35 {
                                     if fl35 > 0.0 {
                                         let dist = (((2.0_f64.powf(fp as f64 / 16.0 - 5.0)
                                             + 1.0)
@@ -702,5 +727,89 @@ mod tests {
         assert!((f2 - 4.33).abs() < 0.02);
         assert!(meta.af_box.is_some());
         assert!(!meta.af_regions.is_empty());
+    }
+
+    #[test]
+    fn sony_tag_9402_focus_distance_falls_back_without_35mm_tag() {
+        use crate::meta::exif::TAG_FOCAL_LENGTH;
+        use crate::meta::test_util::build_ifd;
+
+        let mut buf = b"II\x2A\x00\x00\x00\x00\x00".to_vec();
+        let make = b"SONY\0".to_vec();
+        let model = b"ILCE-6700\0".to_vec();
+        let fl_rat = [90u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        let mut tag_9402 = vec![cipher_byte(0); 0x30];
+        tag_9402[0] = cipher_byte(0x01);
+        tag_9402[0x2D] = cipher_byte(109);
+
+        let mn_off = build_ifd(
+            &mut buf,
+            &[RawIfdEntry {
+                tag: TAG_SONY_TAG_9402,
+                field_type: 7,
+                count: tag_9402.len() as u32,
+                inline_or_data: tag_9402,
+            }],
+            0,
+            true,
+            0,
+        );
+        let exif_off = build_ifd(
+            &mut buf,
+            &[
+                RawIfdEntry {
+                    tag: TAG_FOCAL_LENGTH,
+                    field_type: 5,
+                    count: 1,
+                    inline_or_data: fl_rat,
+                },
+                RawIfdEntry {
+                    tag: TAG_MAKER_NOTE,
+                    field_type: 7,
+                    count: 64,
+                    inline_or_data: u32_bytes(mn_off, true),
+                },
+            ],
+            0,
+            true,
+            0,
+        );
+        // Patch MakerNote value_or_offset to mn_off directly (count > 4 -> offset)
+        let mn_entry_val_off = (exif_off as usize) + 2 + 12 + 8;
+        buf[mn_entry_val_off..mn_entry_val_off + 4].copy_from_slice(&mn_off.to_le_bytes());
+
+        let ifd0_off = build_ifd(
+            &mut buf,
+            &[
+                RawIfdEntry {
+                    tag: TAG_MAKE,
+                    field_type: 2,
+                    count: make.len() as u32,
+                    inline_or_data: make,
+                },
+                RawIfdEntry {
+                    tag: TAG_MODEL,
+                    field_type: 2,
+                    count: model.len() as u32,
+                    inline_or_data: model,
+                },
+                RawIfdEntry {
+                    tag: TAG_EXIF_IFD,
+                    field_type: 4,
+                    count: 1,
+                    inline_or_data: u32_bytes(exif_off, true),
+                },
+            ],
+            0,
+            true,
+            0,
+        );
+        buf[4..8].copy_from_slice(&ifd0_off.to_le_bytes());
+
+        let meta = parse_nikon_metadata(&buf).expect("valid ARW fallback");
+        assert_eq!(meta.focal_length_35mm, None);
+        let dist = meta.focus_distance_m.expect("focus_distance_m fallback");
+        // (2^(109/16 - 5) + 1) * (90 * 1.5) / 1000 ≈ 0.606 m
+        assert!((dist - 0.606).abs() < 0.02, "dist={dist}");
     }
 }

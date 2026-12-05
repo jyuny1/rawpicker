@@ -9,10 +9,13 @@
 //!   (`b"0400"`, legacy `0100`/`0101`, etc.) rather than by camera model.
 //! - [`quirks`]: Per-model camera behavior flags.
 
+pub mod canon;
+pub mod cr3;
 pub mod exif;
 pub mod frame;
 pub mod model;
 pub mod nikon;
+pub mod olympus;
 pub mod preview;
 pub mod quirks;
 pub mod sony;

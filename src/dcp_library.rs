@@ -335,6 +335,16 @@ impl DcpLibraryIndex {
             }
         }
 
+        let make_lower = make_t.to_ascii_lowercase();
+        if make_lower.contains("om digital")
+            || make_lower.contains("om system")
+            || make_lower.contains("olympus")
+        {
+            candidates.push(format!("OM System {model_t}"));
+            candidates.push(format!("OM Digital Solutions {model_t}"));
+            candidates.push(format!("Olympus {model_t}"));
+        }
+
         for cand in candidates {
             if let Some(rel) = self.by_ucm_lower.get(&cand.to_ascii_lowercase()) {
                 let mut out = root.to_path_buf();
@@ -925,5 +935,25 @@ Sony ILCE-7M4\tSony/ILCE-7M4
             fs::read(lib.join("Nikon/D300S/Nikon D300S Camera Neutral v4.dcp")).unwrap(),
             d300s_neutral
         );
+    }
+
+    #[test]
+    fn resolve_matches_om_digital_to_om_system_dcp() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rawpicker_dcp_om_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let om_dir = tmp.join("OM System").join("OM-1");
+        fs::create_dir_all(&om_dir).unwrap();
+        let dcp_path = om_dir.join("OM System OM-1 Adobe Standard.dcp");
+        fs::write(&dcp_path, &build_dcp_with_ucm(Some("OM System OM-1"), 0)).unwrap();
+
+        let idx = DcpLibraryIndex::parse_tsv("OM System OM-1\tOM System/OM-1\n");
+        let resolved = idx.resolve_model_dir(&tmp, "OM Digital Solutions", "OM-1");
+        assert_eq!(resolved.as_deref(), Some(om_dir.as_path()));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

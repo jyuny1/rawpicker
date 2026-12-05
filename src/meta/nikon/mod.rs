@@ -14,9 +14,134 @@ use crate::meta::tiff::TiffReader;
 use afinfo2::{parse_af_info2_v0100, parse_af_info2_v0400, NikonAfRaw};
 
 pub(crate) const TAG_MN_FOCUS_MODE: u16 = 0x0007;
+pub(crate) const TAG_MN_SERIAL_NUMBER: u16 = 0x001D;
 pub(crate) const TAG_MN_COLOR_SPACE: u16 = 0x001E;
 pub(crate) const TAG_MN_PICTURE_CONTROL_DATA: u16 = 0x0023;
+pub(crate) const TAG_MN_LENS_DATA: u16 = 0x0098;
+pub(crate) const TAG_MN_SHUTTER_COUNT: u16 = 0x00A7;
 pub(crate) const TAG_MN_AF_INFO_2: u16 = 0x00B7;
+
+const NIKON_XLAT: [[u8; 256]; 2] = [
+    [
+        0xc1, 0xbf, 0x6d, 0x0d, 0x59, 0xc5, 0x13, 0x9d, 0x83, 0x61, 0x6b, 0x4f, 0xc7, 0x7f, 0x3d, 0x3d,
+        0x53, 0x59, 0xe3, 0xc7, 0xe9, 0x2f, 0x95, 0xa7, 0x95, 0x1f, 0xdf, 0x7f, 0x2b, 0x29, 0xc7, 0x0d,
+        0xdf, 0x07, 0xef, 0x71, 0x89, 0x3d, 0x13, 0x3d, 0x3b, 0x13, 0xfb, 0x0d, 0x89, 0xc1, 0x65, 0x1f,
+        0xb3, 0x0d, 0x6b, 0x29, 0xe3, 0xfb, 0xef, 0xa3, 0x6b, 0x47, 0x7f, 0x95, 0x35, 0xa7, 0x47, 0x4f,
+        0xc7, 0xf1, 0x59, 0x95, 0x35, 0x11, 0x29, 0x61, 0xf1, 0x3d, 0xb3, 0x2b, 0x0d, 0x43, 0x89, 0xc1,
+        0x9d, 0x9d, 0x89, 0x65, 0xf1, 0xe9, 0xdf, 0xbf, 0x3d, 0x7f, 0x53, 0x97, 0xe5, 0xe9, 0x95, 0x17,
+        0x1d, 0x3d, 0x8b, 0xfb, 0xc7, 0xe3, 0x67, 0xa7, 0x07, 0xf1, 0x71, 0xa7, 0x53, 0xb5, 0x29, 0x89,
+        0xe5, 0x2b, 0xa7, 0x17, 0x29, 0xe9, 0x4f, 0xc5, 0x65, 0x6d, 0x6b, 0xef, 0x0d, 0x89, 0x49, 0x2f,
+        0xb3, 0x43, 0x53, 0x65, 0x1d, 0x49, 0xa3, 0x13, 0x89, 0x59, 0xef, 0x6b, 0xef, 0x65, 0x1d, 0x0b,
+        0x59, 0x13, 0xe3, 0x4f, 0x9d, 0xb3, 0x29, 0x43, 0x2b, 0x07, 0x1d, 0x95, 0x59, 0x59, 0x47, 0xfb,
+        0xe5, 0xe9, 0x61, 0x47, 0x2f, 0x35, 0x7f, 0x17, 0x7f, 0xef, 0x7f, 0x95, 0x95, 0x71, 0xd3, 0xa3,
+        0x0b, 0x71, 0xa3, 0xad, 0x0b, 0x3b, 0xb5, 0xfb, 0xa3, 0xbf, 0x4f, 0x83, 0x1d, 0xad, 0xe9, 0x2f,
+        0x71, 0x65, 0xa3, 0xe5, 0x07, 0x35, 0x3d, 0x0d, 0xb5, 0xe9, 0xe5, 0x47, 0x3b, 0x9d, 0xef, 0x35,
+        0xa3, 0xbf, 0xb3, 0xdf, 0x53, 0xd3, 0x97, 0x53, 0x49, 0x71, 0x07, 0x35, 0x61, 0x71, 0x2f, 0x43,
+        0x2f, 0x11, 0xdf, 0x17, 0x97, 0xfb, 0x95, 0x3b, 0x7f, 0x6b, 0xd3, 0x25, 0xbf, 0xad, 0xc7, 0xc5,
+        0xc5, 0xb5, 0x8b, 0xef, 0x2f, 0xd3, 0x07, 0x6b, 0x25, 0x49, 0x95, 0x25, 0x49, 0x6d, 0x71, 0xc7,
+    ],
+    [
+        0xa7, 0xbc, 0xc9, 0xad, 0x91, 0xdf, 0x85, 0xe5, 0xd4, 0x78, 0xd5, 0x17, 0x46, 0x7c, 0x29, 0x4c,
+        0x4d, 0x03, 0xe9, 0x25, 0x68, 0x11, 0x86, 0xb3, 0xbd, 0xf7, 0x6f, 0x61, 0x22, 0xa2, 0x26, 0x34,
+        0x2a, 0xbe, 0x1e, 0x46, 0x14, 0x68, 0x9d, 0x44, 0x18, 0xc2, 0x40, 0xf4, 0x7e, 0x5f, 0x1b, 0xad,
+        0x0b, 0x94, 0xb6, 0x67, 0xb4, 0x0b, 0xe1, 0xea, 0x95, 0x9c, 0x66, 0xdc, 0xe7, 0x5d, 0x6c, 0x05,
+        0xda, 0xd5, 0xdf, 0x7a, 0xef, 0xf6, 0xdb, 0x1f, 0x82, 0x4c, 0xc0, 0x68, 0x47, 0xa1, 0xbd, 0xee,
+        0x39, 0x50, 0x56, 0x4a, 0xdd, 0xdf, 0xa5, 0xf8, 0xc6, 0xda, 0xca, 0x90, 0xca, 0x01, 0x42, 0x9d,
+        0x8b, 0x0c, 0x73, 0x43, 0x75, 0x05, 0x94, 0xde, 0x24, 0xb3, 0x80, 0x34, 0xe5, 0x2c, 0xdc, 0x9b,
+        0x3f, 0xca, 0x33, 0x45, 0xd0, 0xdb, 0x5f, 0xf5, 0x52, 0xc3, 0x21, 0xda, 0xe2, 0x22, 0x72, 0x6b,
+        0x3e, 0xd0, 0x5b, 0xa8, 0x87, 0x8c, 0x06, 0x5d, 0x0f, 0xdd, 0x09, 0x19, 0x93, 0xd0, 0xb9, 0xfc,
+        0x8b, 0x0f, 0x84, 0x60, 0x33, 0x1c, 0x9b, 0x45, 0xf1, 0xf0, 0xa3, 0x94, 0x3a, 0x12, 0x77, 0x33,
+        0x4d, 0x44, 0x78, 0x28, 0x3c, 0x9e, 0xfd, 0x65, 0x57, 0x16, 0x94, 0x6b, 0xfb, 0x59, 0xd0, 0xc8,
+        0x22, 0x36, 0xdb, 0xd2, 0x63, 0x98, 0x43, 0xa1, 0x04, 0x87, 0x86, 0xf7, 0xa6, 0x26, 0xbb, 0xd6,
+        0x59, 0x4d, 0xbf, 0x6a, 0x2e, 0xaa, 0x2b, 0xef, 0xe6, 0x78, 0xb6, 0x4e, 0xe0, 0x2f, 0xdc, 0x7c,
+        0xbe, 0x57, 0x19, 0x32, 0x7e, 0x2a, 0xd0, 0xb8, 0xba, 0x29, 0x00, 0x3c, 0x52, 0x7d, 0xa8, 0x49,
+        0x3b, 0x2d, 0xeb, 0x25, 0x49, 0xfa, 0xa3, 0xaa, 0x39, 0xa7, 0xc5, 0xa7, 0x50, 0x11, 0x36, 0xfb,
+        0xc6, 0x67, 0x4a, 0xf5, 0xa5, 0x12, 0x65, 0x7e, 0xb0, 0xdf, 0xaf, 0x4e, 0xb3, 0x61, 0x7f, 0x2f,
+    ],
+];
+
+fn decrypt_nikon_data(data: &[u8], start: usize, serial: u32, count: u32) -> Vec<u8> {
+    let mut out = data.to_vec();
+    if start >= out.len() {
+        return out;
+    }
+    let key = ((count ^ (count >> 8) ^ (count >> 16) ^ (count >> 24)) & 0xFF) as usize;
+    let ci = NIKON_XLAT[0][(serial & 0xFF) as usize];
+    let mut cj = NIKON_XLAT[1][key];
+    let mut ck: u8 = 0x60;
+    for b in &mut out[start..] {
+        cj = cj.wrapping_add(ci.wrapping_mul(ck));
+        ck = ck.wrapping_add(1);
+        *b ^= cj;
+    }
+    out
+}
+
+fn decode_nikon_distance_u8(raw_u8: u8) -> Option<f32> {
+    if raw_u8 == 0 || raw_u8 == 0xFF {
+        return None;
+    }
+    let meters = 0.01 * 10.0_f64.powf(f64::from(raw_u8) / 40.0);
+    (meters.is_finite() && meters > 0.0 && meters < 1000.0).then_some(meters as f32)
+}
+
+fn parse_nikon_lens_data_focus_distance(
+    ld: &[u8],
+    serial: Option<u32>,
+    count: Option<u32>,
+) -> Option<f32> {
+    let ver = ld.get(0..4)?;
+    match ver {
+        b"0100" | b"0101" => {
+            let raw_u8 = *ld.get(0x09)?;
+            decode_nikon_distance_u8(raw_u8)
+        }
+        b"0201" | b"0202" | b"0203" => {
+            let (serial, count) = (serial?, count?);
+            let dec = decrypt_nikon_data(ld, 4, serial, count);
+            let raw_u8 = *dec.get(0x09)?;
+            decode_nikon_distance_u8(raw_u8)
+        }
+        b"0204" => {
+            let (serial, count) = (serial?, count?);
+            let dec = decrypt_nikon_data(ld, 4, serial, count);
+            let raw_u8 = *dec.get(0x0A)?;
+            decode_nikon_distance_u8(raw_u8)
+        }
+        b"0800" | b"0801" | b"0802" => {
+            if ld.len() < 0x59 {
+                return None;
+            }
+            let (serial, count) = (serial?, count?);
+            let dec = decrypt_nikon_data(ld, 4, serial, count);
+            let has_new_lens_data = dec
+                .get(0x30..0x40)
+                .is_some_and(|s| s.iter().any(|&b| b != 0));
+            if has_new_lens_data && dec.get(0x35) == Some(&1) {
+                if dec.get(0x58) == Some(&0) {
+                    // FocusStepsFromInfinity == 0 => Infinity
+                    return None;
+                }
+                let raw_u16 = u16::from_le_bytes([*dec.get(0x4E)?, *dec.get(0x4F)?]);
+                let val = f64::from(raw_u16) / 256.0;
+                let meters = 2.0_f64.powf((val - 80.0) / 12.0);
+                if meters.is_finite() && meters > 0.0 && meters < 1000.0 {
+                    return Some(meters as f32);
+                }
+                return None;
+            }
+            let has_old_lens_data = dec
+                .get(0x04..0x14)
+                .is_some_and(|s| s.iter().any(|&b| b != 0));
+            if has_old_lens_data {
+                let raw_u8 = *dec.get(0x0B)?;
+                return decode_nikon_distance_u8(raw_u8);
+            }
+            None
+        }
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusMode {
@@ -65,11 +190,17 @@ pub struct NikonExifSummary {
     pub picture_control_name: Option<String>,
     pub picture_control_base: Option<String>,
     pub creative_style: Option<String>,
+    pub picture_style: Option<String>,
+    pub picture_mode: Option<String>,
     pub af_tracking: Option<&'static str>,
     pub focus_frame_dims: Option<(u32, u32)>,
     pub sony_focus_position2: Option<u8>,
     pub sony_f_number_2: Option<f32>,
     pub focus_distance_m: Option<f32>,
+    pub focal_plane_diagonal_mm: Option<f32>,
+    pub focal_plane_x_res_ppmm: Option<f64>,
+    pub olympus_effective_aperture_ratio: Option<f64>,
+    pub image_dims_exif: Option<(u32, u32)>,
     pub capture_date: Option<String>,
     pub capture_datetime_raw: Option<String>,
 }
@@ -96,11 +227,17 @@ impl Default for NikonExifSummary {
             picture_control_name: None,
             picture_control_base: None,
             creative_style: None,
+            picture_style: None,
+            picture_mode: None,
             af_tracking: None,
             focus_frame_dims: None,
             sony_focus_position2: None,
             sony_f_number_2: None,
             focus_distance_m: None,
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            olympus_effective_aperture_ratio: None,
+            image_dims_exif: None,
             capture_date: None,
             capture_datetime_raw: None,
         }
@@ -160,6 +297,9 @@ pub(crate) fn parse_nikon_makernote(
 
     let mut mn_color_space = None;
     let mut af_raw = None;
+    let mut serial_key: Option<u32> = None;
+    let mut shutter_count: Option<u32> = None;
+    let mut lens_data_bytes: Option<&[u8]> = None;
 
     for entry in &entries {
         match entry.tag {
@@ -167,6 +307,22 @@ pub(crate) fn parse_nikon_makernote(
                 if let Some(s) = mn_reader.entry_ascii(entry) {
                     summary.focus_mode = parse_focus_mode_str(&s);
                 }
+            }
+            TAG_MN_SERIAL_NUMBER => {
+                if let Some(s) = mn_reader.entry_ascii(entry) {
+                    let trimmed = s.trim();
+                    if let Ok(n) = trimmed.parse::<u32>() {
+                        serial_key = Some(n);
+                    } else if !trimmed.is_empty() {
+                        serial_key = Some(0x60);
+                    }
+                }
+            }
+            TAG_MN_SHUTTER_COUNT => {
+                shutter_count = mn_reader.entry_u32(entry);
+            }
+            TAG_MN_LENS_DATA => {
+                lens_data_bytes = mn_reader.entry_bytes(entry);
             }
             TAG_MN_COLOR_SPACE => {
                 if let Some(val) = mn_reader.entry_u16(entry) {
@@ -225,6 +381,12 @@ pub(crate) fn parse_nikon_makernote(
                 }
             }
             _ => {}
+        }
+    }
+
+    if let Some(ld) = lens_data_bytes {
+        if let Some(dist_m) = parse_nikon_lens_data_focus_distance(ld, serial_key, shutter_count) {
+            summary.focus_distance_m = Some(dist_m);
         }
     }
 
@@ -478,5 +640,57 @@ mod tests {
         parse_nikon_makernote(&mn_short, &mut summary);
         assert_eq!(summary.picture_control_name, None);
         assert_eq!(summary.picture_control_base, None);
+    }
+
+    #[test]
+    fn nikon_decrypt_roundtrip_and_lens_data_0802() {
+        let mut plain = vec![0u8; 0x60];
+        plain[0..4].copy_from_slice(b"0802");
+        plain[0x30..0x32].copy_from_slice(&27u16.to_le_bytes()); // Z MC 50mm f/2.8
+        plain[0x35] = 1; // Z-mount
+        plain[0x58] = 42; // non-zero steps from infinity
+        // 0.1944 m => val = 80 + 12 * log2(0.1944) ≈ 51.644 => raw_u16 ≈ 13221
+        let raw_dist: u16 = 13221;
+        plain[0x4E..0x50].copy_from_slice(&raw_dist.to_le_bytes());
+
+        let serial = 2001234u32;
+        let count = 15432u32;
+        let enc = decrypt_nikon_data(&plain, 4, serial, count);
+        assert_ne!(&enc[4..], &plain[4..]);
+        let dec = decrypt_nikon_data(&enc, 4, serial, count);
+        assert_eq!(dec, plain);
+
+        let dist =
+            parse_nikon_lens_data_focus_distance(&enc, Some(serial), Some(count)).expect("dist");
+        assert!((dist - 0.1944).abs() < 0.002, "dist={dist}");
+    }
+
+    #[test]
+    fn nikon_legacy_lens_data_0100_0201_0204() {
+        // raw_u8 = 80 => 0.01 * 10^(80/40) = 1.00 m
+        let mut ld0100 = vec![0u8; 16];
+        ld0100[0..4].copy_from_slice(b"0100");
+        ld0100[0x09] = 80;
+        let d100 = parse_nikon_lens_data_focus_distance(&ld0100, None, None).expect("0100");
+        assert!((d100 - 1.0).abs() < 1e-4, "d100={d100}");
+
+        let serial = 5012345u32;
+        let count = 9876u32;
+
+        let mut plain201 = vec![0u8; 20];
+        plain201[0..4].copy_from_slice(b"0201");
+        plain201[0x09] = 80;
+        let enc201 = decrypt_nikon_data(&plain201, 4, serial, count);
+        let d201 =
+            parse_nikon_lens_data_focus_distance(&enc201, Some(serial), Some(count)).expect("0201");
+        assert!((d201 - 1.0).abs() < 1e-4, "d201={d201}");
+
+        let mut plain204 = vec![0u8; 20];
+        plain204[0..4].copy_from_slice(b"0204");
+        plain204[0x0A] = 80;
+        let enc204 = decrypt_nikon_data(&plain204, 4, serial, count);
+        let d204 =
+            parse_nikon_lens_data_focus_distance(&enc204, Some(serial), Some(count)).expect("0204");
+        assert!((d204 - 1.0).abs() < 1e-4, "d204={d204}");
     }
 }

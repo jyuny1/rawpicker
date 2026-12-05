@@ -1,15 +1,19 @@
 //! Standard EXIF IFD parsing.
 
 use crate::color::ColorSpace;
+use crate::meta::canon::parse_canon_makernote;
 use crate::meta::frame::af_box_to_norm;
 use crate::meta::model::{AfPrecision, AfRegion, AfRegionRole};
 use crate::meta::nikon::af_grids::{grid_for_model, point51_label, point51_rect};
 use crate::meta::nikon::afinfo2::NikonAfRaw;
 use crate::meta::nikon::{parse_nikon_makernote, FocusResult, NikonExifSummary};
+use crate::meta::olympus::parse_olympus_makernote;
 use crate::meta::quirks::{vendor_from_make, Vendor};
 use crate::meta::sony::parse_sony_makernote;
 use crate::meta::tiff::{IfdEntry, TiffReader, TAG_EXIF_IFD, TAG_ORIENTATION};
 
+pub(crate) const TAG_IMAGE_WIDTH: u16 = 0x0100;
+pub(crate) const TAG_IMAGE_LENGTH: u16 = 0x0101;
 pub(crate) const TAG_MAKE: u16 = 0x010F;
 pub(crate) const TAG_MODEL: u16 = 0x0110;
 pub(crate) const TAG_DATE_TIME: u16 = 0x0132;
@@ -21,6 +25,10 @@ pub(crate) const TAG_CREATE_DATE: u16 = 0x9004;
 pub(crate) const TAG_FOCAL_LENGTH: u16 = 0x920A;
 pub(crate) const TAG_MAKER_NOTE: u16 = 0x927C;
 pub(crate) const TAG_COLOR_SPACE: u16 = 0xA001;
+pub(crate) const TAG_EXIF_IMAGE_WIDTH: u16 = 0xA002;
+pub(crate) const TAG_EXIF_IMAGE_HEIGHT: u16 = 0xA003;
+pub(crate) const TAG_FOCAL_PLANE_X_RES: u16 = 0xA20E;
+pub(crate) const TAG_FOCAL_PLANE_RES_UNIT: u16 = 0xA210;
 pub(crate) const TAG_FOCAL_LENGTH_35MM: u16 = 0xA405;
 pub(crate) const TAG_LENS_MODEL: u16 = 0xA434;
 
@@ -54,20 +62,31 @@ pub fn parse_exif_date(raw: &str) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
-/// Parses Nikon NEF TIFF/EXIF/MakerNote metadata without decoding raw sensor data.
-pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String> {
-    let reader = TiffReader::parse(nef_bytes)?;
-    let (ifd0_entries, _) = reader.read_ifd(reader.ifd0_offset)?;
+#[derive(Default)]
+pub(crate) struct ExifDateCandidates {
+    raw_date_time_original: Option<String>,
+    raw_create_date: Option<String>,
+    raw_date_time: Option<String>,
+}
 
-    let mut summary = NikonExifSummary::default();
-
+pub(crate) fn apply_ifd0_entries(
+    reader: &TiffReader<'_>,
+    entries: &[IfdEntry<'_>],
+    summary: &mut NikonExifSummary,
+    dates: &mut ExifDateCandidates,
+) -> Option<u32> {
     let mut exif_ifd_offset: Option<u32> = None;
-    let mut raw_date_time: Option<String> = None;
-    let mut raw_date_time_original: Option<String> = None;
-    let mut raw_create_date: Option<String> = None;
+    let mut ifd0_w: Option<u32> = None;
+    let mut ifd0_h: Option<u32> = None;
 
-    for entry in &ifd0_entries {
+    for entry in entries {
         match entry.tag {
+            TAG_IMAGE_WIDTH => {
+                ifd0_w = reader.entry_u32(entry);
+            }
+            TAG_IMAGE_LENGTH => {
+                ifd0_h = reader.entry_u32(entry);
+            }
             TAG_MAKE => {
                 if let Some(make) = reader.entry_ascii(entry) {
                     if !make.is_empty() {
@@ -85,7 +104,7 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
             TAG_DATE_TIME => {
                 if let Some(dt) = reader.entry_ascii(entry) {
                     if !dt.is_empty() {
-                        raw_date_time = Some(dt);
+                        dates.raw_date_time = Some(dt);
                     }
                 }
             }
@@ -101,85 +120,180 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
         }
     }
 
+    if let (Some(w), Some(h)) = (ifd0_w, ifd0_h) {
+        if w > 0 && h > 0 {
+            summary.image_dims_exif = Some((w, h));
+        }
+    }
+
     summary.vendor = vendor_from_make(summary.camera_make.as_deref().unwrap_or(""));
+    exif_ifd_offset
+}
+
+pub(crate) fn apply_exif_ifd_entries<'a>(
+    reader: &TiffReader<'a>,
+    entries: &'a [IfdEntry<'a>],
+    summary: &mut NikonExifSummary,
+    dates: &mut ExifDateCandidates,
+) -> (Option<ColorSpace>, Option<&'a IfdEntry<'a>>) {
+    let mut exif_color_space: Option<ColorSpace> = None;
+    let mut maker_note_entry: Option<&IfdEntry<'a>> = None;
+    let mut exif_w: Option<u32> = None;
+    let mut exif_h: Option<u32> = None;
+    let mut fp_x_res: Option<f64> = None;
+    let mut fp_res_unit: Option<u16> = None;
+
+    for entry in entries {
+        match entry.tag {
+            TAG_DATE_TIME_ORIGINAL => {
+                if let Some(dt) = reader.entry_ascii(entry) {
+                    if !dt.is_empty() {
+                        dates.raw_date_time_original = Some(dt);
+                    }
+                }
+            }
+            TAG_CREATE_DATE => {
+                if let Some(dt) = reader.entry_ascii(entry) {
+                    if !dt.is_empty() {
+                        dates.raw_create_date = Some(dt);
+                    }
+                }
+            }
+            TAG_EXPOSURE_TIME => {
+                if let Some((num, den)) = reader.entry_rational(entry) {
+                    if den != 0 {
+                        summary.exposure_time = Some((num, den));
+                    }
+                }
+            }
+            TAG_F_NUMBER => {
+                if let Some((num, den)) = reader.entry_rational(entry) {
+                    if den != 0 {
+                        summary.f_number = Some(f64::from(num) / f64::from(den));
+                    }
+                }
+            }
+            TAG_ISO => {
+                summary.iso = reader.entry_u32(entry);
+            }
+            TAG_FOCAL_LENGTH => {
+                if let Some((num, den)) = reader.entry_rational(entry) {
+                    if den != 0 {
+                        summary.focal_length_mm = Some(f64::from(num) / f64::from(den));
+                    }
+                }
+            }
+            TAG_FOCAL_LENGTH_35MM => {
+                if let Some(val) = reader.entry_u32(entry) {
+                    if val > 0 {
+                        summary.focal_length_35mm = Some(val as f32);
+                    }
+                }
+            }
+            TAG_LENS_MODEL => {
+                if let Some(model) = reader.entry_ascii(entry) {
+                    if !model.is_empty() {
+                        summary.lens_model = Some(model);
+                    }
+                }
+            }
+            TAG_COLOR_SPACE => {
+                if let Some(val) = reader.entry_u16(entry) {
+                    exif_color_space = Some(if val == 2 {
+                        ColorSpace::AdobeRgb
+                    } else {
+                        ColorSpace::Srgb
+                    });
+                }
+            }
+            TAG_EXIF_IMAGE_WIDTH => {
+                exif_w = reader.entry_u32(entry);
+            }
+            TAG_EXIF_IMAGE_HEIGHT => {
+                exif_h = reader.entry_u32(entry);
+            }
+            TAG_FOCAL_PLANE_X_RES => {
+                if let Some((num, den)) = reader.entry_rational(entry) {
+                    if den > 0 && num > 0 {
+                        fp_x_res = Some(f64::from(num) / f64::from(den));
+                    }
+                }
+            }
+            TAG_FOCAL_PLANE_RES_UNIT => {
+                fp_res_unit = reader.entry_u16(entry);
+            }
+            TAG_MAKER_NOTE => {
+                maker_note_entry = Some(entry);
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(w), Some(h)) = (exif_w, exif_h) {
+        if w > 0 && h > 0 {
+            summary.image_dims_exif = Some((w, h));
+        }
+    }
+    if let Some(res) = fp_x_res {
+        let mm_per_unit = match fp_res_unit {
+            Some(2) => Some(25.4),
+            Some(3) => Some(10.0),
+            Some(4) => Some(1.0),
+            _ => None,
+        };
+        if let Some(div) = mm_per_unit {
+            let ppmm = res / div;
+            if ppmm.is_finite() && ppmm > 10.0 && ppmm < 2000.0 {
+                summary.focal_plane_x_res_ppmm = Some(ppmm);
+            }
+        }
+    }
+
+    (exif_color_space, maker_note_entry)
+}
+
+pub(crate) fn finalize_capture_dates(summary: &mut NikonExifSummary, dates: ExifDateCandidates) {
+    let date_candidates = [
+        dates.raw_date_time_original,
+        dates.raw_create_date,
+        dates.raw_date_time,
+    ];
+    let mut chosen_raw: Option<String> = None;
+    let mut chosen_date: Option<String> = None;
+    for raw in date_candidates.iter().flatten() {
+        if let Some(parsed) = parse_exif_date(raw) {
+            chosen_raw = Some(raw.clone());
+            chosen_date = Some(parsed);
+            break;
+        }
+    }
+    if chosen_raw.is_none() {
+        chosen_raw = date_candidates.into_iter().flatten().next();
+    }
+    summary.capture_date = chosen_date;
+    summary.capture_datetime_raw = chosen_raw;
+}
+
+/// Parses Nikon NEF / Sony ARW / Canon CR2/CR3 / Olympus ORF TIFF/EXIF/MakerNote metadata without decoding raw sensor data.
+pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String> {
+    if crate::meta::cr3::is_cr3(nef_bytes) {
+        return crate::meta::cr3::parse_cr3_metadata(nef_bytes);
+    }
+
+    let reader = TiffReader::parse(nef_bytes)?;
+    let (ifd0_entries, _) = reader.read_ifd(reader.ifd0_offset)?;
+
+    let mut summary = NikonExifSummary::default();
+    let mut dates = ExifDateCandidates::default();
+    let exif_ifd_offset = apply_ifd0_entries(&reader, &ifd0_entries, &mut summary, &mut dates);
 
     let mut af_raw: Option<NikonAfRaw> = None;
 
     if let Some(exif_off) = exif_ifd_offset {
         let (exif_entries, _) = reader.read_ifd(exif_off)?;
+        let (exif_color_space, maker_note_entry) =
+            apply_exif_ifd_entries(&reader, &exif_entries, &mut summary, &mut dates);
         let mut mn_color_space: Option<ColorSpace> = None;
-        let mut exif_color_space: Option<ColorSpace> = None;
-        let mut maker_note_entry: Option<&IfdEntry<'_>> = None;
-
-        for entry in &exif_entries {
-            match entry.tag {
-                TAG_DATE_TIME_ORIGINAL => {
-                    if let Some(dt) = reader.entry_ascii(entry) {
-                        if !dt.is_empty() {
-                            raw_date_time_original = Some(dt);
-                        }
-                    }
-                }
-                TAG_CREATE_DATE => {
-                    if let Some(dt) = reader.entry_ascii(entry) {
-                        if !dt.is_empty() {
-                            raw_create_date = Some(dt);
-                        }
-                    }
-                }
-                TAG_EXPOSURE_TIME => {
-                    if let Some((num, den)) = reader.entry_rational(entry) {
-                        if den != 0 {
-                            summary.exposure_time = Some((num, den));
-                        }
-                    }
-                }
-                TAG_F_NUMBER => {
-                    if let Some((num, den)) = reader.entry_rational(entry) {
-                        if den != 0 {
-                            summary.f_number = Some(f64::from(num) / f64::from(den));
-                        }
-                    }
-                }
-                TAG_ISO => {
-                    summary.iso = reader.entry_u32(entry);
-                }
-                TAG_FOCAL_LENGTH => {
-                    if let Some((num, den)) = reader.entry_rational(entry) {
-                        if den != 0 {
-                            summary.focal_length_mm = Some(f64::from(num) / f64::from(den));
-                        }
-                    }
-                }
-                TAG_FOCAL_LENGTH_35MM => {
-                    if let Some(val) = reader.entry_u32(entry) {
-                        if val > 0 {
-                            summary.focal_length_35mm = Some(val as f32);
-                        }
-                    }
-                }
-                TAG_LENS_MODEL => {
-                    if let Some(model) = reader.entry_ascii(entry) {
-                        if !model.is_empty() {
-                            summary.lens_model = Some(model);
-                        }
-                    }
-                }
-                TAG_COLOR_SPACE => {
-                    if let Some(val) = reader.entry_u16(entry) {
-                        exif_color_space = Some(if val == 2 {
-                            ColorSpace::AdobeRgb
-                        } else {
-                            ColorSpace::Srgb
-                        });
-                    }
-                }
-                TAG_MAKER_NOTE => {
-                    maker_note_entry = Some(entry);
-                }
-                _ => {}
-            }
-        }
 
         if summary.vendor == Vendor::Other {
             if let Some(entry) = maker_note_entry {
@@ -218,6 +332,28 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                     }
                 }
             }
+            Vendor::Canon => {
+                summary.focus_result = FocusResult::NotRecorded;
+                if let Some(entry) = maker_note_entry {
+                    let total_bytes = TiffReader::type_size(entry.field_type)
+                        .and_then(|s| (entry.count as usize).checked_mul(s));
+                    if total_bytes.is_some_and(|t| t > 4) {
+                        if let Some(mn_off) = reader.endian.read_u32(entry.value_or_offset) {
+                            parse_canon_makernote(&reader, mn_off, &mut summary);
+                        }
+                    }
+                }
+            }
+            Vendor::Olympus => {
+                summary.focus_result = FocusResult::NotRecorded;
+                if let Some(entry) = maker_note_entry {
+                    if let Some((mn_off, mn_bytes)) = reader.entry_offset_and_available_bytes(entry)
+                    {
+                        mn_color_space =
+                            parse_olympus_makernote(&reader, mn_off, mn_bytes, &mut summary);
+                    }
+                }
+            }
             Vendor::Other => {
                 summary.focus_result = FocusResult::NotRecorded;
             }
@@ -226,21 +362,7 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
         summary.color_space = mn_color_space.or(exif_color_space).unwrap_or(ColorSpace::Srgb);
     }
 
-    let date_candidates = [raw_date_time_original, raw_create_date, raw_date_time];
-    let mut chosen_raw: Option<String> = None;
-    let mut chosen_date: Option<String> = None;
-    for raw in date_candidates.iter().flatten() {
-        if let Some(parsed) = parse_exif_date(raw) {
-            chosen_raw = Some(raw.clone());
-            chosen_date = Some(parsed);
-            break;
-        }
-    }
-    if chosen_raw.is_none() {
-        chosen_raw = date_candidates.into_iter().flatten().next();
-    }
-    summary.capture_date = chosen_date;
-    summary.capture_datetime_raw = chosen_raw;
+    finalize_capture_dates(&mut summary, dates);
 
     if let Some(raw) = af_raw {
         summary.focus_result = if raw.contrast_detect {

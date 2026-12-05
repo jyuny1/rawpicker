@@ -4,7 +4,10 @@ pub(crate) const MAX_IFDS: usize = 16;
 pub(crate) const MAX_IFD_ENTRIES: usize = 512;
 pub(crate) const MAX_SUBIFDS: usize = 32;
 
+pub(crate) const TAG_COMPRESSION: u16 = 0x0103;
 pub(crate) const TAG_ORIENTATION: u16 = 0x0112;
+pub(crate) const TAG_STRIP_OFFSETS: u16 = 0x0111;
+pub(crate) const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117;
 pub(crate) const TAG_SUB_IFDS: u16 = 0x014A;
 pub(crate) const TAG_JPEG_INTERCHANGE_FORMAT: u16 = 0x0201;
 pub(crate) const TAG_JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 0x0202;
@@ -60,7 +63,7 @@ impl<'a> TiffReader<'a> {
         let magic = endian
             .read_u16(header.get(2..4).unwrap_or(&[]))
             .ok_or_else(|| "Failed to read TIFF magic".to_string())?;
-        if magic != 0x002A {
+        if !matches!(magic, 0x002A | 0x4F52 | 0x5352) {
             return Err(format!("Invalid TIFF magic: 0x{magic:04X}"));
         }
         let ifd0_offset = endian
@@ -170,6 +173,27 @@ impl<'a> TiffReader<'a> {
         }
     }
 
+    pub(crate) fn entry_offset_and_available_bytes(
+        &self,
+        entry: &IfdEntry<'a>,
+    ) -> Option<(usize, &'a [u8])> {
+        let elem_size = Self::type_size(entry.field_type)?;
+        let total = (entry.count as usize).checked_mul(elem_size)?;
+        if total == 0 || total <= 4 {
+            return None;
+        }
+        let offset = self.endian.read_u32(entry.value_or_offset)? as usize;
+        if offset >= self.data.len() {
+            return None;
+        }
+        let end = self.data.len().min(offset.saturating_add(total));
+        let slice = self.data.get(offset..end)?;
+        if slice.is_empty() {
+            return None;
+        }
+        Some((offset, slice))
+    }
+
     pub(crate) fn entry_u16(&self, entry: &IfdEntry<'a>) -> Option<u16> {
         if entry.field_type != 3 || entry.count == 0 {
             return None;
@@ -202,6 +226,42 @@ impl<'a> TiffReader<'a> {
             let end = start.checked_add(4)?;
             let val = self.endian.read_u32(bytes.get(start..end)?)?;
             out.push(val);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn entry_u16_list(&self, entry: &IfdEntry<'a>, max_items: usize) -> Option<Vec<u16>> {
+        if entry.field_type != 3 {
+            return None;
+        }
+        let bytes = self.entry_bytes(entry)?;
+        let n = (entry.count as usize).min(max_items);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let start = i.checked_mul(2)?;
+            let end = start.checked_add(2)?;
+            let val = self.endian.read_u16(bytes.get(start..end)?)?;
+            out.push(val);
+        }
+        Some(out)
+    }
+
+    pub(crate) fn entry_rational_list(
+        &self,
+        entry: &IfdEntry<'a>,
+        max_items: usize,
+    ) -> Option<Vec<(u32, u32)>> {
+        if entry.field_type != 5 {
+            return None;
+        }
+        let bytes = self.entry_bytes(entry)?;
+        let n = (entry.count as usize).min(max_items);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let start = i.checked_mul(8)?;
+            let num = self.endian.read_u32(bytes.get(start..start + 4)?)?;
+            let den = self.endian.read_u32(bytes.get(start + 4..start + 8)?)?;
+            out.push((num, den));
         }
         Some(out)
     }

@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "../ui/mod.rs"]
+mod ui;
+
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -45,8 +48,8 @@ use rawpicker::meta::{
 };
 
 const CACHE_CAPACITY: usize = 8;
-const SIDE_PANEL_WIDTH: f32 = 316.0;
-const BOTTOM_PANEL_HEIGHT: f32 = 120.0;
+const SIDE_PANEL_WIDTH: f32 = ui::theme::INSPECTOR_WIDTH;
+const BOTTOM_PANEL_HEIGHT: f32 = ui::theme::FILMSTRIP_HEIGHT;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
 const HEATMAP_SE_GATED: f64 = 0.08;
 const HEATMAP_SE_KEEP: f64 = 0.15;
@@ -721,6 +724,7 @@ struct RawPickerApp {
     grid_visible_indices: Vec<usize>,
     grid_cache_dirty: bool,
     grid_counts: (usize, usize, usize, usize),
+    folder_total_bytes: u64,
     bl_issue_count: usize,
     bl_fixed_count: usize,
     file_capture_raw: Vec<Option<String>>,
@@ -766,6 +770,128 @@ struct RawPickerApp {
     bl_export_dialog: BatchBlExportDialogState,
     jpg_export_dialog: ExportJpgDialogState,
     gdrive: GDriveDialogState,
+    overflow_popover_open: bool,
+    #[cfg(feature = "mcp")]
+    mcp: Option<McpIntegration>,
+}
+
+#[cfg(feature = "mcp")]
+struct McpIntegration {
+    rt: tokio::runtime::Runtime,
+    client: egui_mcp_client::McpClient,
+    screenshot_in_flight: bool,
+}
+
+#[cfg(feature = "mcp")]
+impl McpIntegration {
+    fn start() -> Option<Self> {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("Failed to initialize MCP tokio runtime: {err}");
+                return None;
+            }
+        };
+        let (log_layer, log_buffer) = egui_mcp_client::McpLogLayer::new(1000);
+        let client = egui_mcp_client::McpClient::new().with_log_buffer_sync(log_buffer);
+        // Ignore error if a global tracing subscriber was already installed.
+        let _ = tracing_subscriber::Registry::default()
+            .with(log_layer)
+            .try_init();
+        {
+            let _guard = rt.enter();
+            let _server_handle = client.start_server();
+        }
+        Some(Self {
+            rt,
+            client,
+            screenshot_in_flight: false,
+        })
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let inputs = self.rt.block_on(self.client.take_pending_inputs());
+        if !inputs.is_empty() {
+            egui_mcp_client::inject_inputs(ctx, raw_input, inputs);
+        }
+    }
+
+    fn post_update(&mut self, ctx: &egui::Context) {
+        self.rt.block_on(self.client.record_frame_auto());
+
+        let highlights = self.rt.block_on(self.client.get_highlights());
+        if !highlights.is_empty() {
+            egui_mcp_client::draw_highlights(ctx, &highlights);
+        }
+
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            })
+        });
+        if let Some(image) = captured {
+            let png_bytes = encode_color_image_png(&image);
+            self.rt.block_on(self.client.set_screenshot(png_bytes));
+            self.screenshot_in_flight = false;
+        }
+
+        if !self.screenshot_in_flight && self.rt.block_on(self.client.take_screenshot_request()) {
+            self.screenshot_in_flight = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn encode_color_image_png(image: &egui::ColorImage) -> Vec<u8> {
+    // `egui-mcp-protocol` caps IPC messages at 1 MB (base64-encoded in JSON),
+    // so keep the PNG comfortably under ~700 KB by stripping alpha (RGB) and
+    // stepping down resolution only when needed.
+    const MAX_PNG_BYTES: usize = 680 * 1024;
+    let [w, h] = image.size;
+    let src = image.as_raw();
+    let start_step = if w > 1600 { 2 } else { 1 };
+
+    let mut last_buf = Vec::new();
+    for step in [start_step, start_step * 2, start_step * 3] {
+        let dw = (w / step).max(1);
+        let dh = (h / step).max(1);
+        let mut rgb = Vec::with_capacity(dw * dh * 3);
+        for y in 0..dh {
+            let sy = y * step;
+            for x in 0..dw {
+                let si = (sy * w + x * step) * 4;
+                rgb.push(src[si]);
+                rgb.push(src[si + 1]);
+                rgb.push(src[si + 2]);
+            }
+        }
+        let mut buf = Vec::new();
+        let mut encoder = png::Encoder::new(&mut buf, dw as u32, dh as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        if let Ok(mut writer) = encoder.write_header() {
+            if let Err(err) = writer.write_image_data(&rgb) {
+                eprintln!("MCP screenshot PNG write failed: {err}");
+            }
+        }
+        if buf.len() <= MAX_PNG_BYTES {
+            return buf;
+        }
+        last_buf = buf;
+    }
+    last_buf
 }
 
 impl RawPickerApp {
@@ -774,13 +900,8 @@ impl RawPickerApp {
         initial_folder: Option<PathBuf>,
         initial_file: Option<PathBuf>,
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        ui::theme::apply_obsidian_theme(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        cc.egui_ctx.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-            style.spacing.button_padding = egui::vec2(8.0, 4.0);
-            style.spacing.window_margin = egui::Margin::same(10);
-        });
 
         let max_texture_side = cc
             .wgpu_render_state
@@ -846,6 +967,7 @@ impl RawPickerApp {
             grid_visible_indices: Vec::new(),
             grid_cache_dirty: true,
             grid_counts: (0, 0, 0, 0),
+            folder_total_bytes: 0,
             bl_issue_count: 0,
             bl_fixed_count: 0,
             file_capture_raw: Vec::new(),
@@ -885,6 +1007,9 @@ impl RawPickerApp {
             bl_export_dialog: BatchBlExportDialogState::default(),
             jpg_export_dialog: ExportJpgDialogState::default(),
             gdrive: GDriveDialogState::default(),
+            overflow_popover_open: false,
+            #[cfg(feature = "mcp")]
+            mcp: McpIntegration::start(),
         };
 
         if let Some(folder) = initial_folder {
@@ -902,10 +1027,15 @@ impl RawPickerApp {
             self.save_current_triage();
         }
         self.cancel_batch_analysis();
+        self.folder_total_bytes = 0;
         match scan_raw_files(&folder) {
             Ok(files) => {
                 let restored_triage = load_folder_triage(&folder);
                 self.folder = Some(folder);
+                self.folder_total_bytes = files
+                    .iter()
+                    .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                    .sum();
                 self.files = files;
                 self.triage_state = restored_triage;
                 self.triage_filter = TriageFilter::All;
@@ -2928,33 +3058,38 @@ impl RawPickerApp {
         if !self.bl_export_dialog.open {
             return;
         }
-        let mut open = self.bl_export_dialog.open;
         let count = self.bl_issue_count;
         let running = self.bl_export_dialog.running;
+        let folder_name = self
+            .folder
+            .as_ref()
+            .and_then(|f| f.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Folder");
+        let subtitle = format!(
+            "{count} Z8/Z9 BL-Issue NEF{} \u{B7} {folder_name}",
+            if count == 1 { "" } else { "s" }
+        );
         let mut trigger_export = false;
         let mut close_clicked = false;
 
-        egui::Window::new("Export Fixed NEF")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(420.0)
-            .show(ctx, |ui| {
-                ui.small(
-                    egui::RichText::new(format!(
-                        "{count} Nikon Z8/Z9 BL-Issue NEF{} pending fix",
-                        if count == 1 { "" } else { "s" }
-                    ))
-                    .color(egui::Color32::from_gray(165)),
+        let scrim_close = ui::widgets::show_studio_modal(
+            ctx,
+            "export_fixed_nef_modal",
+            480.0,
+            "Export Fixed NEF",
+            &subtitle,
+            |ui| {
+                ui.label(
+                    egui::RichText::new("Output Destination")
+                        .font(ui::theme::font_inter_medium(11.5))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
                 );
-                ui.add_space(8.0);
-
-                ui.label("Output Destination");
                 ui.horizontal(|ui| {
                     ui.add_enabled(
                         !running,
                         egui::TextEdit::singleline(&mut self.bl_export_dialog.output_dir)
-                            .desired_width(310.0),
+                            .desired_width(340.0),
                     );
                     if ui.add_enabled(!running, egui::Button::new("Browse...")).clicked() {
                         if let Some(dir) = rfd::FileDialog::new()
@@ -3010,16 +3145,23 @@ impl RawPickerApp {
                     ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
                 }
 
-                ui.add_space(10.0);
-                ui.separator();
+            },
+            |ui| {
                 ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{count} files"))
+                            .font(ui::theme::font_mono(11.5))
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let export_btn = egui::Button::new(
                             egui::RichText::new(format!("Export {count} NEFs"))
-                                .color(egui::Color32::from_rgb(20, 14, 4))
-                                .strong(),
+                                .font(ui::theme::font_inter_semibold(12.0))
+                                .color(ui::theme::AMBER_DARK_BG),
                         )
-                        .fill(egui::Color32::from_rgb(245, 158, 11));
+                        .fill(ui::theme::AMBER)
+                        .stroke(egui::Stroke::new(1.0, ui::theme::AMBER))
+                        .corner_radius(egui::CornerRadius::same(6));
                         if ui
                             .add_enabled(!running && count > 0, export_btn)
                             .clicked()
@@ -3031,12 +3173,15 @@ impl RawPickerApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if trigger_export {
             self.start_batch_bl_export(ctx);
         }
-        self.bl_export_dialog.open = open && !close_clicked;
+        if (scrim_close && !running) || close_clicked {
+            self.bl_export_dialog.open = false;
+        }
     }
 
     fn open_export_jpg_dialog(&mut self) {
@@ -3259,7 +3404,6 @@ impl RawPickerApp {
         if !self.jpg_export_dialog.open {
             return;
         }
-        let mut open = self.jpg_export_dialog.open;
         let (all_count, picked_count, _, _) = self.triage_counts();
         let sel_count = usize::from(self.selected_idx.is_some());
         let target_count = match self.jpg_export_dialog.scope {
@@ -3268,16 +3412,31 @@ impl RawPickerApp {
             ExportJpgScope::All => all_count,
         };
         let running = self.jpg_export_dialog.running;
+        let folder_name = self
+            .folder
+            .as_ref()
+            .and_then(|f| f.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Folder");
+        let subtitle = format!(
+            "{target_count} RAW{} \u{B7} {folder_name}",
+            if target_count == 1 { "" } else { "s" }
+        );
         let mut trigger_export = false;
         let mut close_clicked = false;
 
-        egui::Window::new("Export JPG")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .min_width(440.0)
-            .show(ctx, |ui| {
-                ui.label("Export Scope");
+        let scrim_close = ui::widgets::show_studio_modal(
+            ctx,
+            "export_jpg_modal",
+            480.0,
+            "Export JPG",
+            &subtitle,
+            |ui| {
+                ui.label(
+                    egui::RichText::new("Export Scope")
+                        .font(ui::theme::font_inter_medium(11.5))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                );
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!running, |ui| {
                         ui.selectable_value(
@@ -3398,26 +3557,29 @@ impl RawPickerApp {
                 }
                 if let Some(ref ok) = self.jpg_export_dialog.success_message {
                     ui.add_space(6.0);
-                    ui.colored_label(egui::Color32::from_rgb(16, 185, 129), ok);
+                    ui.colored_label(ui::theme::PRIMARY, ok);
                 }
                 if let Some(ref err) = self.jpg_export_dialog.error_message {
                     ui.add_space(6.0);
-                    ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+                    ui.colored_label(ui::theme::REJECT, err);
                 }
-
-                ui.add_space(10.0);
-                ui.separator();
+            },
+            |ui| {
                 ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{target_count} files"))
+                            .font(ui::theme::font_mono(11.5))
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let export_btn = egui::Button::new(
-                            egui::RichText::new(format!("Export {target_count} JPGs"))
-                                .color(egui::Color32::WHITE)
-                                .strong(),
+                        if ui::widgets::studio_cta_button(
+                            ui,
+                            &format!("Export {target_count} JPGs"),
+                            Some(ui::icons::Icon::Download),
+                            !running && target_count > 0,
+                            false,
                         )
-                        .fill(egui::Color32::from_rgb(15, 118, 110));
-                        if ui
-                            .add_enabled(!running && target_count > 0, export_btn)
-                            .clicked()
+                        .clicked()
                         {
                             trigger_export = true;
                         }
@@ -3426,12 +3588,15 @@ impl RawPickerApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if trigger_export {
             self.start_export_jpg(ctx);
         }
-        self.jpg_export_dialog.open = open && !close_clicked;
+        if (scrim_close && !running) || close_clicked {
+            self.jpg_export_dialog.open = false;
+        }
     }
 }
 
@@ -3672,18 +3837,34 @@ impl RawPickerApp {
         if !self.gdrive.open {
             return;
         }
-        let mut open = true;
-        egui::Window::new("Backup to Google Drive")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(480.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.render_gdrive_contents(ui, ctx);
+        let busy = self.gdrive_busy();
+        let mut close_clicked = false;
+        let scrim_close = ui::widgets::show_studio_modal(
+            ctx,
+            "gdrive_backup_modal",
+            560.0,
+            "Backup to Google Drive",
+            "Pre-flight SHA-256 deduplicated RAW backup",
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(460.0)
+                    .show(ui, |ui| {
+                        self.render_gdrive_contents(ui, ctx);
+                    });
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!busy, egui::Button::new("Close")).clicked() {
+                            close_clicked = true;
+                        }
+                    });
                 });
-            });
-        self.gdrive.open = open;
+            },
+        );
+        if (scrim_close && !busy) || close_clicked {
+            self.gdrive.open = false;
+        }
     }
 
     fn render_gdrive_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3985,6 +4166,13 @@ impl eframe::App for RawPickerApp {
         self.save_current_triage();
     }
 
+    #[cfg(feature = "mcp")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(mcp) = self.mcp.as_mut() {
+            mcp.raw_input_hook(ctx, raw_input);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_thumb_events(ctx);
         self.drain_worker_events(ctx);
@@ -3996,239 +4184,373 @@ impl eframe::App for RawPickerApp {
         self.handle_keyboard(ctx);
         self.maybe_dispatch_prefetch(ctx);
 
-        // Top toolbar
+        // TopNavBar (44px, #1e2023, 1px #3c4a42 bottom hairline — DESIGN.md §4.1)
+        self.render_top_nav_bar(ctx);
+
+        // Bottom Status Bar (36px, #111317, 1px #262930 top hairline — DESIGN.md §4.2)
+        self.render_status_bar(ctx);
+
+        if self.files.is_empty() {
+            // Empty & Welcome State (DESIGN.md §5.8): hide Inspector & Filmstrip
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(ui::theme::SURFACE_LOWEST))
+                .show(ctx, |ui| {
+                    self.render_welcome_state(ui);
+                });
+        } else {
+            match self.view_mode {
+                ViewMode::Single => {
+                    // Right inspector panel (360px, #1e2023, 1px #3c4a42 left hairline)
+                    egui::SidePanel::right("inspector")
+                        .exact_width(SIDE_PANEL_WIDTH)
+                        .resizable(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(ui::theme::SURFACE_CONTAINER)
+                                .inner_margin(egui::Margin::symmetric(14, 10)),
+                        )
+                        .show(ctx, |ui| {
+                            // 1px left hairline
+                            let r = ui.max_rect().expand2(egui::vec2(14.0, 10.0));
+                            ui.painter().line_segment(
+                                [r.left_top(), r.left_bottom()],
+                                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                            );
+                            egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    self.render_side_panel(ui);
+                                });
+                        });
+
+                    // Bottom thumbnail filmstrip (96px, #1a1c1f, 1px #3c4a42 top hairline)
+                    egui::TopBottomPanel::bottom("filmstrip")
+                        .exact_height(BOTTOM_PANEL_HEIGHT)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(ui::theme::SURFACE_LOW)
+                                .inner_margin(egui::Margin::symmetric(12, 8)),
+                        )
+                        .show(ctx, |ui| {
+                            let r = ui.max_rect().expand2(egui::vec2(12.0, 8.0));
+                            ui.painter().line_segment(
+                                [r.left_top(), r.right_top()],
+                                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                            );
+                            self.render_filmstrip(ui);
+                        });
+
+                    // Central image viewport (#0c0e11)
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(ui::theme::SURFACE_LOWEST))
+                        .show(ctx, |ui| {
+                            self.render_viewport(ui);
+                        });
+                }
+                ViewMode::Grid => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(ui::theme::SURFACE_LOWEST))
+                        .show(ctx, |ui| {
+                            self.render_grid_view(ui);
+                        });
+                }
+            }
+        }
+
+        if self.overflow_popover_open {
+            self.render_overflow_popover(ctx);
+        }
+
+        self.render_gdrive_window(ctx);
+        self.render_batch_bl_export_window(ctx);
+        self.render_export_jpg_window(ctx);
+
+        #[cfg(feature = "mcp")]
+        if let Some(mcp) = self.mcp.as_mut() {
+            mcp.post_update(ctx);
+        }
+    }
+}
+
+impl RawPickerApp {
+    fn render_top_nav_bar(&mut self, ctx: &egui::Context) {
+        let has_files = !self.files.is_empty();
+        let in_single = has_files && self.view_mode == ViewMode::Single;
+        let has_photo = in_single && self.current_photo().is_some();
+
         egui::TopBottomPanel::top("top_bar")
+            .exact_height(ui::theme::TOP_BAR_HEIGHT)
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                egui::Frame::new()
+                    .fill(ui::theme::SURFACE_CONTAINER)
+                    .inner_margin(egui::Margin::symmetric(16, 6)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                ui.horizontal_wrapped(|ui| {
-                if ui.button("Open Folder...").clicked() {
-                    self.open_folder_dialog();
-                }
-
-                ui.separator();
-
-                let visible = self.visible_indices();
-                let vis_pos = self
-                    .selected_idx
-                    .and_then(|sel| visible.iter().position(|&i| i == sel));
-                let can_prev = vis_pos.is_some_and(|p| p > 0)
-                    || (vis_pos.is_none() && !visible.is_empty());
-                let can_next = vis_pos.is_some_and(|p| p + 1 < visible.len())
-                    || (vis_pos.is_none() && !visible.is_empty());
-
-                if ui.add_enabled(can_prev, egui::Button::new("Prev")).clicked() {
-                    if self.view_mode == ViewMode::Grid {
-                        self.move_grid_selection(-1);
-                    } else {
-                        self.step_selection(-1);
-                    }
-                }
-                if ui.add_enabled(can_next, egui::Button::new("Next")).clicked() {
-                    if self.view_mode == ViewMode::Grid {
-                        self.move_grid_selection(1);
-                    } else {
-                        self.step_selection(1);
-                    }
-                }
-
-                let counter = match (vis_pos, visible.len()) {
-                    (Some(pos), len) if len > 0 => {
-                        if self.triage_filter == TriageFilter::All {
-                            format!("{} / {}", pos + 1, len)
-                        } else {
-                            format!("{} / {} (filtered)", pos + 1, len)
-                        }
-                    }
-                    (_, len) if len > 0 => format!("- / {len}"),
-                    _ => "0 / 0".to_string(),
-                };
-                ui.monospace(counter);
-
-                ui.separator();
-
-                if ui
-                    .selectable_label(self.view_mode == ViewMode::Grid, "Grid [G]")
-                    .clicked()
-                {
-                    self.toggle_view_mode();
-                }
-
-                if !self.files.is_empty() && self.thumbs_done < self.files.len() {
-                    ui.separator();
-                    ui.spinner();
-                    ui.monospace(format!("Thumbs: {}/{}", self.thumbs_done, self.files.len()));
-                }
-
-                ui.separator();
-
-                let in_single = self.view_mode == ViewMode::Single;
-                let has_photo = in_single && self.current_photo().is_some();
-
-                let eff_zoom_phys = self.effective_zoom_phys();
-                let combo_selected = if self.viewport.fit_mode {
-                    viewer::zoom::fit_label(eff_zoom_phys)
-                } else {
-                    viewer::zoom::label(self.viewport.zoom_phys)
-                };
-                ui.add_enabled_ui(has_photo, |ui| {
-                    egui::ComboBox::from_id_salt("zoom_preset_combo")
-                        .width(88.0)
-                        .selected_text(combo_selected)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(self.viewport.fit_mode, "Fit")
-                                .clicked()
-                            {
-                                self.viewport = ViewportState::default();
-                            }
-                            for &preset in &viewer::zoom::PRESETS {
-                                let selected = !self.viewport.fit_mode
-                                    && (self.viewport.zoom_phys - preset).abs() < 1e-4;
-                                if ui
-                                    .selectable_label(selected, viewer::zoom::label(preset))
-                                    .clicked()
-                                {
-                                    if self.viewport.fit_mode {
-                                        self.viewport.pan_center_norm = egui::pos2(0.5, 0.5);
-                                    }
-                                    self.viewport.fit_mode = false;
-                                    self.viewport.zoom_phys = preset;
-                                }
-                            }
-                        });
-                });
-
-                ui.separator();
-
-                if ui
-                    .add_enabled(
-                        in_single,
-                        egui::Button::new("AF Box [F]").selected(self.show_af_box),
-                    )
-                    .clicked()
-                {
-                    self.show_af_box = !self.show_af_box;
-                }
-                if ui
-                    .add_enabled(
-                        in_single,
-                        egui::Button::new("Heatmap [H]").selected(self.show_heatmap),
-                    )
-                    .clicked()
-                {
-                    self.show_heatmap = !self.show_heatmap;
-                }
-                ui.add_enabled(
-                    in_single && self.show_heatmap,
-                    egui::Slider::new(&mut self.heatmap_opacity, 0.05..=1.0)
-                        .fixed_decimals(2)
-                        .text("Opacity"),
+                // Bottom 1px hairline (#3c4a42)
+                let panel_rect = ui.max_rect().expand2(egui::vec2(16.0, 6.0));
+                ui.painter().line_segment(
+                    [panel_rect.left_bottom(), panel_rect.right_bottom()],
+                    egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
                 );
 
-                ui.separator();
-                ui.label("Color:");
-                let prev_cs = self.display_color_space;
-                egui::ComboBox::from_id_salt("display_color_space")
-                    .width(92.0)
-                    .selected_text(self.display_color_space.label())
-                    .show_ui(ui, |ui| {
-                        for cs in [ColorSpace::Srgb, ColorSpace::DisplayP3, ColorSpace::AdobeRgb] {
-                            ui.selectable_value(&mut self.display_color_space, cs, cs.label());
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.horizontal_centered(|ui| {
+                    // ── Left Zone: Brand + Folder + RAW count ──────────────────
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    ui::icons::paint_icon(
+                        ui.painter(),
+                        logo_rect,
+                        ui::icons::Icon::BrandAperture,
+                        ui::theme::PRIMARY,
+                    );
+                    ui.label(
+                        egui::RichText::new("rawpicker")
+                            .font(ui::theme::font_inter_semibold(15.5))
+                            .color(ui::theme::ON_SURFACE),
+                    );
+
+                    // Vertical hairline divider
+                    let (div_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        div_rect,
+                        egui::CornerRadius::ZERO,
+                        ui::theme::OUTLINE_VARIANT,
+                    );
+
+                    if let Some(ref folder) = self.folder {
+                        let folder_name = folder
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Folder")
+                            .to_owned();
+                        let folder_btn = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (ic_r, ic_resp) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::click(),
+                                );
+                                ui::icons::paint_icon(
+                                    ui.painter(),
+                                    ic_r,
+                                    ui::icons::Icon::Folder,
+                                    ui::theme::ON_SURFACE_VARIANT,
+                                );
+                                let lbl_resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(truncate_label(&folder_name, 22))
+                                            .font(ui::theme::font_mono_medium(12.0))
+                                            .color(ui::theme::ON_SURFACE),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                ic_resp.union(lbl_resp)
+                            })
+                            .inner
+                            .on_hover_text(format!("{} (click to open another folder)", folder.display()));
+                        if folder_btn.clicked() {
+                            self.open_folder_dialog();
                         }
-                    });
-                if self.display_color_space != prev_cs {
-                    self.on_display_color_space_changed(ctx);
-                }
 
-                let show_bl_toolbar = if in_single {
-                    self.current_caps().is_some_and(|c| c.black_level_notch_fix)
-                } else {
-                    self.folder_has_bl_fix_camera()
-                };
-                if show_bl_toolbar {
-                    ui.separator();
-                    if ui
-                        .checkbox(&mut self.black_level_fix_enabled, "BL fix")
-                        .on_hover_text("Nikon Z 8 / Z 9 black-level -1 LSB notch fix")
-                        .changed()
-                    {
-                        self.on_black_level_fix_toggled();
+                        // Subtle N RAWs readout
+                        ui.label(
+                            egui::RichText::new(format!("{} RAWs", self.files.len()))
+                                .font(ui::theme::font_mono(11.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+
+                        if self.thumbs_done < self.files.len() {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Thumbs: {}/{}",
+                                    self.thumbs_done,
+                                    self.files.len()
+                                ))
+                                .font(ui::theme::font_mono(11.0))
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                        }
+                    } else {
+                        let empty_resp = ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new("No folder loaded")
+                                        .font(ui::theme::font_inter_medium(12.0))
+                                        .color(ui::theme::OUTLINE),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Click to open a folder of RAW files");
+                        if empty_resp.clicked() {
+                            self.open_folder_dialog();
+                        }
                     }
-                }
 
-                if in_single {
-                    ui.separator();
-                    let is_raw = self.display_source == DisplaySource::GpuRaw;
-                    let toggle_label = if is_raw { "RAW [R]" } else { "JPEG [R]" };
-                    if ui
-                        .add(egui::Button::new(toggle_label).selected(is_raw))
-                        .on_hover_text("Toggle Embedded JPEG / GPU 14-bit RAW [R]")
+                    ui.add_space(10.0);
+
+                    // ── Center Zone: Segmented Pill (Grid | Detail) ──
+                    let mut next_view = self.view_mode;
+                    if ui::widgets::studio_segmented_control(
+                        ui,
+                        &mut next_view,
+                        &[
+                            (ViewMode::Grid, Some(ui::icons::Icon::Grid), "Grid"),
+                            (ViewMode::Single, Some(ui::icons::Icon::Single), "Detail"),
+                        ],
+                        has_files,
+                    ) {
+                        if next_view != self.view_mode {
+                            self.toggle_view_mode();
+                        }
+                    }
+
+                    // ── Right Zone: Color, Profile, Heatmap, AF Box, Zoom, Export, Overflow ──
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        // Overflow button (···)
+                        if ui::widgets::studio_icon_button(
+                            ui,
+                            ui::icons::Icon::MoreHoriz,
+                            self.overflow_popover_open,
+                            "RAW Pipeline, Inspection & Cloud Backup",
+                        )
                         .clicked()
-                    {
-                        self.toggle_display_source();
-                    }
-
-                    if self.display_source == DisplaySource::GpuRaw {
-                        ui.separator();
-                        let mut redevelop = false;
-                        if ui
-                            .add(egui::Button::new("DCP").selected(self.raw_use_dcp))
-                            .on_hover_text("Toggle Camera Matching DCP vs Linear Matrix")
-                            .clicked()
                         {
-                            self.raw_use_dcp = !self.raw_use_dcp;
-                            redevelop = true;
+                            self.overflow_popover_open = !self.overflow_popover_open;
                         }
-                        ui.label("Profile:");
-                        if !self.dcp_library_available {
-                            ui.add_enabled_ui(false, |ui| {
-                                egui::ComboBox::from_id_salt("dcp_profile_combo")
-                                    .width(240.0)
-                                    .selected_text("(no DCP library — run dcp_import)")
-                                    .show_ui(ui, |_| {});
-                            });
+
+                        // Export JPG primary CTA
+                        if ui::widgets::studio_cta_button(
+                            ui,
+                            "Export JPG",
+                            Some(ui::icons::Icon::Download),
+                            has_files,
+                            false,
+                        )
+                        .on_hover_text("Export GPU-developed JPEG images")
+                        .clicked()
+                        {
+                            self.open_export_jpg_dialog();
+                        }
+
+                        // Zoom combo
+                        let eff_zoom_phys = self.effective_zoom_phys();
+                        let zoom_selected = if !has_photo || self.viewport.fit_mode {
+                            if has_photo {
+                                viewer::zoom::fit_label(eff_zoom_phys)
+                            } else {
+                                "Fit".to_owned()
+                            }
                         } else {
-                            let current_cam = self.current_photo().and_then(|p| {
-                                let model = p.exif.camera_model.as_deref()?.trim();
-                                if model.is_empty() {
-                                    return None;
-                                }
-                                let make = p
-                                    .exif
-                                    .camera_make
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string();
-                                Some((make, model.to_string()))
-                            });
-                            let available_dcps: Vec<PathBuf> =
-                                if let Some((ref make, ref model)) = current_cam {
-                                    self.dcp_list_cache
-                                        .entry((make.clone(), model.clone()))
-                                        .or_insert_with(|| dcp::list_camera_dcps(make, model))
-                                        .clone()
-                                } else {
-                                    Vec::new()
-                                };
-                            let model_key = current_cam.as_ref().map(|(_, m)| m.clone());
-                            let prev_choice = model_key
-                                .as_ref()
-                                .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten());
-                            let mut next_choice = prev_choice.clone();
-                            let selected_text = prev_choice
-                                .as_ref()
-                                .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| "Auto".to_string());
-                            ui.add_enabled_ui(model_key.is_some(), |ui| {
+                            viewer::zoom::label(self.viewport.zoom_phys)
+                        };
+                        ui.add_enabled_ui(has_photo, |ui| {
+                            egui::ComboBox::from_id_salt("zoom_preset_combo")
+                                .width(68.0)
+                                .selected_text(zoom_selected)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(self.viewport.fit_mode, "Fit")
+                                        .clicked()
+                                    {
+                                        self.viewport = ViewportState::default();
+                                    }
+                                    for &preset in &viewer::zoom::PRESETS {
+                                        let selected = !self.viewport.fit_mode
+                                            && (self.viewport.zoom_phys - preset).abs() < 1e-4;
+                                        if ui
+                                            .selectable_label(selected, viewer::zoom::label(preset))
+                                            .clicked()
+                                        {
+                                            if self.viewport.fit_mode {
+                                                self.viewport.pan_center_norm =
+                                                    egui::pos2(0.5, 0.5);
+                                            }
+                                            self.viewport.fit_mode = false;
+                                            self.viewport.zoom_phys = preset;
+                                        }
+                                    }
+                                });
+                        });
+
+                        // AF Box toggle
+                        if ui::widgets::studio_toggle_pill(
+                            ui,
+                            "AF Box",
+                            Some(ui::icons::Icon::Focus),
+                            self.show_af_box,
+                            has_files,
+                        )
+                        .on_hover_text("Toggle AF Box overlay [F]")
+                        .clicked()
+                        {
+                            self.show_af_box = !self.show_af_box;
+                        }
+
+                        // Heatmap toggle
+                        if ui::widgets::studio_toggle_pill(
+                            ui,
+                            "Heatmap",
+                            Some(ui::icons::Icon::Heatmap),
+                            self.show_heatmap,
+                            in_single,
+                        )
+                        .on_hover_text("Toggle Focus Sharpness Heatmap [H]")
+                        .clicked()
+                        {
+                            self.show_heatmap = !self.show_heatmap;
+                        }
+
+                        // Profile combo (Auto / DCP list)
+                        let current_cam = self.current_photo().and_then(|p| {
+                            let model = p.exif.camera_model.as_deref()?.trim();
+                            if model.is_empty() {
+                                return None;
+                            }
+                            let make = p
+                                .exif
+                                .camera_make
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            Some((make, model.to_string()))
+                        });
+                        let available_dcps: Vec<PathBuf> = if self.dcp_library_available {
+                            if let Some((ref make, ref model)) = current_cam {
+                                self.dcp_list_cache
+                                    .entry((make.clone(), model.clone()))
+                                    .or_insert_with(|| dcp::list_camera_dcps(make, model))
+                                    .clone()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let model_key = current_cam.as_ref().map(|(_, m)| m.clone());
+                        let prev_choice = model_key
+                            .as_ref()
+                            .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten());
+                        let mut next_choice = prev_choice.clone();
+                        let profile_label = prev_choice
+                            .as_ref()
+                            .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+                            .map(|s| format!("Profile: {}", truncate_label(s, 14)))
+                            .unwrap_or_else(|| "Profile: Auto".to_owned());
+                        ui.add_enabled_ui(
+                            has_files && self.dcp_library_available && model_key.is_some(),
+                            |ui| {
                                 egui::ComboBox::from_id_salt("dcp_profile_combo")
-                                    .width(200.0)
-                                    .selected_text(selected_text)
+                                    .width(108.0)
+                                    .selected_text(profile_label)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut next_choice, None, "Auto");
                                         for dcp_path in &available_dcps {
@@ -4243,178 +4565,582 @@ impl eframe::App for RawPickerApp {
                                             );
                                         }
                                     });
-                            });
-                            if let Some(ref model) = model_key {
-                                if next_choice != prev_choice {
-                                    self.dcp_choice_by_model.insert(model.clone(), next_choice);
-                                    if self.raw_use_dcp {
-                                        redevelop = true;
-                                    }
+                            },
+                        );
+                        if let Some(ref model) = model_key {
+                            if next_choice != prev_choice {
+                                self.dcp_choice_by_model.insert(model.clone(), next_choice);
+                                if self.raw_use_dcp {
+                                    self.request_redevelop_raw();
                                 }
                             }
                         }
-                        let show_lut_combo = self
-                            .current_caps()
-                            .is_none_or(|c| c.picture_control_lut);
-                        if show_lut_combo {
-                            ui.label("LUT:");
-                            let prev_lut = self.raw_use_cube_lut;
-                            let lut_label = if self.raw_use_cube_lut {
-                                "Auto (NX)"
-                            } else {
-                                "Off"
-                            };
-                            egui::ComboBox::from_id_salt("raw_lut_mode")
-                                .width(96.0)
-                                .selected_text(lut_label)
+
+                        // Color Space combo
+                        let prev_cs = self.display_color_space;
+                        ui.add_enabled_ui(has_files, |ui| {
+                            egui::ComboBox::from_id_salt("display_color_space")
+                                .width(102.0)
+                                .selected_text(format!(
+                                    "Color: {}",
+                                    self.display_color_space.label()
+                                ))
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.raw_use_cube_lut,
-                                        true,
-                                        "Auto (NX)",
-                                    );
-                                    ui.selectable_value(&mut self.raw_use_cube_lut, false, "Off");
+                                    for cs in [
+                                        ColorSpace::Srgb,
+                                        ColorSpace::DisplayP3,
+                                        ColorSpace::AdobeRgb,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.display_color_space,
+                                            cs,
+                                            cs.label(),
+                                        );
+                                    }
                                 });
-                            if self.raw_use_cube_lut != prev_lut {
-                                redevelop = true;
-                            }
-                        }
-                        ui.label("EV:");
-                        let ev_resp = ui.add(
-                            egui::Slider::new(&mut self.raw_exposure_ev, -3.0..=3.0)
-                                .step_by(0.1)
-                                .fixed_decimals(1),
-                        );
-                        if ev_resp.changed() {
-                            redevelop = true;
-                        }
-                        if ui.button("0 EV").clicked() && self.raw_exposure_ev.abs() > 1e-4 {
-                            self.raw_exposure_ev = 0.0;
-                            redevelop = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.raw_show_clip, "RAW Clip [C]")
-                            .changed()
-                        {
-                            redevelop = true;
-                        }
-                        if redevelop {
-                            self.request_redevelop_raw();
-                        }
-                    }
-                }
-
-                if !self.files.is_empty() {
-                    ui.separator();
-                    let export_jpg_btn = egui::Button::new(
-                        egui::RichText::new("Export JPG")
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(egui::Color32::from_rgb(15, 118, 110));
-                    if ui
-                        .add(export_jpg_btn)
-                        .on_hover_text("Export GPU-developed JPEG images")
-                        .clicked()
-                    {
-                        self.open_export_jpg_dialog();
-                    }
-                }
-
-                if let Some(ref err) = self.status_error {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
-                    });
-                }
-            });
-        });
-
-        // Slim status bar (declared before the filmstrip so it sits at the very bottom)
-        self.render_status_bar(ctx);
-
-        match self.view_mode {
-            ViewMode::Single => {
-                // Bottom thumbnail filmstrip
-                egui::TopBottomPanel::bottom("filmstrip")
-                    .exact_height(BOTTOM_PANEL_HEIGHT)
-                    .frame(
-                        egui::Frame::side_top_panel(&ctx.style())
-                            .inner_margin(egui::Margin::symmetric(8, 6)),
-                    )
-                    .show(ctx, |ui| {
-                        self.render_filmstrip(ui);
-                    });
-
-                // Right inspector panel
-                egui::SidePanel::right("inspector")
-                    .exact_width(SIDE_PANEL_WIDTH)
-                    .resizable(false)
-                    .frame(
-                        egui::Frame::side_top_panel(&ctx.style())
-                            .inner_margin(egui::Margin::symmetric(12, 10)),
-                    )
-                    .show(ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            self.render_side_panel(ui);
                         });
+                        if self.display_color_space != prev_cs {
+                            self.on_display_color_space_changed(ctx);
+                        }
                     });
+                });
+            });
+    }
 
-                // Central image viewport
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(egui::Color32::from_gray(18)))
-                    .show(ctx, |ui| {
-                        self.render_viewport(ui);
+    fn render_overflow_popover(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.overflow_popover_open = false;
+            return;
+        }
+        let screen = ctx.content_rect();
+        let popover_w = 280.0;
+        let anchor_pos = egui::pos2(
+            (screen.right() - popover_w - 16.0).max(8.0),
+            ui::theme::TOP_BAR_HEIGHT + 6.0,
+        );
+
+        let mut redevelop = false;
+        let mut bl_toggled = false;
+        let mut open_gdrive = false;
+
+        let resp = egui::Area::new(egui::Id::new("topnav_overflow_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor_pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui::theme::SURFACE_CONTAINER)
+                    .stroke(egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .shadow(ui::theme::popup_shadow())
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(popover_w - 28.0);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        // Section 1: RAW PIPELINE
+                        ui.label(
+                            egui::RichText::new("RAW PIPELINE")
+                                .font(ui::theme::font_inter_semibold(10.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+
+                        // Camera Matching DCP
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    egui::RichText::new("Camera Matching DCP")
+                                        .font(ui::theme::font_inter_medium(12.5))
+                                        .color(ui::theme::ON_SURFACE),
+                                );
+                                let active_profile = self
+                                    .current_photo()
+                                    .and_then(|p| p.raw_preview.as_ref())
+                                    .and_then(|r| r.dcp_override.as_deref())
+                                    .and_then(|p| p.file_stem())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Auto");
+                                ui.label(
+                                    egui::RichText::new(format!("Active: {active_profile}"))
+                                        .font(ui::theme::font_mono(10.5))
+                                        .color(ui::theme::OUTLINE),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui::widgets::studio_switch(
+                                        ui,
+                                        &mut self.raw_use_dcp,
+                                        ui::theme::PRIMARY_CONTAINER,
+                                        "Camera Matching DCP",
+                                    )
+                                    .changed()
+                                    {
+                                        redevelop = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        // Picture Control LUT
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Picture Control LUT")
+                                    .font(ui::theme::font_inter_medium(12.5))
+                                    .color(ui::theme::ON_SURFACE),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let mut lut = self.raw_use_cube_lut;
+                                    if ui::widgets::studio_segmented_control(
+                                        ui,
+                                        &mut lut,
+                                        &[(true, None, "Auto (NX)"), (false, None, "Off")],
+                                        true,
+                                    ) {
+                                        self.raw_use_cube_lut = lut;
+                                        redevelop = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        // Black Level Fix (-1 LSB)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Black Level Fix (-1 LSB)")
+                                    .font(ui::theme::font_inter_medium(12.5))
+                                    .color(ui::theme::ON_SURFACE),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui::widgets::studio_switch(
+                                        ui,
+                                        &mut self.black_level_fix_enabled,
+                                        ui::theme::AMBER,
+                                        "Black Level Fix",
+                                    )
+                                    .changed()
+                                    {
+                                        bl_toggled = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        // Divider
+                        let (d1, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 1.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            d1,
+                            egui::CornerRadius::ZERO,
+                            ui::theme::OUTLINE_VARIANT,
+                        );
+
+                        // Section 2: INSPECTION
+                        ui.label(
+                            egui::RichText::new("INSPECTION")
+                                .font(ui::theme::font_inter_semibold(10.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("RAW Clipping Warning")
+                                    .font(ui::theme::font_inter_medium(12.5))
+                                    .color(ui::theme::ON_SURFACE),
+                            );
+                            let (dots_r, _) = ui.allocate_exact_size(
+                                egui::vec2(16.0, 12.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                egui::pos2(dots_r.left() + 4.0, dots_r.center().y),
+                                3.0,
+                                ui::theme::DANGER_RED,
+                            );
+                            ui.painter().circle_filled(
+                                egui::pos2(dots_r.left() + 12.0, dots_r.center().y),
+                                3.0,
+                                ui::theme::CANON_BLUE,
+                            );
+                            ui.label(
+                                egui::RichText::new("[C]")
+                                    .font(ui::theme::font_mono(10.5))
+                                    .color(ui::theme::OUTLINE),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui::widgets::studio_switch(
+                                        ui,
+                                        &mut self.raw_show_clip,
+                                        ui::theme::PRIMARY_CONTAINER,
+                                        "RAW Clipping Warning",
+                                    )
+                                    .changed()
+                                    {
+                                        redevelop = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        // Divider
+                        let (d2, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 1.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            d2,
+                            egui::CornerRadius::ZERO,
+                            ui::theme::OUTLINE_VARIANT,
+                        );
+
+                        // Section 3: CLOUD & TOOLS
+                        ui.label(
+                            egui::RichText::new("CLOUD & TOOLS")
+                                .font(ui::theme::font_inter_semibold(10.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+
+                        let (row_r, row_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 28.0),
+                            egui::Sense::click(),
+                        );
+                        row_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                "Backup to Google Drive...",
+                            )
+                        });
+                        if row_resp.hovered() {
+                            ui.painter().rect_filled(
+                                row_r,
+                                egui::CornerRadius::same(6),
+                                ui::theme::SURFACE_HIGH,
+                            );
+                        }
+                        let ic_r = egui::Rect::from_center_size(
+                            egui::pos2(row_r.left() + 10.0, row_r.center().y),
+                            egui::vec2(14.0, 14.0),
+                        );
+                        ui::icons::paint_icon(
+                            ui.painter(),
+                            ic_r,
+                            ui::icons::Icon::Cloud,
+                            ui::theme::ON_SURFACE_VARIANT,
+                        );
+                        ui.painter().text(
+                            egui::pos2(row_r.left() + 24.0, row_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Backup to Google Drive...",
+                            ui::theme::font_inter_medium(12.5),
+                            ui::theme::ON_SURFACE,
+                        );
+                        ui.painter().text(
+                            egui::pos2(row_r.right() - 6.0, row_r.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            "\u{203A}",
+                            ui::theme::font_inter_medium(14.0),
+                            ui::theme::OUTLINE,
+                        );
+                        if row_resp.clicked() {
+                            open_gdrive = true;
+                        }
                     });
-            }
-            ViewMode::Grid => {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(egui::Color32::from_gray(18)))
-                    .show(ctx, |ui| {
-                        self.render_grid_view(ui);
-                    });
+            });
+
+        if bl_toggled {
+            self.on_black_level_fix_toggled();
+        }
+        if redevelop {
+            self.request_redevelop_raw();
+        }
+        if open_gdrive {
+            self.overflow_popover_open = false;
+            self.open_gdrive_dialog(ctx);
+        } else if ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                let top_right_zone = egui::Rect::from_min_max(
+                    egui::pos2(screen.right() - 60.0, 0.0),
+                    egui::pos2(screen.right(), ui::theme::TOP_BAR_HEIGHT),
+                );
+                if !resp.response.rect.contains(pos) && !top_right_zone.contains(pos) {
+                    self.overflow_popover_open = false;
+                }
             }
         }
-
-        self.render_gdrive_window(ctx);
-        self.render_batch_bl_export_window(ctx);
-        self.render_export_jpg_window(ctx);
     }
-}
 
-impl RawPickerApp {
+    fn render_welcome_state(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_rect_before_wrap();
+        let card_w = 460.0_f32.min(avail.width() - 32.0);
+
+        ui.vertical_centered(|ui| {
+            let top_pad = ((avail.height() - 310.0) * 0.45).max(32.0);
+            ui.add_space(top_pad);
+
+            egui::Frame::new()
+                .fill(ui::theme::SURFACE_LOW)
+                .stroke(egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(32, 32))
+                .show(ui, |ui| {
+                    ui.set_width(card_w - 64.0);
+                    ui.vertical_centered(|ui| {
+                        // Emblem box
+                        let (emblem_r, _) =
+                            ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                        ui.painter().rect(
+                            emblem_r,
+                            egui::CornerRadius::same(10),
+                            ui::theme::SURFACE_LOWEST,
+                            egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui::icons::paint_icon(
+                            ui.painter(),
+                            emblem_r.shrink(11.0),
+                            ui::icons::Icon::BrandAperture,
+                            ui::theme::PRIMARY,
+                        );
+
+                        ui.add_space(16.0);
+                        ui.label(
+                            egui::RichText::new("rawpicker")
+                                .font(ui::theme::font_inter_semibold(20.0))
+                                .color(ui::theme::ON_SURFACE),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("14-bit RAW Focus Culling & Optical Inspection")
+                                .font(egui::FontId::proportional(13.0))
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                        );
+
+                        ui.add_space(16.0);
+                        // Format pills (.NEF .ARW .CR3 .ORF)
+                        ui.horizontal(|ui| {
+                            let pill_row_w = 4.0 * 52.0 + 3.0 * 8.0;
+                            let pad = ((ui.available_width() - pill_row_w) * 0.5).max(0.0);
+                            ui.add_space(pad);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for ext in [".NEF", ".ARW", ".CR3", ".ORF"] {
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(52.0, 24.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    r,
+                                    egui::CornerRadius::same(4),
+                                    ui::theme::SURFACE_LOWEST,
+                                    egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    ext,
+                                    ui::theme::font_mono(11.0),
+                                    ui::theme::ON_SURFACE_VARIANT,
+                                );
+                            }
+                        });
+
+                        ui.add_space(20.0);
+                        if ui::widgets::studio_cta_button(
+                            ui,
+                            "Open Folder...",
+                            Some(ui::icons::Icon::Folder),
+                            true,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.open_folder_dialog();
+                        }
+
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Tip: pass a folder path as CLI argument 1 — rawpicker /path/to/raws",
+                            )
+                            .font(ui::theme::font_mono(11.0))
+                            .color(ui::theme::OUTLINE),
+                        );
+
+                        if let Some(ref err) = self.status_error {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .font(egui::FontId::proportional(12.0))
+                                    .color(ui::theme::REJECT),
+                            );
+                        }
+                    });
+                });
+        });
+    }
+
     fn render_status_bar(&self, ctx: &egui::Context) {
         let (total, picked, rejected, unmarked) = self.grid_counts;
         let bl_issue = self.bl_issue_count;
         let bl_fixed = self.bl_fixed_count;
-        let hints = match self.view_mode {
-            ViewMode::Grid => "[P] Pick  [X] Reject  [U] Clear  [Enter] Single View",
-            ViewMode::Single => "[G] Grid View",
-        };
+
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(24.0)
+            .exact_height(ui::theme::STATUS_BAR_HEIGHT)
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(10, 3)),
+                egui::Frame::new()
+                    .fill(ui::theme::SURFACE)
+                    .inner_margin(egui::Margin::symmetric(16, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.small(format!(
-                        "{total} RAWs \u{B7} {picked} Picked \u{B7} {rejected} Rejected \u{B7} {unmarked} Unmarked"
-                    ));
-                    if bl_issue > 0 {
-                        ui.small(
-                            egui::RichText::new(format!("{bl_issue} BL Issue"))
-                                .color(egui::Color32::from_rgb(245, 158, 11)),
+                // Top 1px hairline (#262930)
+                let panel_rect = ui.max_rect().expand2(egui::vec2(16.0, 4.0));
+                ui.painter().line_segment(
+                    [panel_rect.left_top(), panel_rect.right_top()],
+                    egui::Stroke::new(1.0, ui::theme::STATUS_BORDER),
+                );
+
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if total == 0 {
+                        ui.label(
+                            egui::RichText::new("0 RAW files loaded")
+                                .font(ui::theme::font_mono(11.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+                    } else {
+                        let loaded_text = if self.folder_total_bytes > 0 {
+                            format!(
+                                "{total} RAW files loaded ({})",
+                                format_byte_size(self.folder_total_bytes)
+                            )
+                        } else {
+                            format!("{total} RAW files loaded")
+                        };
+                        ui.label(
+                            egui::RichText::new(loaded_text)
+                                .font(ui::theme::font_mono(11.0))
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                        );
+                        ui.label(
+                            egui::RichText::new("\u{B7}")
+                                .font(ui::theme::font_mono(11.5))
+                                .color(ui::theme::OUTLINE),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{picked} Picked"))
+                                .font(ui::theme::font_mono(11.5))
+                                .color(ui::theme::PRIMARY),
+                        );
+                        ui.label(
+                            egui::RichText::new("\u{B7}")
+                                .font(ui::theme::font_mono(11.5))
+                                .color(ui::theme::OUTLINE),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{rejected} Rejected"))
+                                .font(ui::theme::font_mono(11.5))
+                                .color(ui::theme::REJECT),
+                        );
+                        ui.label(
+                            egui::RichText::new("\u{B7}")
+                                .font(ui::theme::font_mono(11.5))
+                                .color(ui::theme::OUTLINE),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{unmarked} Unmarked"))
+                                .font(ui::theme::font_mono(11.5))
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                        );
+                        if bl_issue > 0 {
+                            ui.label(
+                                egui::RichText::new("\u{B7}")
+                                    .font(ui::theme::font_mono(11.5))
+                                    .color(ui::theme::OUTLINE),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{bl_issue} BL Issue"))
+                                    .font(ui::theme::font_mono(11.5))
+                                    .color(ui::theme::AMBER),
+                            );
+                        }
+                        if bl_fixed > 0 {
+                            ui.label(
+                                egui::RichText::new("\u{B7}")
+                                    .font(ui::theme::font_mono(11.5))
+                                    .color(ui::theme::OUTLINE),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{bl_fixed} Z8 BL Fixed"))
+                                    .font(ui::theme::font_mono(11.5))
+                                    .color(ui::theme::AMBER),
+                            );
+                        }
+                    }
+
+                    if let Some(ref err) = self.status_error {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(egui::FontId::proportional(11.5))
+                                .color(ui::theme::REJECT),
                         );
                     }
-                    if bl_fixed > 0 {
-                        ui.small(
-                            egui::RichText::new(format!("{bl_fixed} BL Fixed"))
-                                .color(egui::Color32::from_rgb(94, 234, 212)),
-                        );
-                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.small(hints);
+                        let mut job = egui::text::LayoutJob::default();
+                        let hints: &[(&str, &str)] = match self.view_mode {
+                            ViewMode::Grid => &[
+                                ("P", "Pick"),
+                                ("X", "Reject"),
+                                ("U", "Clear"),
+                                ("Enter", "Detail View"),
+                            ],
+                            ViewMode::Single => &[
+                                ("P", "Pick"),
+                                ("X", "Reject"),
+                                ("U", "Clear"),
+                                ("G", "Grid View"),
+                            ],
+                        };
+                        for (i, (k, act)) in hints.iter().enumerate() {
+                            if i > 0 {
+                                job.append(
+                                    "   ",
+                                    0.0,
+                                    egui::TextFormat::simple(
+                                        ui::theme::font_mono(11.0),
+                                        ui::theme::OUTLINE,
+                                    ),
+                                );
+                            }
+                            job.append(
+                                &format!("[{k}]"),
+                                0.0,
+                                egui::TextFormat::simple(
+                                    ui::theme::font_mono(11.0),
+                                    ui::theme::ON_SURFACE_VARIANT,
+                                ),
+                            );
+                            job.append(
+                                &format!(" {act}"),
+                                0.0,
+                                egui::TextFormat::simple(
+                                    ui::theme::font_mono(11.0),
+                                    ui::theme::OUTLINE,
+                                ),
+                            );
+                        }
+                        ui.label(job);
                     });
                 });
             });
@@ -4471,36 +5197,142 @@ impl RawPickerApp {
 
     fn render_filter_buttons(&mut self, ui: &mut egui::Ui) {
         let (all, picked, rejected, unmarked) = self.triage_counts();
-        let amber = egui::Color32::from_rgb(245, 158, 11);
-        let filters = [
-            (TriageFilter::All, format!("All ({all})")),
-            (TriageFilter::Picked, format!("Picked ({picked})")),
-            (TriageFilter::Rejected, format!("Rejected ({rejected})")),
-            (TriageFilter::Unmarked, format!("Unmarked ({unmarked})")),
+        let filters: [(TriageFilter, egui::Color32, String, bool); 4] = [
+            (
+                TriageFilter::All,
+                ui::theme::ON_SURFACE_VARIANT,
+                format!("All ({all})"),
+                false,
+            ),
+            (
+                TriageFilter::Picked,
+                ui::theme::PRIMARY,
+                format!("Picked ({picked})"),
+                true,
+            ),
+            (
+                TriageFilter::Rejected,
+                ui::theme::REJECT,
+                format!("Rejected ({rejected})"),
+                true,
+            ),
+            (
+                TriageFilter::Unmarked,
+                ui::theme::OUTLINE,
+                format!("Unmarked ({unmarked})"),
+                false,
+            ),
         ];
-        for (f, label) in filters {
+
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (f, dot_color, label, semantic_tint) in filters {
             let active = self.triage_filter == f;
-            let text = match (active, f) {
-                (true, TriageFilter::Picked) => egui::RichText::new(label).color(PICK_FG).strong(),
-                (true, TriageFilter::Rejected) => {
-                    egui::RichText::new(label).color(REJECT_FG).strong()
-                }
-                _ => egui::RichText::new(label),
+            let fg = if semantic_tint {
+                dot_color
+            } else if active {
+                ui::theme::ON_SURFACE
+            } else {
+                ui::theme::ON_SURFACE_VARIANT
             };
-            if ui.selectable_label(active, text).clicked() {
+            let galley = ui.painter().layout_no_wrap(
+                label.clone(),
+                if active {
+                    ui::theme::font_inter_semibold(11.5)
+                } else {
+                    ui::theme::font_inter_medium(11.5)
+                },
+                fg,
+            );
+            let w = 10.0 + 12.0 + galley.size().x + 10.0;
+            let h = 26.0;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, &label)
+            });
+
+            let (bg, border) = match f {
+                TriageFilter::Picked => (
+                    ui::theme::PRIMARY_TINT_BG,
+                    if active {
+                        ui::theme::PRIMARY
+                    } else {
+                        ui::theme::PRIMARY_TINT_BORDER
+                    },
+                ),
+                TriageFilter::Rejected => (
+                    ui::theme::REJECT_TINT_BG,
+                    if active {
+                        ui::theme::REJECT
+                    } else {
+                        ui::theme::REJECT_TINT_BORDER
+                    },
+                ),
+                _ => {
+                    if active {
+                        (ui::theme::SURFACE_HIGH, ui::theme::OUTLINE)
+                    } else if resp.hovered() {
+                        (ui::theme::SURFACE_CONTAINER, ui::theme::OUTLINE_VARIANT)
+                    } else {
+                        (ui::theme::SURFACE_LOWEST, ui::theme::OUTLINE_VARIANT)
+                    }
+                }
+            };
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(6),
+                bg,
+                egui::Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+
+            ui.painter()
+                .circle_filled(egui::pos2(rect.left() + 13.0, rect.center().y), 3.0, dot_color);
+            ui.painter().galley(
+                egui::pos2(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+
+            if resp.clicked() {
                 self.set_triage_filter(f);
             }
         }
-        if self.bl_issue_count > 0 || self.folder_has_bl_fix_camera() {
+
+        if self.bl_issue_count > 0 {
             let active = self.triage_filter == TriageFilter::BlIssue;
-            let label = egui::RichText::new(format!("\u{26A0} BL Issue ({})", self.bl_issue_count))
-                .color(amber);
-            let label = if active { label.strong() } else { label };
-            let btn = egui::Button::new(label)
-                .selected(active)
-                .stroke(egui::Stroke::new(1.0, amber));
-            if ui
-                .add(btn)
+            let label = format!("BL Issue ({})", self.bl_issue_count);
+            let galley = ui.painter().layout_no_wrap(
+                label.clone(),
+                ui::theme::font_inter_medium(12.0),
+                ui::theme::AMBER,
+            );
+            let w = 10.0 + 12.0 + galley.size().x + 10.0;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, &label)
+            });
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(6),
+                if active {
+                    ui::theme::AMBER_DARK_BG
+                } else {
+                    ui::theme::AMBER_CARD_BG
+                },
+                egui::Stroke::new(1.0, ui::theme::AMBER_BORDER),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().circle_filled(
+                egui::pos2(rect.left() + 13.0, rect.center().y),
+                3.2,
+                ui::theme::AMBER,
+            );
+            ui.painter().galley(
+                egui::pos2(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                ui::theme::AMBER,
+            );
+            if resp
                 .on_hover_text("Z8/Z9 black-level notch detected and not yet exported as fixed")
                 .clicked()
             {
@@ -4511,125 +5343,186 @@ impl RawPickerApp {
 
     fn render_grid_view(&mut self, ui: &mut egui::Ui) {
         if self.files.is_empty() {
-            let viewport_rect = ui.available_rect_before_wrap();
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space((viewport_rect.height() * 0.35).max(20.0));
-                    ui.heading("rawpicker - RAW Focus Culling");
-                    ui.add_space(8.0);
-                    ui.weak("Open a folder of RAW (.NEF / .ARW) files or pass a path as CLI argument 1.");
-                    ui.add_space(12.0);
-                    if ui.button("Open Folder...").clicked() {
-                        self.open_folder_dialog();
-                    }
-                });
-            });
+            self.render_welcome_state(ui);
             return;
         }
 
+        // Grid sub-toolbar (#1a1c1f, border-b 1px #3c4a42, px: 16, py: 6, h-10 = 40px)
         egui::Frame::new()
-            .fill(egui::Color32::from_gray(24))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(42)))
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .fill(ui::theme::SURFACE_LOW)
+            .inner_margin(egui::Margin::symmetric(16, 6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                ui.horizontal_wrapped(|ui| {
-                    self.render_filter_buttons(ui);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        self.render_filter_buttons(ui);
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Right-to-left: first widget added is rightmost.
-                        let sharp_label = if self.min_sharpness_80 {
-                            egui::RichText::new("Sharpness >= 80%")
-                                .color(egui::Color32::from_rgb(52, 211, 153))
-                                .strong()
-                        } else {
-                            egui::RichText::new("Sharpness >= 80%")
-                        };
-                        if ui
-                            .add(egui::Button::new(sharp_label).selected(self.min_sharpness_80))
-                            .on_hover_text("Show only analyzed photos with sharpness >= 80%")
-                            .clicked()
-                        {
-                            self.min_sharpness_80 = !self.min_sharpness_80;
-                            self.grid_cache_dirty = true;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
 
-                        let prev_sort = self.sort_mode;
-                        egui::ComboBox::from_id_salt("grid_sort_combo")
-                            .width(120.0)
-                            .selected_text(format!("Sort: {}", self.sort_mode.label()))
-                            .show_ui(ui, |ui| {
-                                for mode in [
-                                    SortMode::CaptureTime,
-                                    SortMode::Filename,
-                                    SortMode::Sharpness,
-                                ] {
-                                    ui.selectable_value(&mut self.sort_mode, mode, mode.label());
-                                }
-                            });
-                        if self.sort_mode != prev_sort {
-                            self.grid_cache_dirty = true;
-                            self.scroll_grid_to_selected = true;
-                        }
-
-                        let unanalyzed_count = self
-                            .files
-                            .iter()
-                            .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
-                            .count();
-                        if self.batch_analyze_running {
-                            let stop_label = format!(
-                                "Stop ({}/{})",
-                                self.batch_analyze_done, self.batch_analyze_total
-                            );
-                            if ui.button(stop_label).clicked() {
-                                self.cancel_batch_analysis();
-                            }
-                            ui.spinner();
-                        } else {
-                            let btn_label = if unanalyzed_count == 0 {
-                                "Analyze All (Done)"
+                            // Sharpness >= 80% quick filter pill (Sky Blue accent when active)
+                            let sharp_active = self.min_sharpness_80;
+                            let sharp_fg = if sharp_active {
+                                ui::theme::SHARP_PEAK
                             } else {
-                                "Analyze All"
+                                ui::theme::ON_SURFACE_VARIANT
                             };
-                            if ui
-                                .add_enabled(unanalyzed_count > 0, egui::Button::new(btn_label))
+                            let sharp_label = "Sharpness \u{2265} 80%";
+                            let sharp_galley = ui.painter().layout_no_wrap(
+                                sharp_label.to_owned(),
+                                if sharp_active {
+                                    ui::theme::font_inter_semibold(11.5)
+                                } else {
+                                    ui::theme::font_inter_medium(11.5)
+                                },
+                                sharp_fg,
+                            );
+                            let sharp_w = 10.0 + 18.0 + sharp_galley.size().x + 10.0;
+                            let (sharp_r, sharp_resp) = ui.allocate_exact_size(
+                                egui::vec2(sharp_w, 26.0),
+                                egui::Sense::click(),
+                            );
+                            sharp_resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    sharp_active,
+                                    sharp_label,
+                                )
+                            });
+                            let (sharp_bg, sharp_border) = if sharp_active {
+                                (
+                                    ui::theme::SHARP_PEAK_TINT_BG,
+                                    ui::theme::SHARP_PEAK_TINT_BORDER,
+                                )
+                            } else if sharp_resp.hovered() {
+                                (ui::theme::SURFACE_HIGH, ui::theme::OUTLINE_VARIANT)
+                            } else {
+                                (ui::theme::SURFACE_LOWEST, ui::theme::OUTLINE_VARIANT)
+                            };
+                            ui.painter().rect(
+                                sharp_r,
+                                egui::CornerRadius::same(6),
+                                sharp_bg,
+                                egui::Stroke::new(1.0, sharp_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui::icons::paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    egui::pos2(sharp_r.left() + 16.0, sharp_r.center().y),
+                                    egui::vec2(14.0, 14.0),
+                                ),
+                                ui::icons::Icon::Focus,
+                                sharp_fg,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(
+                                    sharp_r.left() + 28.0,
+                                    sharp_r.center().y - sharp_galley.size().y * 0.5,
+                                ),
+                                sharp_galley,
+                                sharp_fg,
+                            );
+                            if sharp_resp
+                                .on_hover_text("Show only analyzed photos with sharpness >= 80%")
+                                .clicked()
+                            {
+                                self.min_sharpness_80 = !self.min_sharpness_80;
+                                self.grid_cache_dirty = true;
+                            }
+
+                            // Sort dropdown
+                            let prev_sort = self.sort_mode;
+                            egui::ComboBox::from_id_salt("grid_sort_combo")
+                                .width(136.0)
+                                .selected_text(format!("Sort: {}", self.sort_mode.label()))
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        SortMode::CaptureTime,
+                                        SortMode::Filename,
+                                        SortMode::Sharpness,
+                                    ] {
+                                        ui.selectable_value(&mut self.sort_mode, mode, mode.label());
+                                    }
+                                });
+                            if self.sort_mode != prev_sort {
+                                self.grid_cache_dirty = true;
+                                self.scroll_grid_to_selected = true;
+                            }
+
+                            // Analyze All button
+                            let unanalyzed_count = self
+                                .files
+                                .iter()
+                                .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
+                                .count();
+                            if self.batch_analyze_running {
+                                let stop_label = format!(
+                                    "Stop ({}/{})",
+                                    self.batch_analyze_done, self.batch_analyze_total
+                                );
+                                if ui::widgets::studio_toggle_pill(ui, &stop_label, None, true, true)
+                                    .clicked()
+                                {
+                                    self.cancel_batch_analysis();
+                                }
+                                ui.spinner();
+                            } else {
+                                let btn_label = if unanalyzed_count == 0 {
+                                    "Analyzed"
+                                } else {
+                                    "Analyze All"
+                                };
+                                if ui::widgets::studio_toggle_pill(
+                                    ui,
+                                    btn_label,
+                                    Some(ui::icons::Icon::Sparkle),
+                                    false,
+                                    unanalyzed_count > 0,
+                                )
                                 .on_hover_text(
                                     "Run background GPU v1.2 focus scan on unanalyzed photos",
                                 )
                                 .clicked()
-                            {
-                                self.start_batch_analysis();
+                                {
+                                    self.start_batch_analysis();
+                                }
                             }
-                        }
 
-                        if self.bl_issue_count > 0 {
-                            let bl_btn = egui::Button::new(
-                                egui::RichText::new(format!(
-                                    "Export Fixed NEF ({})",
-                                    self.bl_issue_count
-                                ))
-                                .color(egui::Color32::from_rgb(20, 14, 4))
-                                .strong(),
-                            )
-                            .fill(egui::Color32::from_rgb(245, 158, 11));
-                            if ui
-                                .add(bl_btn)
-                                .on_hover_text(
-                                    "Batch export -1 LSB black-level fixed NEFs for affected Z8/Z9 files",
+                            if self.bl_issue_count > 0 {
+                                let bl_btn = egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "Export Fixed NEF ({})",
+                                        self.bl_issue_count
+                                    ))
+                                    .font(ui::theme::font_inter_semibold(12.0))
+                                    .color(ui::theme::AMBER_DARK_BG),
                                 )
-                                .clicked()
-                            {
-                                self.open_batch_bl_export_dialog();
+                                .fill(ui::theme::AMBER)
+                                .stroke(egui::Stroke::new(1.0, ui::theme::AMBER))
+                                .corner_radius(egui::CornerRadius::same(6));
+                                if ui
+                                    .add(bl_btn)
+                                    .on_hover_text(
+                                        "Batch export -1 LSB black-level fixed NEFs for affected Z8/Z9 files",
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_batch_bl_export_dialog();
+                                }
                             }
-                        }
-                        ui.checkbox(&mut self.auto_advance, "Auto-advance")
-                            .on_hover_text(
-                                "Automatically advance to the next visible photo after Pick [P/S] or Reject [X]",
-                            );
-                    });
-                });
+                        });
+                    },
+                );
+                let bar_rect = ui.min_rect().expand2(egui::vec2(16.0, 6.0));
+                ui.painter().line_segment(
+                    [bar_rect.left_bottom(), bar_rect.right_bottom()],
+                    egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                );
             });
 
         self.refresh_grid_cache();
@@ -4637,10 +5530,16 @@ impl RawPickerApp {
         if visible.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(40.0);
-                    ui.label("No photos match the current triage filter.");
-                    ui.add_space(8.0);
-                    if ui.button("Show All").clicked() {
+                    ui.add_space(60.0);
+                    ui.label(
+                        egui::RichText::new("No photos match the current triage filter.")
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                    ui.add_space(10.0);
+                    if ui::widgets::studio_toggle_pill(ui, "Reset Filters", None, true, true)
+                        .clicked()
+                    {
+                        self.min_sharpness_80 = false;
                         self.set_triage_filter(TriageFilter::All);
                     }
                 });
@@ -4649,7 +5548,16 @@ impl RawPickerApp {
         }
 
         let avail_w = ui.available_width().max(1.0);
-        let cols = (((avail_w - GRID_SPACING) / GRID_COL_STEP_W).floor() as usize).max(1);
+        let pad_x = 12.0;
+        let gap = 12.0;
+        let cols = (((avail_w - pad_x * 2.0) / 310.0).floor() as usize).clamp(2, 6);
+        let card_w = ((avail_w - pad_x * 2.0 - gap * (cols.saturating_sub(1)) as f32)
+            / cols as f32)
+            .max(180.0);
+        let img_h = (card_w * 10.0 / 16.0).round();
+        let footer_h = 50.0;
+        let card_h = img_h + footer_h;
+
         self.grid_cols = cols;
         let num_rows = (visible.len() + cols - 1) / cols;
 
@@ -4659,73 +5567,87 @@ impl RawPickerApp {
 
         let mut click_select: Option<usize> = None;
         let mut open_single: Option<usize> = None;
+        let mut quick_triage: Option<(usize, TriageMark)> = None;
 
-        ui.add_space(GRID_SPACING);
-        let row_height = GRID_CARD_H;
-        egui::ScrollArea::vertical()
-            .id_salt("grid_scroll")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, num_rows, |ui, row_range| {
-                ui.spacing_mut().item_spacing.y = GRID_SPACING;
-                let row_step = row_height + GRID_SPACING;
-                if scroll_to_sel {
-                    if let Some(vis_pos) =
-                        selected_idx.and_then(|sel| visible.iter().position(|&i| i == sel))
-                    {
-                        let target_row = vis_pos / cols;
-                        let content_top = ui.cursor().top() - (row_range.start as f32 * row_step);
-                        let target_y = content_top + target_row as f32 * row_step;
-                        let target_rect = egui::Rect::from_min_size(
-                            egui::pos2(ui.cursor().left(), target_y),
-                            egui::vec2(100.0, row_height),
-                        );
-                        ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
-                    }
-                }
-
-                for row in row_range {
-                    ui.horizontal(|ui| {
-                        ui.add_space(GRID_SPACING);
-                        ui.spacing_mut().item_spacing.x = GRID_SPACING;
-                        for col in 0..cols {
-                            let vis_idx = row * cols + col;
-                            if vis_idx >= visible.len() {
-                                break;
-                            }
-                            let idx = visible[vis_idx];
-                            let path = &self.files[idx];
-                            let is_sel = selected_idx == Some(idx);
-                            let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
-                            let header = self.header_tags.get(idx).and_then(|h| h.as_ref());
-                            let badge = self.analyzed_badges.get(path);
-                            let mark = self.mark_for_path(path);
-                            let has_bl_issue = self.has_bl_issue_path(path);
-                            let is_bl_fixed = self.is_bl_fixed_path(path);
-
-                            let resp = draw_grid_card(
-                                ui,
-                                idx,
-                                path,
-                                thumb,
-                                header,
-                                badge,
-                                mark,
-                                is_sel,
-                                has_bl_issue,
-                                is_bl_fixed,
-                            );
-                            if resp.clicked() {
-                                click_select = Some(idx);
-                            }
-                            if resp.double_clicked() {
-                                open_single = Some(idx);
+        let row_height = card_h;
+        egui::Frame::new()
+            .fill(ui::theme::SURFACE_LOWEST)
+            .show(ui, |ui| {
+                ui.add_space(pad_x);
+                egui::ScrollArea::vertical()
+                    .id_salt("grid_scroll")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, num_rows, |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = gap;
+                        let row_step = row_height + gap;
+                        if scroll_to_sel {
+                            if let Some(vis_pos) =
+                                selected_idx.and_then(|sel| visible.iter().position(|&i| i == sel))
+                            {
+                                let target_row = vis_pos / cols;
+                                let content_top =
+                                    ui.cursor().top() - (row_range.start as f32 * row_step);
+                                let target_y = content_top + target_row as f32 * row_step;
+                                let target_rect = egui::Rect::from_min_size(
+                                    egui::pos2(ui.cursor().left(), target_y),
+                                    egui::vec2(100.0, row_height),
+                                );
+                                ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
                             }
                         }
+
+                        for row in row_range {
+                            ui.horizontal(|ui| {
+                                ui.add_space(pad_x);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for col in 0..cols {
+                                    let vis_idx = row * cols + col;
+                                    if vis_idx >= visible.len() {
+                                        break;
+                                    }
+                                    let idx = visible[vis_idx];
+                                    let path = &self.files[idx];
+                                    let is_sel = selected_idx == Some(idx);
+                                    let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
+                                    let header =
+                                        self.header_tags.get(idx).and_then(|h| h.as_ref());
+                                    let badge = self.analyzed_badges.get(path);
+                                    let mark = self.mark_for_path(path);
+                                    let has_bl_issue = self.has_bl_issue_path(path);
+                                    let is_bl_fixed = self.is_bl_fixed_path(path);
+
+                                    let (resp, triage_click) = draw_grid_card(
+                                        ui,
+                                        idx,
+                                        path,
+                                        thumb,
+                                        header,
+                                        badge,
+                                        mark,
+                                        is_sel,
+                                        has_bl_issue,
+                                        is_bl_fixed,
+                                        card_w,
+                                        img_h,
+                                        footer_h,
+                                    );
+                                    if let Some(next_mark) = triage_click {
+                                        quick_triage = Some((idx, next_mark));
+                                    } else if resp.double_clicked() {
+                                        open_single = Some(idx);
+                                    } else if resp.clicked() {
+                                        click_select = Some(idx);
+                                    }
+                                }
+                            });
+                        }
                     });
-                }
             });
 
-        if let Some(idx) = open_single {
+        if let Some((idx, next_mark)) = quick_triage {
+            self.selected_idx = Some(idx);
+            self.set_mark_for_selected(next_mark, false);
+        } else if let Some(idx) = open_single {
             if self.selected_idx != Some(idx) {
                 self.last_nav_at = Instant::now();
             }
@@ -4767,7 +5689,7 @@ impl RawPickerApp {
             .analysis
             .as_ref()
             .map(|a| a.crop_rect.2)
-            .or_else(|| photo.exif.focus_frame_dims.map(|(fw, _)| fw as usize))
+            .or_else(|| photo.exif.image_dims_exif.map(|(w, _)| w as usize))
             .unwrap_or(photo.orig_w);
         let optics_report = optics::analyze_optics_from_exif(
             &photo.exif,
@@ -4795,6 +5717,8 @@ impl RawPickerApp {
             DisplaySource::EmbeddedJpeg => match photo_caps.vendor {
                 Vendor::Nikon => "View: Embedded JPEG (Picture Control)".to_string(),
                 Vendor::Sony => "View: Embedded JPEG (Creative Style)".to_string(),
+                Vendor::Canon => "View: Embedded JPEG (Picture Style)".to_string(),
+                Vendor::Olympus => "View: Embedded JPEG (Picture Mode)".to_string(),
                 Vendor::Other => "View: Embedded JPEG".to_string(),
             },
             DisplaySource::GpuRaw => match photo.raw_preview {
@@ -4878,10 +5802,11 @@ impl RawPickerApp {
                             format!("Profile: Linear Matrix ({err})")
                         }
                     } else if let Some(ref dcp_name) = photo.dcp_profile_name {
-                        let look_tag = if photo_caps.vendor == Vendor::Sony {
-                            photo.exif.creative_style.as_deref()
-                        } else {
-                            photo.exif.picture_control_name.as_deref()
+                        let look_tag = match photo_caps.vendor {
+                            Vendor::Sony => photo.exif.creative_style.as_deref(),
+                            Vendor::Canon => photo.exif.picture_style.as_deref(),
+                            Vendor::Olympus => photo.exif.picture_mode.as_deref(),
+                            _ => photo.exif.picture_control_name.as_deref(),
                         };
                         match look_tag.map(str::trim).filter(|s| !s.is_empty()) {
                             Some(look) if !look.eq_ignore_ascii_case(dcp_name) => {
@@ -4953,10 +5878,128 @@ impl RawPickerApp {
             {
                 tip_lines.push(format!("Creative Style: {cs}"));
             }
+        } else if photo_caps.vendor == Vendor::Canon {
+            if let Some(ps) = photo
+                .exif
+                .picture_style
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tip_lines.push(format!("Picture Style: {ps}"));
+            }
+        } else if photo_caps.vendor == Vendor::Olympus {
+            if let Some(pm) = photo
+                .exif
+                .picture_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tip_lines.push(format!("Picture Mode: {pm}"));
+            }
         }
 
-        ui.add_space(4.0);
-        ui.heading(filename).on_hover_text(tip_lines.join("\n"));
+        // ── 1. Identity Header (no card): 20px mono filename + right-aligned AF pill + info icon ──
+        let info_tip = tip_lines.join("\n");
+        let af_pill_label = if photo.exif.focus_mode == FocusMode::Manual {
+            "MF · Manual".to_owned()
+        } else {
+            let mode_str = format_focus_mode(&photo.exif);
+            if mode_str.is_empty() {
+                "AF".to_owned()
+            } else {
+                mode_str
+            }
+        };
+        let (af_pill_bg, af_pill_fg, af_pill_border) = if photo.exif.focus_mode == FocusMode::Manual
+        {
+            (ui::theme::AMBER_DARK_BG, ui::theme::AMBER, ui::theme::AMBER_BORDER)
+        } else {
+            match photo_caps.vendor {
+                Vendor::Canon => (
+                    egui::Color32::from_rgba_premultiplied(15, 32, 60, 48),
+                    ui::theme::CANON_BLUE,
+                    egui::Color32::from_rgba_premultiplied(59, 130, 246, 115),
+                ),
+                Vendor::Olympus => (
+                    egui::Color32::from_rgba_premultiplied(4, 44, 52, 48),
+                    ui::theme::OLYMPUS_CYAN,
+                    egui::Color32::from_rgba_premultiplied(6, 182, 212, 115),
+                ),
+                _ => (
+                    ui::theme::SURFACE_LOW,
+                    ui::theme::ON_SURFACE_VARIANT,
+                    ui::theme::OUTLINE_VARIANT,
+                ),
+            }
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(truncate_label(filename, 18))
+                    .font(ui::theme::font_mono_medium(19.0))
+                    .color(ui::theme::ON_SURFACE),
+            )
+            .on_hover_text(&info_tip);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pill_galley = ui.painter().layout_no_wrap(
+                    truncate_label(&af_pill_label, 22),
+                    ui::theme::font_inter_medium(11.0),
+                    af_pill_fg,
+                );
+                let pw = 10.0 + pill_galley.size().x + 18.0 + 6.0;
+                let ph = 24.0;
+                let (pr, presp) =
+                    ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
+                ui.painter().rect(
+                    pr,
+                    egui::CornerRadius::same(12),
+                    af_pill_bg,
+                    egui::Stroke::new(1.0, af_pill_border),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().galley(
+                    egui::pos2(pr.left() + 10.0, pr.center().y - pill_galley.size().y * 0.5),
+                    pill_galley,
+                    af_pill_fg,
+                );
+                let info_r = egui::Rect::from_center_size(
+                    egui::pos2(pr.right() - 12.0, pr.center().y),
+                    egui::vec2(12.0, 12.0),
+                );
+                ui::icons::paint_icon(
+                    ui.painter(),
+                    info_r,
+                    ui::icons::Icon::Info,
+                    ui::theme::OUTLINE,
+                );
+                presp.on_hover_text(&info_tip);
+            });
+        });
+
+        // ── 2. Exposure Readout Row (no card): single-line 12px mono EXIF + subtle divider ──
+        ui.add_space(6.0);
+        let mut exif_parts: Vec<String> = Vec::new();
+        if let Some(ref model) = photo.exif.camera_model {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                exif_parts.push(trimmed.to_owned());
+            }
+        }
+        if let Some(pitch) = optics_report.as_ref().and_then(|o| o.pixel_pitch_um) {
+            exif_parts.push(format!("{pitch:.2} \u{00B5}m"));
+        }
+        let compact_exif = format_compact_exif_line(&photo.exif);
+        if !compact_exif.is_empty() {
+            exif_parts.push(compact_exif);
+        }
+        ui.label(
+            egui::RichText::new(exif_parts.join(" \u{B7} "))
+                .font(ui::theme::font_mono(11.5))
+                .color(ui::theme::ON_SURFACE_VARIANT),
+        );
 
         let raw_state_badge = if self.display_source == DisplaySource::GpuRaw && photo.raw_preview.is_none() {
             if photo
@@ -4966,22 +6009,22 @@ impl RawPickerApp {
             {
                 Some((
                     "RAW fallback",
-                    egui::Color32::from_rgb(55, 36, 8),
-                    egui::Color32::from_rgb(245, 185, 65),
+                    ui::theme::AMBER_DARK_BG,
+                    ui::theme::AMBER,
                     photo.analysis_error.as_deref(),
                 ))
             } else if photo.analysis_error.is_some() {
                 Some((
                     "RAW unavailable",
                     egui::Color32::from_rgb(55, 22, 16),
-                    egui::Color32::from_rgb(255, 95, 60),
+                    ui::theme::REJECT,
                     photo.analysis_error.as_deref(),
                 ))
             } else {
                 Some((
                     "developing...",
-                    egui::Color32::from_rgb(55, 36, 8),
-                    egui::Color32::from_rgb(245, 185, 65),
+                    ui::theme::AMBER_DARK_BG,
+                    ui::theme::AMBER,
                     None,
                 ))
             }
@@ -4990,7 +6033,7 @@ impl RawPickerApp {
         };
 
         if raw_state_badge.is_some() || active_dcp_error.is_some() {
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if let Some((label, bg, fg, tip)) = raw_state_badge {
                     draw_pill_tooltip(ui, label, bg, fg, tip);
@@ -5000,467 +6043,432 @@ impl RawPickerApp {
                     draw_pill_tooltip(
                         ui,
                         &short,
-                        egui::Color32::from_rgb(55, 36, 8),
-                        egui::Color32::from_rgb(245, 185, 65),
+                        ui::theme::AMBER_DARK_BG,
+                        ui::theme::AMBER,
                         Some(err),
                     );
                 }
             });
         }
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
+        let (hdr_div, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(
+            hdr_div,
+            egui::CornerRadius::ZERO,
+            ui::theme::OUTLINE_VARIANT_SUBTLE,
+        );
 
-        // EXIF & Focus Mode card (slim 2-row layout)
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.strong("EXIF");
-                ui.add_space(4.0);
-                ui.label(format_exif_line(&photo.exif));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    let is_mf = photo.exif.focus_mode == FocusMode::Manual;
-                    if is_mf {
-                        draw_pill(
-                            ui,
-                            "MF - Manual Focus",
-                            egui::Color32::from_rgb(55, 36, 8),
-                            egui::Color32::from_rgb(245, 175, 45),
-                        );
-                    } else {
-                        let mode_str = format_focus_mode(&photo.exif);
-                        if !mode_str.is_empty() {
-                            draw_pill(
-                                ui,
-                                &mode_str,
-                                egui::Color32::from_rgb(22, 42, 48),
-                                egui::Color32::from_rgb(140, 220, 235),
-                            );
-                        }
-                    }
-
-                    if photo_caps.has_camera_focus_result {
-                        let (res_label, res_bg, res_fg) = match photo.exif.focus_result {
-                            FocusResult::Focus => (
-                                "Cam: Focus",
-                                egui::Color32::from_rgb(12, 48, 32),
-                                egui::Color32::from_rgb(0, 230, 140),
-                            ),
-                            FocusResult::OutOfFocus => (
-                                "Cam: OOF",
-                                egui::Color32::from_rgb(55, 22, 16),
-                                egui::Color32::from_rgb(255, 95, 60),
-                            ),
-                            FocusResult::NotRecorded => (
-                                "Cam: n/a",
-                                egui::Color32::from_gray(42),
-                                egui::Color32::from_gray(175),
-                            ),
-                            FocusResult::Unknown(_) => (
-                                "Cam: Unknown",
-                                egui::Color32::from_rgb(48, 42, 14),
-                                egui::Color32::from_rgb(255, 220, 60),
-                            ),
-                        };
-                        draw_pill(ui, res_label, res_bg, res_fg);
-                    }
-                });
-            });
-
+        // ── 3. Card 1 — Optics Performance ──
         if let Some(ref opt) = optics_report {
-            ui.add_space(8.0);
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-
-                    let (v_bg, v_fg) = verdict_pill_colors(opt.verdict);
-                    ui.horizontal(|ui| {
-                        ui.strong("Optics Performance");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            draw_pill(ui, &opt.verdict.pill_label(), v_bg, v_fg);
-                        });
-                    });
-                    ui.add_space(4.0);
-
-                    let has_macro_dist = !opt.is_infinity
-                        && opt
-                            .magnification
-                            .is_some_and(|m| m >= optics::MACRO_VERDICT_MIN_MAGNIFICATION);
-
-                    let source_tag = match opt.effective_source {
-                        optics::EffectiveApertureSource::EstimatedFromMagnification => " (est)",
-                        optics::EffectiveApertureSource::NominalOnly => " (nom)",
-                        optics::EffectiveApertureSource::NikonExif
-                        | optics::EffectiveApertureSource::SonyFNumber2 => "",
-                    };
-                    ui.horizontal(|ui| {
-                        ui.small(
-                            egui::RichText::new(if has_macro_dist {
-                                "Effective Aperture"
-                            } else {
-                                "Aperture vs. Diffraction Limit"
-                            })
-                            .color(egui::Color32::from_gray(155)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.small(
-                                egui::RichText::new(format!(
-                                    "f/{:.1}{source_tag}",
-                                    opt.effective_f_number
-                                ))
-                                .monospace()
-                                .strong()
-                                .color(v_fg),
-                            );
-                        });
-                    });
-
-                    // Visual log-scale aperture range bar (f/2.0 .. f/16)
-                    let bar_w = ui.available_width().max(120.0);
-                    let (bar_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(bar_w, 16.0), egui::Sense::hover());
-                    let painter = ui.painter();
-                    let track_y = bar_rect.center().y;
-                    let track_rect = egui::Rect::from_min_max(
-                        egui::pos2(bar_rect.left(), track_y - 3.0),
-                        egui::pos2(bar_rect.right(), track_y + 3.0),
-                    );
-                    painter.rect_filled(
-                        track_rect,
-                        egui::CornerRadius::same(3),
-                        egui::Color32::from_rgb(38, 44, 48),
-                    );
-                    let f_min = 2.0_f64;
-                    let f_max = 16.0_f64;
-                    let map_f = |f: f64| -> f32 {
-                        let t = ((f.clamp(f_min, f_max).ln() - f_min.ln())
-                            / (f_max.ln() - f_min.ln())) as f32;
-                        bar_rect.left() + t * bar_rect.width()
-                    };
-                    if let Some((tmin, tmax)) = opt.verdict.target_range() {
-                        let x0 = map_f(tmin);
-                        let x1 = map_f(tmax).max(x0 + 4.0);
-                        let band_rect = egui::Rect::from_min_max(
-                            egui::pos2(x0, track_y - 3.0),
-                            egui::pos2(x1, track_y + 3.0),
-                        );
-                        painter.rect_filled(
-                            band_rect,
-                            egui::CornerRadius::same(3),
-                            egui::Color32::from_rgb(16, 185, 129),
-                        );
-                    } else if let Some(th) = opt.body_thresholds {
-                        let x1 = map_f(th.onset_n_eff);
-                        let band_rect = egui::Rect::from_min_max(
-                            egui::pos2(bar_rect.left(), track_y - 3.0),
-                            egui::pos2(x1, track_y + 3.0),
-                        );
-                        painter.rect_filled(
-                            band_rect,
-                            egui::CornerRadius::same(3),
-                            egui::Color32::from_rgb(16, 185, 129),
-                        );
-                    }
-                    let cur_x = map_f(opt.effective_f_number);
-                    painter.circle_filled(
-                        egui::pos2(cur_x, track_y),
-                        5.0,
-                        v_fg,
-                    );
-                    painter.circle_stroke(
-                        egui::pos2(cur_x, track_y),
-                        5.0,
-                        egui::Stroke::new(1.5, egui::Color32::from_rgb(15, 19, 22)),
-                    );
-
-                    ui.horizontal(|ui| {
-                        ui.small(
-                            egui::RichText::new("f/2.0")
-                                .monospace()
-                                .color(egui::Color32::from_gray(120)),
-                        );
-                        if let Some((tmin, tmax)) = opt.verdict.target_range() {
-                            ui.small(
-                                egui::RichText::new(format!("  Target f/{tmin:.1}-{tmax:.1}"))
-                                    .monospace()
-                                    .color(egui::Color32::from_rgb(16, 185, 129)),
-                            );
-                        } else if let Some(th) = opt.body_thresholds {
-                            ui.small(
-                                egui::RichText::new(format!("  Onset f/{:.1}", th.onset_n_eff))
-                                    .monospace()
-                                    .color(egui::Color32::from_rgb(16, 185, 129)),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.small(
-                                egui::RichText::new("f/16")
-                                    .monospace()
-                                    .color(egui::Color32::from_gray(120)),
-                            );
-                        });
-                    });
-
-                    ui.add_space(6.0);
-
-                    // 3 compact dark metric tiles
-                    let tiles: [(&str, String, egui::Color32); 3] = if has_macro_dist {
-                        let dist_str = opt
-                            .focus_distance_m
-                            .map(|d| format!("{d:.2} m"))
-                            .unwrap_or_else(|| "--".to_string());
-                        let mag_str = opt
-                            .magnification
-                            .filter(|&m| m > 1e-4)
-                            .map(|m| format!("1:{:.1}", 1.0 / m))
-                            .unwrap_or_else(|| "--".to_string());
-                        let dof_str = opt
-                            .shot_balanced_dof_mm
-                            .map(|d| format!("{d:.2} mm"))
-                            .unwrap_or_else(|| "--".to_string());
-                        [
-                            ("Focus Dist", dist_str, egui::Color32::from_gray(235)),
-                            ("Magnif.", mag_str, egui::Color32::from_gray(235)),
-                            ("DoF", dof_str, egui::Color32::from_gray(235)),
-                        ]
-                    } else {
-                        let airy_str = opt
-                            .airy_disk_px
-                            .map(|p| format!("{p:.1} px"))
-                            .unwrap_or_else(|| "--".to_string());
-                        let (view100_str, view100_col) = opt
-                            .sharpness_100pct
-                            .map(|b| (b.label().to_string(), sharpness_band_color(b)))
-                            .unwrap_or_else(|| ("--".to_string(), egui::Color32::from_gray(180)));
-                        let k4_str = opt.sharpness_4k.label().to_string();
-                        let k4_col = sharpness_band_color(opt.sharpness_4k);
-                        [
-                            ("Airy Disk", airy_str, egui::Color32::from_gray(235)),
-                            ("100% View", view100_str, view100_col),
-                            ("4K Output", k4_str, k4_col),
-                        ]
-                    };
-
-                    ui.columns(3, |cols| {
-                        for (col, (lbl, val, val_col)) in cols.iter_mut().zip(tiles.iter()) {
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgb(20, 24, 28))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 52)))
-                                .corner_radius(egui::CornerRadius::same(4))
-                                .inner_margin(egui::Margin::symmetric(6, 5))
-                                .show(col, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.small(
-                                        egui::RichText::new(*lbl)
-                                            .size(10.0)
-                                            .color(egui::Color32::from_gray(140)),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(val)
-                                            .monospace()
-                                            .strong()
-                                            .size(12.0)
-                                            .color(*val_col),
-                                    );
-                                });
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    egui::CollapsingHeader::new("Details")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let mut info_parts = Vec::new();
-                            if let Some(pitch) = opt.pixel_pitch_um {
-                                info_parts.push(format!("p ~ {pitch:.2} um"));
-                            }
-                            if let Some(nom) = opt.nominal_f_number {
-                                if (nom - opt.effective_f_number).abs() > 0.05 {
-                                    info_parts.push(format!("N f/{nom:.1}"));
-                                }
-                            }
-                            if !info_parts.is_empty() {
-                                ui.small(info_parts.join("  |  "));
-                            }
-
-                            for tier in &opt.dof_tiers {
-                                ui.small(format!(
-                                    "DoF {:.1} mm -> f/{:.1} ({:+.1} EV)",
-                                    tier.dof_mm, tier.optimal_n_eff, tier.stop_delta_from_shot
-                                ));
-                            }
-
-                            if let Some(th) = opt.body_thresholds {
-                                ui.small(format!(
-                                    "100% Onset f/{:.1} / Slight f/{:.1} / Soft f/{:.1}",
-                                    th.onset_n_eff, th.slight_n_eff, th.soft_n_eff
-                                ));
-                            }
-
-                            ui.small(format!(
-                                "4K: {} | Phone/IG: {}",
-                                opt.sharpness_4k.label(),
-                                opt.sharpness_phone.label()
-                            ));
-                        });
-                });
-        }
-
-        ui.add_space(8.0);
-
-        // Focus Sharpness card
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
+            ui.add_space(12.0);
+            ui::widgets::studio_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.strong("Focus Sharpness");
+
+                let (v_bg, v_fg) = verdict_pill_colors(opt.verdict);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Optics Performance")
+                            .font(ui::theme::font_inter_semibold(14.0))
+                            .color(ui::theme::ON_SURFACE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = opt.verdict.pill_label();
+                        let g = ui.painter().layout_no_wrap(
+                            lbl,
+                            ui::theme::font_inter_medium(11.0),
+                            v_fg,
+                        );
+                        let (pr, _) = ui.allocate_exact_size(
+                            egui::vec2(g.size().x + 18.0, 22.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect(
+                            pr,
+                            egui::CornerRadius::same(11),
+                            v_bg,
+                            egui::Stroke::new(1.0, v_fg.linear_multiply(0.55)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                pr.center().x - g.size().x * 0.5,
+                                pr.center().y - g.size().y * 0.5,
+                            ),
+                            g,
+                            v_fg,
+                        );
+                    });
+                });
                 ui.add_space(6.0);
 
-                if let Some(ref metrics) = photo.analysis {
-                    render_focus_sharpness_card(ui, metrics);
-                } else if let Some(ref err) = photo.analysis_error {
-                    if err.contains("showing embedded JPEG") {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(245, 185, 65),
-                            err,
-                        );
+                let has_macro_dist = !opt.is_infinity
+                    && opt
+                        .magnification
+                        .is_some_and(|m| m >= optics::MACRO_VERDICT_MIN_MAGNIFICATION);
+
+                let source_tag = match opt.effective_source {
+                    optics::EffectiveApertureSource::EstimatedFromMagnification
+                    | optics::EffectiveApertureSource::EstimatedFromBellowsRatio => " (est)",
+                    optics::EffectiveApertureSource::NominalOnly => " (nom)",
+                    optics::EffectiveApertureSource::NikonExif
+                    | optics::EffectiveApertureSource::SonyFNumber2 => "",
+                };
+                ui.label(
+                    egui::RichText::new(if has_macro_dist {
+                        "Effective Aperture"
                     } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 110, 90),
-                            format!("Analysis error: {err}"),
-                        );
-                    }
-                    ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
+                        "Aperture vs. Diffraction Limit"
+                    })
+                    .font(egui::FontId::proportional(11.5))
+                    .color(ui::theme::ON_SURFACE_VARIANT),
+                );
+                ui.add_space(2.0);
+
+                // Log-scale aperture range bar with floating current-aperture label & 12px dot
+                let bar_w = ui.available_width().max(120.0);
+                let (gauge_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(bar_w, 34.0), egui::Sense::hover());
+                let painter = ui.painter();
+                let track_y = gauge_rect.bottom() - 8.0;
+                let track_rect = egui::Rect::from_min_max(
+                    egui::pos2(gauge_rect.left(), track_y - 3.5),
+                    egui::pos2(gauge_rect.right(), track_y + 3.5),
+                );
+                painter.rect_filled(
+                    track_rect,
+                    egui::CornerRadius::same(4),
+                    ui::theme::SURFACE_HIGHEST,
+                );
+                let f_min = 2.0_f64;
+                let f_max = if opt.effective_f_number > 16.0
+                    || opt.verdict.target_range().is_some_and(|(_, hi)| hi > 16.0)
+                    || opt.body_thresholds.is_some_and(|t| t.slight_n_eff > 14.0)
+                {
+                    32.0_f64
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Analyzing 14-bit RAW...");
-                    });
-                    ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
-                }
-            });
+                    16.0_f64
+                };
+                let map_f = |f: f64| -> f32 {
+                    let t = ((f.clamp(f_min, f_max).ln() - f_min.ln())
+                        / (f_max.ln() - f_min.ln())) as f32;
+                    gauge_rect.left() + t * gauge_rect.width()
+                };
+                let cur_x = map_f(opt.effective_f_number);
+                let dot_color = if let Some((tmin, tmax)) = opt.verdict.target_range() {
+                    let x0 = map_f(tmin);
+                    let x1 = map_f(tmax).max(x0 + 4.0);
+                    if opt.effective_f_number < tmin {
+                        let shallow_rect = egui::Rect::from_min_max(
+                            egui::pos2(gauge_rect.left(), track_y - 3.5),
+                            egui::pos2(cur_x.max(gauge_rect.left() + 4.0), track_y + 3.5),
+                        );
+                        painter.rect_filled(shallow_rect, egui::CornerRadius::same(4), ui::theme::AMBER);
+                        ui::theme::AMBER
+                    } else if opt.effective_f_number <= tmax {
+                        let band_rect = egui::Rect::from_min_max(
+                            egui::pos2(x0, track_y - 3.5),
+                            egui::pos2(x1, track_y + 3.5),
+                        );
+                        painter.rect_filled(
+                            band_rect,
+                            egui::CornerRadius::same(4),
+                            ui::theme::PRIMARY_CONTAINER,
+                        );
+                        ui::theme::PRIMARY
+                    } else {
+                        let over_end = cur_x.max(x1 + 4.0);
+                        let mid = ((x1 + over_end) * 0.5).max(x1 + 2.0);
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(x1, track_y - 3.5),
+                                egui::pos2(mid, track_y + 3.5),
+                            ),
+                            egui::CornerRadius::same(2),
+                            ui::theme::AMBER,
+                        );
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(mid, track_y - 3.5),
+                                egui::pos2(over_end, track_y + 3.5),
+                            ),
+                            egui::CornerRadius::same(2),
+                            ui::theme::REJECT,
+                        );
+                        ui::theme::REJECT
+                    }
+                } else if let Some(th) = opt.body_thresholds {
+                    let x_onset = map_f(th.onset_n_eff);
+                    let x_slight = map_f(th.slight_n_eff).max(x_onset + 4.0);
+                    let z_green = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 140);
+                    let z_amber = egui::Color32::from_rgba_unmultiplied(245, 158, 11, 140);
+                    let z_red = egui::Color32::from_rgba_unmultiplied(239, 68, 68, 140);
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(gauge_rect.left(), track_y - 3.5),
+                            egui::pos2(x_onset, track_y + 3.5),
+                        ),
+                        egui::CornerRadius::same(3),
+                        z_green,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x_onset, track_y - 3.5),
+                            egui::pos2(x_slight, track_y + 3.5),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        z_amber,
+                    );
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x_slight, track_y - 3.5),
+                            egui::pos2(gauge_rect.right(), track_y + 3.5),
+                        ),
+                        egui::CornerRadius::same(3),
+                        z_red,
+                    );
+                    if opt.effective_f_number <= th.onset_n_eff {
+                        ui::theme::PRIMARY
+                    } else if opt.effective_f_number <= th.slight_n_eff {
+                        ui::theme::AMBER
+                    } else {
+                        ui::theme::REJECT
+                    }
+                } else {
+                    v_fg
+                };
 
-        // Tone card (6 live GPU sliders: Exposure + Contrast/Highlights/Shadows/Whites/Blacks)
-        ui.add_space(8.0);
-        let mut tone_changed = false;
-        let mut ev_edit = self.raw_exposure_ev;
-        let mut tone_edit = self.raw_tone;
-        let raw_active = self.display_source == DisplaySource::GpuRaw;
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.strong("Tone");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let is_default = ev_edit.abs() <= 1e-4 && tone_edit.is_identity();
-                        if ui
-                            .add_enabled(!is_default, egui::Button::new("Reset").small())
-                            .clicked()
-                        {
-                            ev_edit = 0.0;
-                            tone_edit = ToneAdjustments::default();
-                            tone_changed = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
+                let cur_lbl = format!("f/{:.1}{source_tag}", opt.effective_f_number);
+                let lbl_x = cur_x.clamp(gauge_rect.left() + 26.0, gauge_rect.right() - 26.0);
+                painter.text(
+                    egui::pos2(lbl_x, track_y - 16.0),
+                    egui::Align2::CENTER_CENTER,
+                    cur_lbl,
+                    ui::theme::font_mono_medium(12.0),
+                    dot_color,
+                );
+                painter.circle(
+                    egui::pos2(cur_x, track_y),
+                    6.0,
+                    dot_color,
+                    egui::Stroke::new(2.0, ui::theme::SURFACE_LOWEST),
+                );
 
-                ui.add_enabled_ui(raw_active, |ui| {
-                    egui::Grid::new("tone_sliders_grid")
-                        .num_columns(2)
-                        .spacing([8.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.small("Exposure");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut ev_edit, -3.0..=3.0)
-                                        .step_by(0.05)
-                                        .fixed_decimals(2),
-                                )
-                                .changed()
-                            {
-                                tone_changed = true;
-                            }
-                            ui.end_row();
-
-                            ui.small("Contrast");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut tone_edit.contrast, -100.0..=100.0)
-                                        .step_by(1.0)
-                                        .fixed_decimals(0),
-                                )
-                                .changed()
-                            {
-                                tone_changed = true;
-                            }
-                            ui.end_row();
-
-                            ui.small("Highlights");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut tone_edit.highlights, -100.0..=100.0)
-                                        .step_by(1.0)
-                                        .fixed_decimals(0),
-                                )
-                                .changed()
-                            {
-                                tone_changed = true;
-                            }
-                            ui.end_row();
-
-                            ui.small("Shadows");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut tone_edit.shadows, -100.0..=100.0)
-                                        .step_by(1.0)
-                                        .fixed_decimals(0),
-                                )
-                                .changed()
-                            {
-                                tone_changed = true;
-                            }
-                            ui.end_row();
-
-                            ui.small("Whites");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut tone_edit.whites, -100.0..=100.0)
-                                        .step_by(1.0)
-                                        .fixed_decimals(0),
-                                )
-                                .changed()
-                            {
-                                tone_changed = true;
-                            }
-                            ui.end_row();
-
-                            ui.small("Blacks");
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut tone_edit.blacks, -100.0..=100.0)
-                                        .step_by(1.0)
-                                        .fixed_decimals(0),
-                                )
-                                .changed()
-                            {
-                                tone_changed = true;
-                            }
-                            ui.end_row();
-                        });
-                });
-                if !raw_active {
-                    ui.small(
-                        egui::RichText::new("Switch to RAW [R] for live Tone adjustments")
-                            .color(egui::Color32::from_gray(135)),
+                // 4 Tick labels below gauge (Section C)
+                let (ticks_r, _) =
+                    ui.allocate_exact_size(egui::vec2(bar_w, 16.0), egui::Sense::hover());
+                let max_lbl = if f_max > 20.0 { "f/32" } else { "f/16" };
+                ui.painter().text(
+                    egui::pos2(ticks_r.left(), ticks_r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "f/2.0",
+                    ui::theme::font_mono(10.0),
+                    ui::theme::OUTLINE,
+                );
+                if let Some((tmin, tmax)) = opt.verdict.target_range() {
+                    let in_sweet = opt.effective_f_number >= tmin && opt.effective_f_number <= tmax;
+                    let tmin_col = if in_sweet { ui::theme::PRIMARY } else { ui::theme::ON_SURFACE_VARIANT };
+                    let tmax_col = if in_sweet {
+                        ui::theme::PRIMARY
+                    } else if opt.effective_f_number > tmax {
+                        ui::theme::AMBER
+                    } else {
+                        ui::theme::ON_SURFACE_VARIANT
+                    };
+                    let x0 = map_f(tmin).clamp(ticks_r.left() + 44.0, ticks_r.right() - 90.0);
+                    let x1 = map_f(tmax).clamp(x0 + 44.0, ticks_r.right() - 44.0);
+                    ui.painter().text(
+                        egui::pos2(x0, ticks_r.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        format!("f/{tmin:.1}"),
+                        ui::theme::font_mono(10.0),
+                        tmin_col,
+                    );
+                    ui.painter().text(
+                        egui::pos2(x1, ticks_r.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        format!("f/{tmax:.1}"),
+                        ui::theme::font_mono(10.0),
+                        tmax_col,
+                    );
+                } else if let Some(th) = opt.body_thresholds {
+                    let x0 = map_f(th.onset_n_eff).clamp(ticks_r.left() + 44.0, ticks_r.right() - 90.0);
+                    let x1 = map_f(th.slight_n_eff).clamp(x0 + 44.0, ticks_r.right() - 44.0);
+                    ui.painter().text(
+                        egui::pos2(x0, ticks_r.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        format!("f/{:.1}", th.onset_n_eff),
+                        ui::theme::font_mono(10.0),
+                        ui::theme::PRIMARY,
+                    );
+                    ui.painter().text(
+                        egui::pos2(x1, ticks_r.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        format!("f/{:.1}", th.slight_n_eff),
+                        ui::theme::font_mono(10.0),
+                        ui::theme::AMBER,
                     );
                 }
-            });
+                ui.painter().text(
+                    egui::pos2(ticks_r.right(), ticks_r.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    max_lbl,
+                    ui::theme::font_mono(10.0),
+                    ui::theme::OUTLINE,
+                );
 
-        // Black Level Fix & Export card (Nikon Z8/Z9 lossless NEF writer only)
+                ui.add_space(8.0);
+
+                // 3-column metric sub-tiles (#0c0e11, 1px #3c4a42/60, rounded 8px)
+                let is_est_mag = opt.magnification_source
+                    == Some(optics::MagnificationSource::EstimatedFromFocusDistance);
+                let est_prefix = if is_est_mag { "~" } else { "" };
+                let dist_col = if opt.focus_distance_m.is_some() {
+                    ui::theme::ON_SURFACE
+                } else {
+                    ui::theme::ON_SURFACE_VARIANT
+                };
+                let dist_str = opt
+                    .focus_distance_m
+                    .map(|d| format!("{d:.2} m"))
+                    .unwrap_or_else(|| "\u{2014}".to_owned());
+                let mag_opt = opt.magnification.filter(|&m| m > 1e-4);
+                let mag_col = if mag_opt.is_some() {
+                    if is_est_mag {
+                        ui::theme::AMBER
+                    } else {
+                        ui::theme::ON_SURFACE
+                    }
+                } else {
+                    ui::theme::ON_SURFACE_VARIANT
+                };
+                let mag_str = mag_opt
+                    .map(|m| {
+                        if m >= 1.0 {
+                            format!("{est_prefix}{m:.1}:1")
+                        } else {
+                            format!("{est_prefix}1:{:.1}", 1.0 / m)
+                        }
+                    })
+                    .unwrap_or_else(|| "\u{2014}".to_owned());
+                let dof_str = opt
+                    .shot_balanced_dof_mm
+                    .map(|d| format!("{est_prefix}{d:.2} mm"))
+                    .unwrap_or_else(|| "\u{2014}".to_owned());
+                let dof_col = if opt.shot_balanced_dof_mm.is_some() {
+                    match opt.verdict {
+                        optics::ApertureVerdict::Optimal { .. } => ui::theme::PRIMARY,
+                        optics::ApertureVerdict::ShallowDof { .. }
+                        | optics::ApertureVerdict::StoppedDown { .. } => ui::theme::AMBER,
+                        optics::ApertureVerdict::DiffractionLimited { .. } => ui::theme::REJECT,
+                        optics::ApertureVerdict::DiffractionOnly { .. } => ui::theme::ON_SURFACE,
+                    }
+                } else {
+                    ui::theme::ON_SURFACE_VARIANT
+                };
+                let mag_sub = if is_est_mag && mag_opt.is_some() {
+                    Some("\u{00B1}10\u{2013}15% est.")
+                } else {
+                    None
+                };
+                let est_tip = if is_est_mag && mag_opt.is_some() {
+                    Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)")
+                } else {
+                    None
+                };
+                let tiles: [(&str, String, egui::Color32, Option<&str>, Option<&str>); 3] = [
+                    ("Focus Dist.", dist_str, dist_col, None, None),
+                    ("Magnification", mag_str, mag_col, mag_sub, est_tip),
+                    ("Depth of Field", dof_str, dof_col, None, est_tip),
+                ];
+
+                ui.columns(3, |cols| {
+                    for (col, (lbl, val, val_col, sub_note, tip)) in
+                        cols.iter_mut().zip(tiles.iter())
+                    {
+                        let frame_resp = egui::Frame::new()
+                            .fill(ui::theme::SURFACE_LOWEST)
+                            .stroke(egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT_SUBTLE))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(6, 6))
+                            .show(col, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(*lbl)
+                                                .font(egui::FontId::proportional(9.5))
+                                                .color(ui::theme::ON_SURFACE_VARIANT),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new(val)
+                                            .font(ui::theme::font_mono_medium(13.0))
+                                            .color(*val_col),
+                                    );
+                                    if let Some(note) = sub_note {
+                                        ui.label(
+                                            egui::RichText::new(*note)
+                                                .font(ui::theme::font_mono(9.5))
+                                                .color(ui::theme::AMBER),
+                                        );
+                                    }
+                                });
+                            });
+                        if let Some(t) = tip {
+                            frame_resp.response.on_hover_text(*t);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Details")
+                        .font(egui::FontId::proportional(11.5))
+                        .color(ui::theme::OUTLINE),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut info_parts = Vec::new();
+                    if let Some(pitch) = opt.pixel_pitch_um {
+                        info_parts.push(format!("p ~ {pitch:.2} \u{00B5}m"));
+                    }
+                    if let Some(nom) = opt.nominal_f_number {
+                        if (nom - opt.effective_f_number).abs() > 0.05 {
+                            info_parts.push(format!("N f/{nom:.1}"));
+                        }
+                    }
+                    if !info_parts.is_empty() {
+                        ui.small(info_parts.join("  |  "));
+                    }
+
+                    for tier in &opt.dof_tiers {
+                        ui.small(format!(
+                            "DoF {:.1} mm -> f/{:.1} ({:+.1} EV)",
+                            tier.dof_mm, tier.optimal_n_eff, tier.stop_delta_from_shot
+                        ));
+                    }
+
+                    if let Some(th) = opt.body_thresholds {
+                        ui.small(format!(
+                            "100% Onset f/{:.1} / Slight f/{:.1} / Soft f/{:.1}",
+                            th.onset_n_eff, th.slight_n_eff, th.soft_n_eff
+                        ));
+                    }
+
+                    ui.small(format!(
+                        "4K: {} | Phone/IG: {}",
+                        opt.sharpness_4k.label(),
+                        opt.sharpness_phone.label()
+                    ));
+                });
+            });
+        }
+
+        // ── 4. Conditional Card — Black Level Fix (-1 LSB) (Nikon Z8/Z9 only) ──
         let mut export_clicked = false;
         let export_src_path = photo.path.clone();
         let export_black_level = photo
@@ -5470,50 +6478,253 @@ impl RawPickerApp {
             .unwrap_or(black_level_fix::BLACK_LEVEL_DEFAULT);
 
         if photo_caps.lossless_nef_writer {
-            ui.add_space(10.0);
+            ui.add_space(12.0);
+            ui::widgets::studio_amber_card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Black Level Fix (-1 LSB)")
+                            .font(ui::theme::font_inter_semibold(13.5))
+                            .color(ui::theme::AMBER),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_pill(
+                            ui,
+                            if self.black_level_fix_enabled {
+                                "BL Fixed"
+                            } else {
+                                "OFF"
+                            },
+                            ui::theme::AMBER_DARK_BG,
+                            ui::theme::AMBER,
+                        );
+                    });
+                });
+                ui.add_space(6.0);
 
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.strong("Black Level Fix");
+                if let Some(ref metrics) = photo.analysis {
+                    render_black_level_fix_status(ui, metrics);
+                } else if !self.black_level_fix_enabled {
+                    ui.colored_label(ui::theme::OUTLINE, "Black level fix: off");
+                } else {
+                    ui.colored_label(ui::theme::OUTLINE, "Black level fix: pending");
+                }
+
+                ui.add_space(8.0);
+                let btn = egui::Button::new(
+                    egui::RichText::new("\u{2193} Export Fixed NEF...")
+                        .font(ui::theme::font_inter_semibold(12.0))
+                        .color(ui::theme::AMBER_DARK_BG),
+                )
+                .fill(ui::theme::AMBER)
+                .stroke(egui::Stroke::new(1.0, ui::theme::AMBER))
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(egui::vec2(ui.available_width(), 30.0));
+                export_clicked = ui.add_enabled(!self.export_in_progress, btn).clicked();
+
+                if let Some(ref status) = self.export_status {
                     ui.add_space(4.0);
-
-                    if let Some(ref metrics) = photo.analysis {
-                        render_black_level_fix_status(ui, metrics);
-                    } else if !self.black_level_fix_enabled {
-                        ui.colored_label(egui::Color32::from_gray(145), "Black level fix: off");
-                    } else {
-                        ui.colored_label(egui::Color32::from_gray(145), "Black level fix: pending");
-                    }
-
-                    ui.add_space(6.0);
-                    export_clicked = ui
-                        .add_enabled(
-                            !self.export_in_progress,
-                            egui::Button::new("Export Fixed NEF..."),
-                        )
-                        .clicked();
-
-                    if let Some(ref status) = self.export_status {
-                        ui.add_space(4.0);
-                        match status {
-                            ExportStatus::Running => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("Exporting fixed NEF...");
-                                });
-                            }
-                            ExportStatus::Success(msg) => {
-                                ui.colored_label(egui::Color32::from_rgb(0, 230, 140), msg);
-                            }
-                            ExportStatus::Error(err) => {
-                                ui.colored_label(egui::Color32::from_rgb(255, 110, 90), err);
-                            }
+                    match status {
+                        ExportStatus::Running => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Exporting fixed NEF...");
+                            });
+                        }
+                        ExportStatus::Success(msg) => {
+                            ui.colored_label(ui::theme::PRIMARY, msg);
+                        }
+                        ExportStatus::Error(err) => {
+                            ui.colored_label(ui::theme::REJECT, err);
                         }
                     }
-                });
+                }
+            });
         }
+
+        // ── 5. Card 2 — Focus Sharpness ──
+        ui.add_space(8.0);
+        ui::widgets::studio_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            if let Some(ref metrics) = photo.analysis {
+                render_focus_sharpness_card(ui, metrics);
+            } else if let Some(ref err) = photo.analysis_error {
+                ui.label(
+                    egui::RichText::new("Focus Sharpness")
+                        .font(ui::theme::font_inter_semibold(14.0))
+                        .color(ui::theme::ON_SURFACE),
+                );
+                ui.add_space(6.0);
+                if err.contains("showing embedded JPEG") {
+                    ui.colored_label(ui::theme::AMBER, err);
+                } else {
+                    ui.colored_label(ui::theme::REJECT, format!("Analysis error: {err}"));
+                }
+                ui.small(format!("Preview: {:.0} ms", photo.preview_ms));
+            } else {
+                ui.label(
+                    egui::RichText::new("Focus Sharpness")
+                        .font(ui::theme::font_inter_semibold(14.0))
+                        .color(ui::theme::ON_SURFACE),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("Analyzing 14-bit RAW...")
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                });
+            }
+        });
+
+        // ── 6. Card 3 — Tone (6 custom studio sliders) ──
+        ui.add_space(8.0);
+        let mut tone_changed = false;
+        let mut ev_edit = self.raw_exposure_ev;
+        let mut tone_edit = self.raw_tone;
+        let raw_active = self.display_source == DisplaySource::GpuRaw;
+        ui::widgets::studio_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Tone")
+                        .font(ui::theme::font_inter_semibold(14.0))
+                        .color(ui::theme::ON_SURFACE),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let is_default = ev_edit.abs() <= 1e-4 && tone_edit.is_identity();
+                    let reset_resp = ui.add_enabled(
+                        !is_default,
+                        egui::Button::new(
+                            egui::RichText::new("Reset")
+                                .font(ui::theme::font_inter_medium(11.5))
+                                .color(if is_default {
+                                    ui::theme::OUTLINE
+                                } else {
+                                    ui::theme::ON_SURFACE_VARIANT
+                                }),
+                        )
+                        .frame(false),
+                    );
+                    if reset_resp.clicked() {
+                        ev_edit = 0.0;
+                        tone_edit = ToneAdjustments::default();
+                        tone_changed = true;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+
+            let mut draw_tone_row =
+                |ui: &mut egui::Ui,
+                 label: &str,
+                 val: &mut f32,
+                 range: std::ops::RangeInclusive<f32>,
+                 step: f32,
+                 is_ev: bool| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.add_sized(
+                            egui::vec2(64.0, 20.0),
+                            egui::Label::new(
+                                egui::RichText::new(label)
+                                    .font(egui::FontId::proportional(12.0))
+                                    .color(if raw_active {
+                                        ui::theme::ON_SURFACE_VARIANT
+                                    } else {
+                                        ui::theme::OUTLINE
+                                    }),
+                            ),
+                        );
+                        let slider_w = (ui.available_width() - 52.0).max(60.0);
+                        ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
+                            if ui::widgets::studio_slider(
+                                ui,
+                                val,
+                                range,
+                                0.0,
+                                step,
+                                raw_active,
+                                label,
+                            )
+                            .changed()
+                            {
+                                tone_changed = true;
+                            }
+                        });
+                        let val_str = if is_ev {
+                            format!("{val:+.2}")
+                        } else {
+                            format!("{:.0}", *val)
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(val_str)
+                                    .font(ui::theme::font_mono(11.5))
+                                    .color(if raw_active {
+                                        ui::theme::ON_SURFACE
+                                    } else {
+                                        ui::theme::OUTLINE
+                                    }),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                };
+
+            draw_tone_row(ui, "Exposure", &mut ev_edit, -5.0..=5.0, 0.05, true);
+            draw_tone_row(
+                ui,
+                "Contrast",
+                &mut tone_edit.contrast,
+                -100.0..=100.0,
+                1.0,
+                false,
+            );
+            draw_tone_row(
+                ui,
+                "Highlights",
+                &mut tone_edit.highlights,
+                -100.0..=100.0,
+                1.0,
+                false,
+            );
+            draw_tone_row(
+                ui,
+                "Shadows",
+                &mut tone_edit.shadows,
+                -100.0..=100.0,
+                1.0,
+                false,
+            );
+            draw_tone_row(
+                ui,
+                "Whites",
+                &mut tone_edit.whites,
+                -100.0..=100.0,
+                1.0,
+                false,
+            );
+            draw_tone_row(
+                ui,
+                "Blacks",
+                &mut tone_edit.blacks,
+                -100.0..=100.0,
+                1.0,
+                false,
+            );
+
+            if !raw_active {
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Switch to RAW [R] for live Tone adjustments")
+                        .font(egui::FontId::proportional(11.0))
+                        .color(ui::theme::OUTLINE),
+                );
+            }
+        });
 
         if tone_changed && raw_active {
             self.raw_exposure_ev = ev_edit;
@@ -5523,87 +6734,6 @@ impl RawPickerApp {
 
         if export_clicked {
             self.start_export_dialog(ui.ctx(), &export_src_path, export_black_level);
-        }
-
-        ui.add_space(10.0);
-
-        // Triage card
-        let cur_mark = self
-            .selected_idx
-            .map(|i| self.mark_for_idx(i))
-            .unwrap_or(TriageMark::Unmarked);
-        let mut gdrive_clicked = false;
-        let mut pick_clicked = false;
-        let mut reject_clicked = false;
-        let mut clear_clicked = false;
-
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.strong("Triage");
-                ui.add_space(6.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    let pick_btn = egui::Button::new(if cur_mark == TriageMark::Picked {
-                        egui::RichText::new("Pick [P/S]").color(PICK_FG).strong()
-                    } else {
-                        egui::RichText::new("Pick [P/S]")
-                    })
-                    .selected(cur_mark == TriageMark::Picked);
-                    if ui.add(pick_btn).clicked() {
-                        pick_clicked = true;
-                    }
-
-                    let rej_btn = egui::Button::new(if cur_mark == TriageMark::Rejected {
-                        egui::RichText::new("Reject [X]").color(REJECT_FG).strong()
-                    } else {
-                        egui::RichText::new("Reject [X]")
-                    })
-                    .selected(cur_mark == TriageMark::Rejected);
-                    if ui.add(rej_btn).clicked() {
-                        reject_clicked = true;
-                    }
-
-                    if ui
-                        .add_enabled(
-                            cur_mark != TriageMark::Unmarked,
-                            egui::Button::new("Clear [U]"),
-                        )
-                        .clicked()
-                    {
-                        clear_clicked = true;
-                    }
-                });
-
-                ui.checkbox(&mut self.auto_advance, "Auto-advance")
-                    .on_hover_text("Advance to next visible photo after Pick [P/S] or Reject [X]");
-
-                ui.horizontal_wrapped(|ui| {
-                    self.render_filter_buttons(ui);
-                });
-
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        !self.files.is_empty(),
-                        egui::Button::new("Backup to Google Drive..."),
-                    )
-                    .clicked()
-                {
-                    gdrive_clicked = true;
-                }
-            });
-
-        if gdrive_clicked {
-            self.open_gdrive_dialog(ui.ctx());
-        }
-        if pick_clicked {
-            self.toggle_pick_selected();
-        } else if reject_clicked {
-            self.toggle_reject_selected();
-        } else if clear_clicked {
-            self.clear_mark_selected();
         }
     }
 
@@ -6004,23 +7134,169 @@ impl RawPickerApp {
             }
         }
 
-        // Nikon AF overlay (or MF badge)
+        // AF box overlay (or MF badge)
         if photo.exif.focus_mode == FocusMode::Manual {
             draw_mf_badge(&painter, viewport_rect);
-        } else if self.show_af_box {
-            if photo
-                .exif
-                .af_regions
-                .iter()
-                .any(|r| r.precision == AfPrecision::Exact)
-            {
-                if let Some(af_norm) = af_box_rect_norm(photo) {
-                    let af_screen = norm_rect_to_screen(af_norm, img_rect);
-                    draw_af_box_overlay(&painter, viewport_rect, af_screen, &photo.exif);
-                }
-            } else if !photo.exif.af_regions.is_empty() {
-                draw_af_grid_overlay(&painter, viewport_rect, img_rect, photo);
+        } else if self.show_af_box && !photo.exif.af_regions.is_empty() {
+            draw_af_overlays(&painter, viewport_rect, img_rect, photo);
+        }
+
+        // Mutually exclusive top-left viewport HUD pill (DESIGN.md §5.6 & §5.7)
+        let mut clear_raw_clip = false;
+        if self.display_source == DisplaySource::GpuRaw && self.raw_show_clip {
+            let pill_pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
+            let pill_rect = egui::Rect::from_min_size(pill_pos, egui::vec2(174.0, 28.0));
+            painter.rect(
+                pill_rect,
+                egui::CornerRadius::same(6),
+                ui::theme::BADGE_SCRIM,
+                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(
+                egui::pos2(pill_rect.left() + 12.0, pill_rect.center().y),
+                3.0,
+                ui::theme::DANGER_RED,
+            );
+            painter.circle_filled(
+                egui::pos2(pill_rect.left() + 20.0, pill_rect.center().y),
+                3.0,
+                ui::theme::CANON_BLUE,
+            );
+            painter.text(
+                egui::pos2(pill_rect.left() + 30.0, pill_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "RAW Clip ON  [C]",
+                ui::theme::font_mono(11.0),
+                ui::theme::ON_SURFACE,
+            );
+            let close_r = egui::Rect::from_center_size(
+                egui::pos2(pill_rect.right() - 14.0, pill_rect.center().y),
+                egui::vec2(16.0, 16.0),
+            );
+            let close_resp = ui.interact(
+                close_r,
+                ui.id().with("raw_clip_hud_close"),
+                egui::Sense::click(),
+            );
+            ui::icons::paint_icon(
+                &painter,
+                close_r.shrink(2.0),
+                ui::icons::Icon::Close,
+                if close_resp.hovered() {
+                    ui::theme::ON_SURFACE
+                } else {
+                    ui::theme::OUTLINE
+                },
+            );
+            if close_resp.clicked() {
+                clear_raw_clip = true;
             }
+        } else if !self.viewport.fit_mode {
+            let pct = (self.viewport.zoom_phys * 100.0).round() as u32;
+            let hud_text = if pct >= 195 {
+                format!("{pct}% \u{B7} Pan Active \u{B7} Double-click to Fit")
+            } else {
+                format!("{pct}% \u{B7} 1:1 Pixel Peep \u{B7} Double-click to Fit")
+            };
+            draw_text_pill(
+                &painter,
+                egui::pos2(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0),
+                egui::Align2::LEFT_TOP,
+                &hud_text,
+                ui::theme::BADGE_SCRIM,
+                ui::theme::ON_SURFACE,
+                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+            );
+        }
+
+        // Bottom-center Heatmap Opacity + Low->Peak 6-stop legend HUD pill (Section C)
+        let mut heatmap_opacity_edit = self.heatmap_opacity;
+        if self.show_heatmap {
+            let hud_w = 406.0_f32.min(viewport_rect.width() - 24.0);
+            let hud_h = 34.0;
+            let hud_rect = egui::Rect::from_center_size(
+                egui::pos2(viewport_rect.center().x, viewport_rect.bottom() - 26.0),
+                egui::vec2(hud_w, hud_h),
+            );
+            painter.rect(
+                hud_rect,
+                egui::CornerRadius::same(8),
+                ui::theme::BADGE_SCRIM,
+                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                egui::StrokeKind::Inside,
+            );
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(hud_rect.shrink2(egui::vec2(12.0, 4.0))),
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new("Heatmap Opacity")
+                                .font(ui::theme::font_inter_medium(11.0))
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                        );
+                        ui.allocate_ui(egui::vec2(86.0, 20.0), |ui| {
+                            ui::widgets::studio_slider(
+                                ui,
+                                &mut heatmap_opacity_edit,
+                                0.05..=1.0,
+                                DEFAULT_HEATMAP_OPACITY,
+                                0.05,
+                                true,
+                                "Heatmap Opacity",
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!("{heatmap_opacity_edit:.2}"))
+                                .font(ui::theme::font_mono(11.0))
+                                .color(ui::theme::PRIMARY),
+                        );
+                        let (div_r, _) =
+                            ui.allocate_exact_size(egui::vec2(1.0, 14.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            div_r,
+                            egui::CornerRadius::ZERO,
+                            ui::theme::OUTLINE_VARIANT,
+                        );
+                        ui.label(
+                            egui::RichText::new("Low")
+                                .font(ui::theme::font_mono(10.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+                        let (strip_r, _) =
+                            ui.allocate_exact_size(egui::vec2(72.0, 8.0), egui::Sense::hover());
+                        let tiers = [
+                            ui::theme::SHARP_OOF,
+                            ui::theme::SHARP_DIFF_SOFT,
+                            ui::theme::SHARP_SOFT,
+                            ui::theme::SHARP_ACCEPTABLE,
+                            ui::theme::SHARP_OPTIMAL,
+                            ui::theme::SHARP_PEAK,
+                        ];
+                        let seg_w = strip_r.width() / tiers.len() as f32;
+                        for (idx, col) in tiers.iter().enumerate() {
+                            let sr = egui::Rect::from_min_size(
+                                egui::pos2(strip_r.left() + idx as f32 * seg_w, strip_r.top()),
+                                egui::vec2(seg_w, strip_r.height()),
+                            );
+                            let cr = if idx == 0 {
+                                egui::CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 }
+                            } else if idx + 1 == tiers.len() {
+                                egui::CornerRadius { nw: 0, sw: 0, ne: 2, se: 2 }
+                            } else {
+                                egui::CornerRadius::ZERO
+                            };
+                            ui.painter().rect_filled(sr, cr, *col);
+                        }
+                        ui.label(
+                            egui::RichText::new("Peak")
+                                .font(ui::theme::font_mono(10.0))
+                                .color(ui::theme::OUTLINE),
+                        );
+                    });
+                },
+            );
         }
 
         // Developing status indicator while Stage 2 GPU RAW preview is pending
@@ -6034,9 +7310,9 @@ impl RawPickerApp {
                 egui::pos2(viewport_rect.left() + 14.0, viewport_rect.bottom() - 10.0),
                 egui::Align2::LEFT_BOTTOM,
                 "Developing 14-bit RAW on GPU...",
-                egui::Color32::from_rgba_unmultiplied(15, 15, 18, 190),
-                egui::Color32::from_gray(200),
-                egui::Stroke::NONE,
+                ui::theme::BADGE_SCRIM,
+                ui::theme::ON_SURFACE_VARIANT,
+                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
             );
         }
 
@@ -6091,54 +7367,59 @@ impl RawPickerApp {
             egui::pos2(viewport_rect.right() - 10.0, viewport_rect.bottom() - 10.0),
             egui::Align2::RIGHT_BOTTOM,
             &zoom_text,
-            egui::Color32::from_rgba_unmultiplied(15, 15, 18, 190),
-            egui::Color32::from_gray(200),
-            egui::Stroke::NONE,
+            ui::theme::BADGE_SCRIM,
+            ui::theme::ON_SURFACE_VARIANT,
+            egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
         );
+
+        self.heatmap_opacity = heatmap_opacity_edit;
+        if clear_raw_clip {
+            self.raw_show_clip = false;
+            self.request_redevelop_raw();
+        }
     }
 }
 
 fn render_focus_sharpness_card(ui: &mut egui::Ui, m: &AnalysisMetrics) {
-    const SHARPNESS_TIP:
-        &str = "AF-region focus sharpness percentage mapped from linear-RAW lnR (higher = sharper).";
+    const SHARPNESS_TIP: &str =
+        "AF-region focus sharpness percentage mapped from linear-RAW lnR (higher = sharper).";
 
     match (m.af_state, m.af_ln_r) {
         (RegionState::Detected, Some(v)) => {
             let pct = focus::sharpness_percent_from_ln_r(v as f32);
-            let grade = focus::sharpness_grade_from_percent(pct);
-            let (grade_label, grade_bg, grade_fg) = match grade {
-                focus::SharpnessGrade::Sharp => (
-                    "Sharp",
-                    egui::Color32::from_rgb(12, 54, 40),
-                    egui::Color32::from_rgb(16, 185, 129),
-                ),
-                focus::SharpnessGrade::Soft => (
-                    "Soft",
-                    egui::Color32::from_rgb(66, 46, 12),
-                    egui::Color32::from_rgb(245, 158, 11),
-                ),
-                focus::SharpnessGrade::Oof => (
-                    "OOF",
-                    egui::Color32::from_rgb(68, 22, 22),
-                    egui::Color32::from_rgb(239, 68, 68),
-                ),
-            };
+            let tier = focus::sharpness_tier_from_percent(pct);
+            let tier_col = ui::theme::sharpness_tier_color(pct);
 
+            // Card Header: "Focus Sharpness"
+            ui.label(
+                egui::RichText::new("Focus Sharpness")
+                    .font(ui::theme::font_inter_semibold(14.0))
+                    .color(ui::theme::ON_SURFACE),
+            )
+            .on_hover_text(SHARPNESS_TIP);
+
+            ui.add_space(6.0);
+
+            // Readout row: 20px mono bold {pct}% (left) + 6-tier caption (right)
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{pct}%"))
-                        .monospace()
-                        .strong()
-                        .size(18.0)
-                        .color(grade_fg),
+                        .font(ui::theme::font_mono_medium(20.0))
+                        .color(tier_col),
                 )
                 .on_hover_text(format!("lnR = {v:+.2}"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    draw_pill(ui, grade_label, grade_bg, grade_fg);
+                    ui.label(
+                        egui::RichText::new(format!("AF-region score \u{B7} {}", tier.subtitle()))
+                            .font(egui::FontId::proportional(11.0))
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    )
+                    .on_hover_text(SHARPNESS_TIP);
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(8.0);
+            // 6px pill progress bar synced with 6-tier spectrum (Section C)
             let bar_w = ui.available_width().max(100.0);
             let (bar_rect, _) =
                 ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
@@ -6146,7 +7427,7 @@ fn render_focus_sharpness_card(ui: &mut egui::Ui, m: &AnalysisMetrics) {
             painter.rect_filled(
                 bar_rect,
                 egui::CornerRadius::same(3),
-                egui::Color32::from_rgb(38, 44, 48),
+                ui::theme::SURFACE_HIGHEST,
             );
             let fill_w = (bar_rect.width() * (pct as f32 / 100.0)).clamp(0.0, bar_rect.width());
             if fill_w > 0.5 {
@@ -6154,27 +7435,28 @@ fn render_focus_sharpness_card(ui: &mut egui::Ui, m: &AnalysisMetrics) {
                     bar_rect.min,
                     egui::pos2(bar_rect.left() + fill_w, bar_rect.bottom()),
                 );
-                painter.rect_filled(fill_rect, egui::CornerRadius::same(3), grade_fg);
+                painter.rect_filled(fill_rect, egui::CornerRadius::same(3), tier_col);
             }
-
-            ui.add_space(4.0);
-            ui.small(
-                egui::RichText::new(format!("AF-region score · lnR {v:+.2}"))
-                    .monospace()
-                    .color(egui::Color32::from_gray(145)),
-            )
-            .on_hover_text(SHARPNESS_TIP);
         }
         _ => {
             let status = match m.af_state {
-                RegionState::NotDetected | RegionState::Detected => "Not detected",
+                RegionState::NotDetected | RegionState::Detected => "not detected",
                 state => state.label(),
             };
             ui.horizontal(|ui| {
-                ui.label("Sharpness").on_hover_text(SHARPNESS_TIP);
+                ui.label(
+                    egui::RichText::new("Focus Sharpness")
+                        .font(ui::theme::font_inter_semibold(14.0))
+                        .color(ui::theme::ON_SURFACE),
+                )
+                .on_hover_text(SHARPNESS_TIP);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(status).color(egui::Color32::from_gray(165)))
-                        .on_hover_text(SHARPNESS_TIP);
+                    draw_pill(
+                        ui,
+                        status,
+                        ui::theme::SURFACE_HIGH,
+                        ui::theme::ON_SURFACE_VARIANT,
+                    );
                 });
             });
         }
@@ -6184,20 +7466,10 @@ fn render_focus_sharpness_card(ui: &mut egui::Ui, m: &AnalysisMetrics) {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if m.af_clipped_warn {
-                draw_pill(
-                    ui,
-                    "Clipped",
-                    egui::Color32::from_rgb(65, 22, 12),
-                    egui::Color32::from_rgb(255, 95, 60),
-                );
+                draw_pill(ui, "CLIP", ui::theme::AMBER_DARK_BG, ui::theme::AMBER);
             }
             if m.low_snr {
-                draw_pill(
-                    ui,
-                    "Low signal",
-                    egui::Color32::from_rgb(60, 42, 10),
-                    egui::Color32::from_rgb(255, 195, 55),
-                );
+                draw_pill(ui, "LOW SNR", ui::theme::AMBER_DARK_BG, ui::theme::AMBER);
             }
         });
     }
@@ -6305,17 +7577,6 @@ fn focus_result_color(result: FocusResult) -> egui::Color32 {
     }
 }
 
-fn sharpness_band_color(band: SharpnessBand) -> egui::Color32 {
-    match band {
-        SharpnessBand::Clear => egui::Color32::from_rgb(0, 230, 140),
-        SharpnessBand::SlightSoftening => egui::Color32::from_rgb(160, 225, 95),
-        SharpnessBand::StartingToSoften => egui::Color32::from_rgb(255, 220, 60),
-        SharpnessBand::Soft => egui::Color32::from_rgb(255, 160, 60),
-        SharpnessBand::ObviouslySoft => egui::Color32::from_rgb(255, 105, 65),
-        SharpnessBand::Severe => egui::Color32::from_rgb(255, 70, 70),
-    }
-}
-
 fn verdict_pill_colors(verdict: ApertureVerdict) -> (egui::Color32, egui::Color32) {
     match verdict {
         ApertureVerdict::Optimal { .. }
@@ -6410,16 +7671,107 @@ fn draw_dashed_rect(
     }
 }
 
-fn draw_af_box_overlay(
+fn draw_rounded_corner_brackets(
     painter: &egui::Painter,
-    viewport_rect: egui::Rect,
     rect: egui::Rect,
-    exif: &NikonExifSummary,
+    color: egui::Color32,
+    width: f32,
+    arm_frac: f32,
+    radius: f32,
 ) {
     let min_dim = rect.width().min(rect.height());
+    let r = radius.min(min_dim * 0.25).max(1.0);
+    let arm_x = (rect.width() * arm_frac).clamp(r + 2.0, 22.0).min(rect.width() * 0.45);
+    let arm_y = (rect.height() * arm_frac).clamp(r + 2.0, 22.0).min(rect.height() * 0.45);
+    let stroke = egui::Stroke::new(width, color);
+
+    let corners = [
+        // (arc_center, start_angle, end_angle, horizontal_end, vertical_end)
+        (
+            rect.left_top() + egui::vec2(r, r),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+            rect.left_top() + egui::vec2(0.0, arm_y),
+            rect.left_top() + egui::vec2(arm_x, 0.0),
+        ),
+        (
+            rect.right_top() + egui::vec2(-r, r),
+            1.5 * std::f32::consts::PI,
+            2.0 * std::f32::consts::PI,
+            rect.right_top() + egui::vec2(-arm_x, 0.0),
+            rect.right_top() + egui::vec2(0.0, arm_y),
+        ),
+        (
+            rect.right_bottom() + egui::vec2(-r, -r),
+            0.0,
+            0.5 * std::f32::consts::PI,
+            rect.right_bottom() + egui::vec2(0.0, -arm_y),
+            rect.right_bottom() + egui::vec2(-arm_x, 0.0),
+        ),
+        (
+            rect.left_bottom() + egui::vec2(r, -r),
+            0.5 * std::f32::consts::PI,
+            std::f32::consts::PI,
+            rect.left_bottom() + egui::vec2(arm_x, 0.0),
+            rect.left_bottom() + egui::vec2(0.0, -arm_y),
+        ),
+    ];
+
+    for (c, a0, a1, p_start, p_end) in corners {
+        let mut pts = Vec::with_capacity(8);
+        pts.push(p_start);
+        for step in 0..=4 {
+            let a = a0 + (a1 - a0) * (step as f32 / 4.0);
+            pts.push(c + egui::vec2(a.cos() * r, a.sin() * r));
+        }
+        pts.push(p_end);
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+}
+
+fn draw_crosshair(painter: &egui::Painter, center: egui::Pos2, half: f32, stroke: egui::Stroke) {
+    painter.line_segment(
+        [center - egui::vec2(half, 0.0), center + egui::vec2(half, 0.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [center - egui::vec2(0.0, half), center + egui::vec2(0.0, half)],
+        stroke,
+    );
+}
+
+fn draw_inward_edge_ticks(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tick: f32,
+    stroke: egui::Stroke,
+) {
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    painter.line_segment(
+        [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.top() + tick)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(cx, rect.bottom()), egui::pos2(cx, rect.bottom() - tick)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(rect.left(), cy), egui::pos2(rect.left() + tick, cy)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(rect.right(), cy), egui::pos2(rect.right() - tick, cy)],
+        stroke,
+    );
+}
+
+fn vendor_af_primary_color(exif: &NikonExifSummary) -> egui::Color32 {
     let emerald = egui::Color32::from_rgb(16, 185, 129);
     let nikon_red = egui::Color32::from_rgb(239, 68, 68);
-    let color = match exif.vendor {
+    let canon_blue = ui::theme::CANON_BLUE;
+    let olympus_cyan = ui::theme::OLYMPUS_CYAN;
+    match exif.vendor {
         Vendor::Sony => emerald,
         Vendor::Nikon => match (&exif.focus_mode, exif.af_area_mode) {
             (
@@ -6435,158 +7787,69 @@ fn draw_af_box_overlay(
             (FocusMode::AfS, _) => emerald,
             _ => focus_result_color(exif.focus_result),
         },
-        _ => focus_result_color(exif.focus_result),
-    };
+        Vendor::Canon => match exif.focus_mode {
+            FocusMode::AfC => canon_blue,
+            FocusMode::AfS => emerald,
+            _ => canon_blue,
+        },
+        Vendor::Olympus => match exif.focus_mode {
+            FocusMode::AfC => olympus_cyan,
+            FocusMode::AfS => emerald,
+            _ => olympus_cyan,
+        },
+        Vendor::Other => focus_result_color(exif.focus_result),
+    }
+}
 
-    if exif.vendor == Vendor::Sony {
-        if exif.af_tracking.is_some() {
-            draw_corner_brackets(painter, rect, color, 2.25, 0.25);
-            let inset = (min_dim * 0.12).clamp(3.0, 6.0);
-            let inner = rect.shrink(inset);
-            if inner.width() > 6.0 && inner.height() > 6.0 {
-                draw_dashed_rect(painter, inner, color, 1.5);
-            }
-        } else if exif.focus_mode == FocusMode::AfC {
-            draw_corner_brackets(painter, rect, color, 2.25, 0.26);
-            let c = rect.center();
-            let half = (min_dim * 0.14).clamp(3.0, 8.0);
-            let stroke = egui::Stroke::new(1.5, color);
-            painter.line_segment([c - egui::vec2(half, 0.0), c + egui::vec2(half, 0.0)], stroke);
-            painter.line_segment([c - egui::vec2(0.0, half), c + egui::vec2(0.0, half)], stroke);
-        } else {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(2.0, color),
-                egui::StrokeKind::Middle,
-            );
-        }
-    } else {
-    match exif.af_area_mode {
-        Some(AfAreaMode::Pinpoint) => {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.75, color),
-                egui::StrokeKind::Middle,
-            );
-            let c = rect.center();
-            let half = (min_dim * 0.22).clamp(4.0, 10.0);
-            let stroke = egui::Stroke::new(1.5, color);
-            painter.line_segment([c - egui::vec2(half, 0.0), c + egui::vec2(half, 0.0)], stroke);
-            painter.line_segment([c - egui::vec2(0.0, half), c + egui::vec2(0.0, half)], stroke);
-        }
-        Some(
-            AfAreaMode::Tracking3D
-            | AfAreaMode::DynamicPoints3D(_)
-            | AfAreaMode::Dynamic3D
-            | AfAreaMode::DynamicWide3D,
-        ) => {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.25, color.gamma_multiply(0.85)),
-                egui::StrokeKind::Middle,
-            );
-            let inset = (min_dim * 0.08).clamp(2.0, 4.0);
-            let inner = rect.shrink(inset);
-            if inner.width() > 6.0 && inner.height() > 6.0 {
-                draw_corner_brackets(painter, inner, color, 2.75, 0.25);
-            }
-            let tick = (min_dim * 0.14).clamp(3.0, 8.0);
-            let stroke = egui::Stroke::new(2.0, color);
-            let cx = rect.center().x;
-            let cy = rect.center().y;
-            painter.line_segment([egui::pos2(cx, rect.top()), egui::pos2(cx, rect.top() + tick)], stroke);
-            painter.line_segment([egui::pos2(cx, rect.bottom()), egui::pos2(cx, rect.bottom() - tick)], stroke);
-            painter.line_segment([egui::pos2(rect.left(), cy), egui::pos2(rect.left() + tick, cy)], stroke);
-            painter.line_segment([egui::pos2(rect.right(), cy), egui::pos2(rect.right() - tick, cy)], stroke);
-        }
-        Some(
-            mode @ (AfAreaMode::DynamicS
-            | AfAreaMode::DynamicM
-            | AfAreaMode::DynamicL
-            | AfAreaMode::Dynamic
-            | AfAreaMode::DynamicClosestSubject
-            | AfAreaMode::GroupDynamic
-            | AfAreaMode::DynamicPoints(_)
-            | AfAreaMode::DynamicWide
-            | AfAreaMode::GroupArea
-            | AfAreaMode::GroupAreaHL
-            | AfAreaMode::GroupAreaVL),
-        ) => {
-            painter.rect_stroke(
-                rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(2.0, color),
-                egui::StrokeKind::Middle,
-            );
-            let sq_sz = (min_dim * 0.22).clamp(4.0, 14.0);
-            let offset_mult = match mode {
-                AfAreaMode::DynamicL => 0.85,
-                _ => 0.72,
-            };
-            let ox = rect.width() * offset_mult;
-            let oy = rect.height() * offset_mult;
-            let center = rect.center();
-            let assist_stroke = egui::Stroke::new(1.25, color.gamma_multiply(0.9));
+fn draw_vendor_af_box(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    exif: &NikonExifSummary,
+    is_multi_point: bool,
+) {
+    let min_dim = rect.width().min(rect.height());
+    let color = vendor_af_primary_color(exif);
 
-            let cardinal = [
-                egui::vec2(0.0, -oy),
-                egui::vec2(ox, 0.0),
-                egui::vec2(0.0, oy),
-                egui::vec2(-ox, 0.0),
-            ];
-            for d in cardinal {
-                let r = egui::Rect::from_center_size(center + d, egui::vec2(sq_sz, sq_sz));
+    match exif.vendor {
+        Vendor::Sony => {
+            let is_tracking = exif.af_tracking.is_some()
+                || matches!(exif.af_area_mode, Some(AfAreaMode::Sony(s)) if s.starts_with("Tracking"));
+            if is_tracking {
+                draw_corner_brackets(painter, rect, color, 2.0, 0.25);
+                let inset = (min_dim * 0.14).clamp(3.0, 6.0);
+                let inner = rect.shrink(inset);
+                if inner.width() > 6.0 && inner.height() > 6.0 {
+                    draw_dashed_rect(painter, inner, color, 1.5);
+                }
+            } else if matches!(exif.af_area_mode, Some(AfAreaMode::Sony("Wide" | "Zone"))) {
+                draw_dashed_rect(painter, rect, color.gamma_multiply(0.45), 1.2);
+                draw_corner_brackets(painter, rect, color, 2.2, 0.26);
+                if exif.focus_mode == FocusMode::AfC {
+                    let half = (min_dim * 0.12).clamp(3.0, 7.0);
+                    draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.6, color));
+                }
+            } else if matches!(
+                exif.af_area_mode,
+                Some(AfAreaMode::Sony("Expanded Flexible Spot"))
+            ) {
                 painter.rect_stroke(
-                    r,
+                    rect,
                     egui::CornerRadius::ZERO,
-                    assist_stroke,
+                    egui::Stroke::new(2.0, color),
                     egui::StrokeKind::Middle,
                 );
-            }
-            if matches!(mode, AfAreaMode::DynamicM | AfAreaMode::DynamicL) {
-                let diag = [
-                    egui::vec2(-ox * 0.75, -oy * 0.75),
-                    egui::vec2(ox * 0.75, -oy * 0.75),
-                    egui::vec2(ox * 0.75, oy * 0.75),
-                    egui::vec2(-ox * 0.75, oy * 0.75),
-                ];
-                for d in diag {
-                    let r = egui::Rect::from_center_size(center + d, egui::vec2(sq_sz, sq_sz));
-                    painter.rect_stroke(
-                        r,
-                        egui::CornerRadius::ZERO,
-                        assist_stroke,
-                        egui::StrokeKind::Middle,
-                    );
-                }
-            }
-        }
-        Some(
-            AfAreaMode::WideS
-            | AfAreaMode::WideL
-            | AfAreaMode::WideCustom
-            | AfAreaMode::WideArea
-            | AfAreaMode::ContrastDetectWide,
-        ) => {
-            draw_corner_brackets(painter, rect, color, 2.5, 0.26);
-        }
-        Some(
-            AfAreaMode::AutoArea
-            | AfAreaMode::AutoPoints(_)
-            | AfAreaMode::AutoPeople
-            | AfAreaMode::AutoAnimal
-            | AfAreaMode::Unknown(_),
-        )
-        | None => {
-            draw_dashed_rect(painter, rect, color, 1.5);
-            draw_corner_brackets(painter, rect, color, 2.25, 0.22);
-        }
-        Some(AfAreaMode::Single) | _ => {
-            if exif.vendor == Vendor::Nikon && exif.focus_mode == FocusMode::AfC {
-                draw_corner_brackets(painter, rect, color, 2.5, 0.26);
+                let tick = (min_dim * 0.22).clamp(3.0, 8.0);
+                let tick_stroke = egui::Stroke::new(1.5, color);
+                let cx = rect.center().x;
+                let cy = rect.center().y;
+                painter.line_segment([egui::pos2(cx, rect.top()), egui::pos2(cx, rect.top() - tick)], tick_stroke);
+                painter.line_segment([egui::pos2(cx, rect.bottom()), egui::pos2(cx, rect.bottom() + tick)], tick_stroke);
+                painter.line_segment([egui::pos2(rect.left(), cy), egui::pos2(rect.left() - tick, cy)], tick_stroke);
+                painter.line_segment([egui::pos2(rect.right(), cy), egui::pos2(rect.right() + tick, cy)], tick_stroke);
+            } else if exif.focus_mode == FocusMode::AfC {
+                draw_corner_brackets(painter, rect, color, 2.2, 0.26);
+                let half = (min_dim * 0.14).clamp(3.0, 8.0);
+                draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.6, color));
             } else {
                 painter.rect_stroke(
                     rect,
@@ -6594,128 +7857,384 @@ fn draw_af_box_overlay(
                     egui::Stroke::new(2.0, color),
                     egui::StrokeKind::Middle,
                 );
-                if exif.vendor == Vendor::Nikon && exif.focus_mode == FocusMode::AfS {
-                    painter.circle_filled(rect.center(), 2.5, color);
-                } else {
-                    let inset = (min_dim * 0.08).clamp(2.0, 5.0);
-                    let inner = rect.shrink(inset);
-                    if inner.width() > 6.0 && inner.height() > 6.0 {
-                        draw_corner_brackets(painter, inner, color, 1.75, 0.2);
+            }
+        }
+        Vendor::Canon => {
+            let is_tracking = exif.af_tracking.is_some()
+                || matches!(
+                    exif.af_area_mode,
+                    Some(AfAreaMode::Canon("Face+Tracking"))
+                );
+            if is_tracking {
+                let outer_r = (min_dim * 0.14).clamp(2.0, 5.0);
+                draw_rounded_corner_brackets(painter, rect, color, 2.0, 0.26, outer_r);
+                let inset = (min_dim * 0.16).clamp(3.0, 7.0);
+                let inner = rect.shrink(inset);
+                if inner.width() > 6.0 && inner.height() > 6.0 {
+                    let inner_r = (inner.width().min(inner.height()) * 0.12).clamp(1.0, 3.0).round() as u8;
+                    painter.rect_stroke(
+                        inner,
+                        egui::CornerRadius::same(inner_r),
+                        egui::Stroke::new(1.6, color),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            } else if matches!(exif.af_area_mode, Some(AfAreaMode::Canon("Spot AF"))) {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(2),
+                    egui::Stroke::new(2.0, color),
+                    egui::StrokeKind::Middle,
+                );
+                let dot_r = (min_dim * 0.12).clamp(1.5, 2.5);
+                painter.circle_filled(rect.center(), dot_r, color);
+            } else if exif.focus_mode == FocusMode::AfC {
+                let corner_r = (min_dim * 0.18).clamp(2.0, 6.0).round() as u8;
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(corner_r),
+                    egui::Stroke::new(2.0, color),
+                    egui::StrokeKind::Middle,
+                );
+                let tick = (min_dim * 0.16).clamp(2.0, 8.0);
+                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.8, color));
+            } else {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(2),
+                    egui::Stroke::new(2.0, color),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+        Vendor::Olympus => {
+            if exif.af_tracking.is_some() {
+                draw_corner_brackets(painter, rect, color, 2.0, 0.26);
+                let inset = (min_dim * 0.14).clamp(3.0, 6.0);
+                let inner = rect.shrink(inset);
+                if inner.width() > 6.0 && inner.height() > 6.0 {
+                    painter.rect_stroke(
+                        inner,
+                        egui::CornerRadius::ZERO,
+                        egui::Stroke::new(1.6, color),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            } else if exif.focus_mode == FocusMode::AfC {
+                draw_corner_brackets(painter, rect, color, 2.0, 0.26);
+                let tick = (min_dim * 0.16).clamp(3.0, 8.0);
+                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.6, color));
+            } else {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(2.0, color),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+        Vendor::Nikon | Vendor::Other => match exif.af_area_mode {
+            Some(AfAreaMode::Pinpoint) => {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(1.75, color),
+                    egui::StrokeKind::Middle,
+                );
+                let half = (min_dim * 0.24).clamp(4.0, 10.0);
+                draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.5, color));
+            }
+            Some(
+                AfAreaMode::Tracking3D
+                | AfAreaMode::DynamicPoints3D(_)
+                | AfAreaMode::Dynamic3D
+                | AfAreaMode::DynamicWide3D,
+            ) => {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(2.0, color),
+                    egui::StrokeKind::Middle,
+                );
+                let inset = (min_dim * 0.16).clamp(3.0, 9.0);
+                let inner = rect.shrink(inset);
+                if inner.width() > 6.0 && inner.height() > 6.0 {
+                    painter.rect_stroke(
+                        inner,
+                        egui::CornerRadius::ZERO,
+                        egui::Stroke::new(1.5, color),
+                        egui::StrokeKind::Middle,
+                    );
+                }
+            }
+            Some(
+                mode @ (AfAreaMode::DynamicS
+                | AfAreaMode::DynamicM
+                | AfAreaMode::DynamicL
+                | AfAreaMode::Dynamic
+                | AfAreaMode::DynamicClosestSubject
+                | AfAreaMode::GroupDynamic
+                | AfAreaMode::DynamicPoints(_)
+                | AfAreaMode::DynamicWide
+                | AfAreaMode::GroupArea
+                | AfAreaMode::GroupAreaHL
+                | AfAreaMode::GroupAreaVL),
+            ) => {
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Stroke::new(2.0, color),
+                    egui::StrokeKind::Middle,
+                );
+                let sq_sz = (min_dim * 0.22).clamp(4.0, 14.0);
+                let offset_mult = match mode {
+                    AfAreaMode::DynamicL => 0.85,
+                    _ => 0.72,
+                };
+                let ox = rect.width() * offset_mult;
+                let oy = rect.height() * offset_mult;
+                let center = rect.center();
+                let assist_stroke = egui::Stroke::new(1.25, color.gamma_multiply(0.9));
+
+                let cardinal = [
+                    egui::vec2(0.0, -oy),
+                    egui::vec2(ox, 0.0),
+                    egui::vec2(0.0, oy),
+                    egui::vec2(-ox, 0.0),
+                ];
+                for d in cardinal {
+                    let r = egui::Rect::from_center_size(center + d, egui::vec2(sq_sz, sq_sz));
+                    painter.rect_stroke(r, egui::CornerRadius::ZERO, assist_stroke, egui::StrokeKind::Middle);
+                }
+                if matches!(mode, AfAreaMode::DynamicM | AfAreaMode::DynamicL) {
+                    let diag = [
+                        egui::vec2(-ox * 0.75, -oy * 0.75),
+                        egui::vec2(ox * 0.75, -oy * 0.75),
+                        egui::vec2(ox * 0.75, oy * 0.75),
+                        egui::vec2(-ox * 0.75, oy * 0.75),
+                    ];
+                    for d in diag {
+                        let r = egui::Rect::from_center_size(center + d, egui::vec2(sq_sz, sq_sz));
+                        painter.rect_stroke(r, egui::CornerRadius::ZERO, assist_stroke, egui::StrokeKind::Middle);
                     }
                 }
             }
-        }
-    }
-    }
-
-    let caps = caps_for_vendor_model(
-        exif.vendor,
-        exif.camera_model.as_deref().unwrap_or(""),
-    );
-    let mode_text = format_focus_mode(exif);
-    let label = if caps.has_camera_focus_result {
-        let res_text = match exif.focus_result {
-            FocusResult::Focus => "Focus",
-            FocusResult::OutOfFocus => "OOF",
-            FocusResult::NotRecorded => "n/a",
-            FocusResult::Unknown(_) => "?",
-        };
-        if mode_text.is_empty() {
-            res_text.to_string()
-        } else {
-            format!("{mode_text} | {res_text}")
-        }
-    } else {
-        mode_text
-    };
-
-    if !label.is_empty() {
-        let place_below = rect.top() - viewport_rect.top() < 28.0;
-        let (pos, anchor) = if place_below {
-            (egui::pos2(rect.left(), rect.bottom() + 6.0), egui::Align2::LEFT_TOP)
-        } else {
-            (egui::pos2(rect.left(), rect.top() - 6.0), egui::Align2::LEFT_BOTTOM)
-        };
-        draw_text_pill(
-            painter,
-            pos,
-            anchor,
-            &label,
-            egui::Color32::from_rgba_unmultiplied(12, 14, 18, 205),
-            color,
-            egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
-        );
+            Some(
+                AfAreaMode::WideS
+                | AfAreaMode::WideL
+                | AfAreaMode::WideCustom
+                | AfAreaMode::WideArea
+                | AfAreaMode::ContrastDetectWide,
+            ) => {
+                draw_corner_brackets(painter, rect, color, 2.2, 0.26);
+            }
+            Some(
+                AfAreaMode::AutoArea
+                | AfAreaMode::AutoPoints(_)
+                | AfAreaMode::AutoPeople
+                | AfAreaMode::AutoAnimal
+                | AfAreaMode::Unknown(_),
+            )
+            | None => {
+                draw_dashed_rect(painter, rect, color, 1.5);
+                draw_corner_brackets(painter, rect, color, 2.2, 0.22);
+            }
+            _ => {
+                if exif.vendor == Vendor::Nikon && exif.focus_mode == FocusMode::AfC && !is_multi_point {
+                    draw_corner_brackets(painter, rect, color, 2.2, 0.26);
+                } else {
+                    painter.rect_stroke(
+                        rect,
+                        egui::CornerRadius::ZERO,
+                        egui::Stroke::new(2.0, color),
+                        egui::StrokeKind::Middle,
+                    );
+                    if exif.vendor == Vendor::Nikon
+                        && (exif.focus_mode == FocusMode::AfS || is_multi_point)
+                    {
+                        painter.circle_filled(rect.center(), 2.5, color);
+                    } else {
+                        let inset = (min_dim * 0.08).clamp(2.0, 5.0);
+                        let inner = rect.shrink(inset);
+                        if inner.width() > 6.0 && inner.height() > 6.0 {
+                            draw_corner_brackets(painter, inner, color, 1.75, 0.2);
+                        }
+                    }
+                }
+            }
+        },
     }
 }
 
-fn draw_af_grid_overlay(
+fn draw_af_overlays(
     painter: &egui::Painter,
     viewport_rect: egui::Rect,
     img_rect: egui::Rect,
     photo: &CachedPhoto,
 ) {
-    let color = focus_result_color(photo.exif.focus_result);
+    let exif = &photo.exif;
+    if exif.af_regions.is_empty() {
+        return;
+    }
+
     let orig_w = photo.orig_w.max(1) as f32;
     let orig_h = photo.orig_h.max(1) as f32;
     let ow = photo.oriented_w.max(1) as f32;
     let oh = photo.oriented_h.max(1) as f32;
 
-    for region in photo
-        .exif
+    let mapped: Vec<(usize, &AfRegion, egui::Rect)> = exif
         .af_regions
         .iter()
-        .filter(|r| r.role != AfRegionRole::Primary)
-    {
-        let norm_rect = af_region_rect_norm(region, photo.exif.orientation, orig_w, orig_h, ow, oh);
-        let screen_rect = norm_rect_to_screen(norm_rect, img_rect);
-        painter.rect_stroke(
-            screen_rect,
-            egui::CornerRadius::ZERO,
-            egui::Stroke::new(1.5_f32, color.gamma_multiply(0.45)),
-            egui::StrokeKind::Middle,
-        );
+        .enumerate()
+        .map(|(i, region)| {
+            let norm_rect =
+                af_region_rect_norm(region, exif.orientation, orig_w, orig_h, ow, oh);
+            let screen_rect = norm_rect_to_screen(norm_rect, img_rect);
+            (i, region, screen_rect)
+        })
+        .collect();
+
+    let has_explicit_primary = mapped
+        .iter()
+        .any(|(_, r, _)| matches!(r.role, AfRegionRole::Primary | AfRegionRole::InFocus));
+    let fallback_primary_idx = if has_explicit_primary {
+        None
+    } else {
+        mapped
+            .iter()
+            .find(|(_, r, _)| r.role == AfRegionRole::Selected)
+            .or_else(|| mapped.first())
+            .map(|(i, _, _)| *i)
+    };
+    let is_primary_idx = |idx: usize, role: AfRegionRole| -> bool {
+        if has_explicit_primary {
+            matches!(role, AfRegionRole::Primary | AfRegionRole::InFocus)
+        } else {
+            fallback_primary_idx == Some(idx)
+        }
+    };
+
+    let primary_count = mapped
+        .iter()
+        .filter(|(i, r, _)| is_primary_idx(*i, r.role))
+        .count();
+    let has_secondary = mapped
+        .iter()
+        .any(|(i, r, _)| !is_primary_idx(*i, r.role) && r.role != AfRegionRole::Face);
+    let is_multi_point = primary_count > 1 || has_secondary;
+
+    let color = vendor_af_primary_color(exif);
+    let face_amber = egui::Color32::from_rgb(245, 158, 11);
+    let selected_white = egui::Color32::from_rgba_unmultiplied(226, 226, 230, 204);
+    let used_color = color.gamma_multiply(0.5);
+
+    // Layer 1: Face / Subject Detection
+    for (i, region, screen_rect) in &mapped {
+        if !is_primary_idx(*i, region.role) && region.role == AfRegionRole::Face {
+            draw_corner_brackets(painter, *screen_rect, face_amber, 1.6, 0.22);
+        }
     }
 
-    for region in photo
-        .exif
-        .af_regions
-        .iter()
-        .filter(|r| r.role == AfRegionRole::Primary)
-    {
-        let norm_rect = af_region_rect_norm(region, photo.exif.orientation, orig_w, orig_h, ow, oh);
-        let screen_rect = norm_rect_to_screen(norm_rect, img_rect);
-        painter.rect_stroke(
-            screen_rect,
-            egui::CornerRadius::ZERO,
-            egui::Stroke::new(2.0_f32, color),
-            egui::StrokeKind::Middle,
+    // Layer 2: Selected (Not in Focus) / Target Area
+    let selected_radius = if exif.vendor == Vendor::Canon {
+        egui::CornerRadius::same(2)
+    } else {
+        egui::CornerRadius::ZERO
+    };
+    for (i, region, screen_rect) in &mapped {
+        if !is_primary_idx(*i, region.role) && region.role == AfRegionRole::Selected {
+            painter.rect_stroke(
+                *screen_rect,
+                selected_radius,
+                egui::Stroke::new(1.4, selected_white),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+
+    // Layer 3: Used / Assist PDAF
+    for (i, region, screen_rect) in &mapped {
+        if !is_primary_idx(*i, region.role) && region.role == AfRegionRole::Used {
+            painter.rect_stroke(
+                *screen_rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.25, used_color),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+
+    // Layer 4: Primary / Active Focus Boxes
+    let mut first_primary: Option<(&AfRegion, egui::Rect)> = None;
+    for (i, region, screen_rect) in &mapped {
+        if is_primary_idx(*i, region.role) {
+            draw_vendor_af_box(painter, *screen_rect, exif, is_multi_point);
+            if first_primary.is_none() {
+                first_primary = Some((*region, *screen_rect));
+            }
+        }
+    }
+
+    // Layer 5: Single mode label pill anchored to first primary box
+    if let Some((region, rect)) = first_primary {
+        let caps = caps_for_vendor_model(
+            exif.vendor,
+            exif.camera_model.as_deref().unwrap_or(""),
         );
-
-        let pt_label = region.label.as_deref().unwrap_or("AF");
-        let mode_text = format_focus_mode(&photo.exif);
-        let label = format!("{mode_text} | {pt_label} (\u{2248} approx)");
-
-        let place_below = screen_rect.top() - viewport_rect.top() < 28.0;
-        let (pos, anchor) = if place_below {
-            (
-                egui::pos2(screen_rect.left(), screen_rect.bottom() + 6.0),
-                egui::Align2::LEFT_TOP,
-            )
+        let mode_text = format_focus_mode(exif);
+        let mut label = if caps.has_camera_focus_result {
+            let res_text = match exif.focus_result {
+                FocusResult::Focus => "Focus",
+                FocusResult::OutOfFocus => "OOF",
+                FocusResult::NotRecorded => "n/a",
+                FocusResult::Unknown(_) => "?",
+            };
+            if mode_text.is_empty() {
+                res_text.to_string()
+            } else {
+                format!("{mode_text} | {res_text}")
+            }
         } else {
-            (
-                egui::pos2(screen_rect.left(), screen_rect.top() - 6.0),
-                egui::Align2::LEFT_BOTTOM,
-            )
+            mode_text
         };
-        draw_text_pill(
-            painter,
-            pos,
-            anchor,
-            &label,
-            egui::Color32::from_rgba_unmultiplied(12, 14, 18, 205),
-            color,
-            egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
-        );
+        if region.precision == AfPrecision::GridApprox {
+            if let Some(pt_label) = region.label.as_deref() {
+                if label.is_empty() {
+                    label = format!("{pt_label} (\u{2248} approx)");
+                } else {
+                    label = format!("{label} | {pt_label} (\u{2248} approx)");
+                }
+            } else if label.is_empty() {
+                label = "AF (\u{2248} approx)".to_string();
+            } else {
+                label = format!("{label} (\u{2248} approx)");
+            }
+        }
+
+        if !label.is_empty() {
+            let mut anchor_rect = rect;
+            for (_, r, sr) in &mapped {
+                if r.role != AfRegionRole::Face {
+                    anchor_rect = anchor_rect.union(*sr);
+                }
+            }
+            let place_below = anchor_rect.top() - viewport_rect.top() < 30.0;
+            let x = anchor_rect.left().max(viewport_rect.left() + 8.0);
+            let (pos, anchor) = if place_below {
+                (egui::pos2(x, anchor_rect.bottom() + 8.0), egui::Align2::LEFT_TOP)
+            } else {
+                (egui::pos2(x, anchor_rect.top() - 8.0), egui::Align2::LEFT_BOTTOM)
+            };
+            draw_text_pill(
+                painter,
+                pos,
+                anchor,
+                &label,
+                egui::Color32::from_rgba_unmultiplied(12, 14, 18, 205),
+                color,
+                egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+            );
+        }
     }
 }
 
@@ -6739,28 +8258,13 @@ fn draw_heatmap_overlay(
     let sx = orig_w / crop_w.max(1) as f32;
     let sy = orig_h / crop_h.max(1) as f32;
 
-    let p50 = metrics.heatmap_p50;
-    let top = metrics.heatmap_top;
-
     for cell in &metrics.cells {
-        let color = if cell.in_focus {
-            egui::Color32::from_rgba_unmultiplied(0, 240, 80, alpha)
-        } else if cell.se_cov <= HEATMAP_SE_GATED {
-            let (Some(p50_v), Some(top_v)) = (p50, top) else {
-                continue;
-            };
-            if cell.ln_r < p50_v {
-                continue;
-            }
-            let span = (top_v - p50_v).max(1e-6);
-            let t = ((cell.ln_r - p50_v) / span).clamp(0.0, 1.0) as f32;
-            let r = (235.0 + t * (255.0 - 235.0)).round() as u8;
-            let g = (65.0 + t * (195.0 - 65.0)).round() as u8;
-            let b = (40.0 + t * (45.0 - 40.0)).round() as u8;
-            egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
-        } else {
+        if cell.se_cov > HEATMAP_SE_GATED {
             continue;
-        };
+        }
+        let pct = focus::sharpness_percent_from_ln_r(cell.ln_r as f32);
+        let base = ui::theme::sharpness_tier_color(pct);
+        let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
 
         let rx0 = ((cell.x0 as f32 - crop_x as f32) * sx).clamp(0.0, orig_w);
         let ry0 = ((cell.y0 as f32 - crop_y as f32) * sy).clamp(0.0, orig_h);
@@ -6778,6 +8282,14 @@ fn draw_heatmap_overlay(
         );
         let screen_rect = norm_rect_to_screen(norm_rect, img_rect);
         painter.rect_filled(screen_rect, egui::CornerRadius::ZERO, color);
+        if cell.in_focus {
+            painter.rect_stroke(
+                screen_rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0, ui::theme::PRIMARY),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 }
 
@@ -6992,6 +8504,21 @@ fn af_area_mode_pill(mode: AfAreaMode) -> Option<&'static str> {
                 Some("AF")
             }
         }
+        AfAreaMode::Canon(s) => {
+            if s.contains("Tracking") {
+                Some("Trk")
+            } else if s.contains("Spot") {
+                Some("Spot")
+            } else if s.contains("Zone") {
+                Some("Zone")
+            } else if s.contains("Expand") {
+                Some("Exp")
+            } else if s.contains("Auto") {
+                Some("Auto")
+            } else {
+                Some("S")
+            }
+        }
         AfAreaMode::Unknown(_) => None,
     }
 }
@@ -7019,7 +8546,7 @@ fn format_compact_exif_line(exif: &NikonExifSummary) -> String {
         }
     }
     if let Some(iso) = exif.iso {
-        parts.push(format!("ISO{iso}"));
+        parts.push(format!("ISO {iso}"));
     }
     if parts.is_empty() {
         "EXIF --".to_string()
@@ -7099,34 +8626,17 @@ fn draw_filmstrip_card(
     mark: TriageMark,
     is_sel: bool,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(FILMSTRIP_CARD_W, FILMSTRIP_CARD_H),
-        egui::Sense::click(),
-    );
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(112.0, 80.0), egui::Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
     }
 
     let painter = ui.painter_at(rect);
-    let bg = if is_sel {
-        egui::Color32::from_rgb(18, 36, 42)
-    } else if mark == TriageMark::Picked {
-        egui::Color32::from_rgb(18, 32, 24)
-    } else if mark == TriageMark::Rejected {
-        egui::Color32::from_rgb(34, 20, 20)
-    } else if resp.hovered() {
-        egui::Color32::from_gray(40)
-    } else {
-        egui::Color32::from_gray(26)
-    };
-    painter.rect_filled(rect, egui::CornerRadius::same(4), bg);
+    let cr = egui::CornerRadius::same(5);
+    painter.rect_filled(rect, cr, ui::theme::SURFACE_LOWEST);
 
-    let img_box = egui::Rect::from_min_size(
-        rect.min + egui::vec2(3.0, 2.0),
-        egui::vec2(FILMSTRIP_IMG_W, FILMSTRIP_IMG_H),
-    );
-    painter.rect_filled(img_box, egui::CornerRadius::same(2), egui::Color32::from_gray(14));
-
+    let img_box = rect.shrink(1.0);
     if let Some(tex) = thumb {
         let fitted = fit_rect_in_box(tex.size_vec2(), img_box);
         painter.image(
@@ -7140,142 +8650,95 @@ fn draw_filmstrip_card(
             img_box.center(),
             egui::Align2::CENTER_CENTER,
             format!("#{}", idx + 1),
-            egui::FontId::monospace(11.0),
-            egui::Color32::from_gray(95),
+            ui::theme::font_mono(11.0),
+            ui::theme::OUTLINE,
         );
     }
 
-    if let Some(b) = badge {
-        if b.is_manual {
-            let mf_rect =
-                egui::Rect::from_min_size(img_box.min + egui::vec2(3.0, 3.0), egui::vec2(22.0, 13.0));
-            painter.rect_filled(
-                mf_rect,
-                egui::CornerRadius::same(3),
-                egui::Color32::from_rgba_unmultiplied(45, 28, 6, 225),
-            );
-            painter.rect_stroke(
-                mf_rect,
-                egui::CornerRadius::same(3),
-                egui::Stroke::new(0.8, egui::Color32::from_rgb(245, 175, 45)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                mf_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "MF",
-                egui::FontId::proportional(9.5),
-                egui::Color32::from_rgb(245, 175, 45),
-            );
-        }
+    // Bottom 2-stop gradient scrim (DESIGN.md §7.2)
+    ui::widgets::paint_bottom_gradient(&painter, img_box, 26.0);
 
-        let mut dot_x = img_box.right() - 7.0;
-        let dot_y = img_box.bottom() - 7.0;
-        if b.analyzed {
-            painter.circle_filled(
-                egui::pos2(dot_x, dot_y),
-                4.0,
-                egui::Color32::from_rgb(0, 230, 140),
-            );
-            painter.circle_stroke(
-                egui::pos2(dot_x, dot_y),
-                4.0,
-                egui::Stroke::new(1.0, egui::Color32::from_gray(14)),
-            );
-            dot_x -= 11.0;
-        }
-        if b.af_clipped_warn {
-            painter.circle_filled(
-                egui::pos2(dot_x, dot_y),
-                4.0,
-                egui::Color32::from_rgb(255, 140, 30),
-            );
-            painter.circle_stroke(
-                egui::pos2(dot_x, dot_y),
-                4.0,
-                egui::Stroke::new(1.0, egui::Color32::from_gray(14)),
-            );
-        }
-    }
-
+    // Top-left triage dot if Picked / Rejected
     match mark {
         TriageMark::Picked => {
-            draw_card_pill(
-                &painter,
-                img_box.right_top() + egui::vec2(-2.0, 2.0),
-                egui::Align2::RIGHT_TOP,
-                "PICK",
-                8.5,
+            painter.circle_filled(
+                img_box.left_top() + egui::vec2(7.0, 7.0),
                 3.5,
-                1.0,
-                PICK_BG,
-                PICK_FG,
-                0.8,
+                ui::theme::PRIMARY_CONTAINER,
             );
         }
         TriageMark::Rejected => {
-            draw_card_pill(
-                &painter,
-                img_box.right_top() + egui::vec2(-2.0, 2.0),
-                egui::Align2::RIGHT_TOP,
-                "REJ",
-                8.5,
+            painter.circle_filled(
+                img_box.left_top() + egui::vec2(7.0, 7.0),
                 3.5,
-                1.0,
-                REJECT_BG,
-                REJECT_FG,
-                0.8,
+                ui::theme::REJECT,
             );
         }
         TriageMark::Unmarked => {}
     }
 
-    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("NEF");
-    let label = truncate_label(filename, 19);
-    let label_color = if is_sel {
-        egui::Color32::WHITE
-    } else {
-        egui::Color32::from_gray(205)
-    };
+    // Bottom overlay: 10px mono filename (left) + dot & sharpness % (right)
+    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("RAW");
+    let has_pct = badge.is_some_and(|b| b.analyzed && b.af_ln_r.is_some());
+    let short = truncate_label(filename, if has_pct { 9 } else { 14 });
+    let text_y = rect.bottom() - 8.5;
     painter.text(
-        egui::pos2(rect.center().x, img_box.bottom() + 7.0),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(11.0),
-        label_color,
+        egui::pos2(rect.left() + 6.0, text_y),
+        egui::Align2::LEFT_CENTER,
+        short,
+        ui::theme::font_mono(9.5),
+        if is_sel {
+            ui::theme::PRIMARY
+        } else {
+            ui::theme::ON_SURFACE
+        },
     );
 
-    let border = match mark {
-        TriageMark::Picked => egui::Stroke::new(if is_sel { 2.0 } else { 1.5 }, PICK_FG),
-        TriageMark::Rejected => egui::Stroke::new(if is_sel { 2.0 } else { 1.5 }, REJECT_FG),
-        TriageMark::Unmarked => {
-            if is_sel {
-                egui::Stroke::new(2.0, CYAN_BORDER)
-            } else if resp.hovered() {
-                egui::Stroke::new(1.0, egui::Color32::from_gray(110))
-            } else {
-                egui::Stroke::new(1.0, egui::Color32::from_gray(48))
+    if let Some(b) = badge {
+        if b.analyzed {
+            if let Some(v) = b.af_ln_r {
+                let pct = focus::sharpness_percent_from_ln_r(v as f32);
+                let col = ui::theme::sharpness_tier_color(pct);
+                let pct_str = format!("{pct}%");
+                let galley = painter.layout_no_wrap(pct_str, ui::theme::font_mono(9.5), col);
+                let text_x = rect.right() - 5.0 - galley.size().x;
+                painter.circle_filled(egui::pos2(text_x - 5.0, text_y), 2.5, col);
+                painter.galley(
+                    egui::pos2(text_x, text_y - galley.size().y * 0.5),
+                    galley,
+                    col,
+                );
             }
         }
-    };
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(4),
-        border,
-        egui::StrokeKind::Inside,
-    );
-    if is_sel && mark != TriageMark::Unmarked {
-        painter.rect_stroke(
-            img_box,
-            egui::CornerRadius::same(2),
-            egui::Stroke::new(1.5, CYAN_BORDER),
-            egui::StrokeKind::Inside,
-        );
     }
+
+    let border = if is_sel {
+        egui::Stroke::new(2.0, ui::theme::PRIMARY)
+    } else if resp.hovered() {
+        egui::Stroke::new(1.0, ui::theme::OUTLINE)
+    } else {
+        egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT)
+    };
+    painter.rect_stroke(rect, cr, border, egui::StrokeKind::Inside);
 
     resp
 }
 
+fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.0} KB", (b / KB).max(1.0))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_grid_card(
     ui: &mut egui::Ui,
     idx: usize,
@@ -7287,35 +8750,39 @@ fn draw_grid_card(
     is_sel: bool,
     has_bl_issue: bool,
     is_bl_fixed: bool,
-) -> egui::Response {
+    card_w: f32,
+    img_h: f32,
+    footer_h: f32,
+) -> (egui::Response, Option<TriageMark>) {
+    let card_h = img_h + footer_h;
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(GRID_CARD_W, GRID_CARD_H), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
     if !ui.is_rect_visible(rect) {
-        return resp;
+        return (resp, None);
     }
 
+    let pointer_in_card = ui.rect_contains_pointer(rect);
     let painter = ui.painter_at(rect);
-    let bg = if is_sel {
-        egui::Color32::from_rgb(18, 36, 44)
-    } else if mark == TriageMark::Picked {
-        egui::Color32::from_rgb(18, 32, 24)
-    } else if mark == TriageMark::Rejected {
-        egui::Color32::from_rgb(34, 20, 20)
-    } else if resp.hovered() {
-        egui::Color32::from_gray(38)
-    } else {
-        egui::Color32::from_gray(25)
-    };
-    painter.rect_filled(rect, egui::CornerRadius::same(6), bg);
+    let cr = egui::CornerRadius::same(8);
 
-    let img_box = egui::Rect::from_min_size(
-        rect.min + egui::vec2(6.0, 6.0),
-        egui::vec2(GRID_IMG_W, GRID_IMG_H),
+    // Card background (#1a1c1f)
+    painter.rect_filled(rect, cr, ui::theme::SURFACE_LOW);
+
+    // Edge-to-edge 3:2 thumbnail area (#0c0e11)
+    let img_box = egui::Rect::from_min_size(rect.min, egui::vec2(card_w, img_h));
+    painter.rect_filled(
+        img_box,
+        egui::CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        },
+        ui::theme::SURFACE_LOWEST,
     );
-    painter.rect_filled(img_box, egui::CornerRadius::same(3), egui::Color32::from_gray(14));
 
     if let Some(tex) = thumb {
-        let fitted = fit_rect_in_box(tex.size_vec2(), img_box);
+        let fitted = fit_rect_in_box(tex.size_vec2(), img_box.shrink(1.0));
         painter.image(
             tex.id(),
             fitted,
@@ -7327,281 +8794,399 @@ fn draw_grid_card(
             img_box.center(),
             egui::Align2::CENTER_CENTER,
             format!("#{}", idx + 1),
-            egui::FontId::monospace(13.0),
-            egui::Color32::from_gray(95),
+            ui::theme::font_mono(13.0),
+            ui::theme::OUTLINE,
         );
     }
 
-    // Top-right PICK / REJ pill on thumbnail
+    if mark == TriageMark::Rejected {
+        painter.rect_filled(
+            img_box,
+            egui::CornerRadius {
+                nw: 8,
+                ne: 8,
+                sw: 0,
+                se: 0,
+            },
+            egui::Color32::from_rgba_unmultiplied(12, 14, 17, 45),
+        );
+    }
+
+    // 1px hairline between thumbnail and footer
+    painter.line_segment(
+        [img_box.left_bottom(), img_box.right_bottom()],
+        egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT_SUBTLE),
+    );
+
+    // Top-left pills: Triage badge + BL status + MF / CLIP / LOW SNR
+    let mut px = img_box.left() + 8.0;
+    let py = img_box.top() + 8.0;
     match mark {
         TriageMark::Picked => {
-            draw_card_pill(
+            let (bg, fg, border_w, border_col) = if is_sel {
+                (
+                    ui::theme::PRIMARY_CONTAINER,
+                    ui::theme::ON_PRIMARY_CONTAINER,
+                    0.0,
+                    egui::Color32::TRANSPARENT,
+                )
+            } else {
+                (
+                    egui::Color32::from_rgba_premultiplied(8, 36, 26, 175),
+                    ui::theme::PRIMARY,
+                    1.0,
+                    ui::theme::PRIMARY.linear_multiply(0.55),
+                )
+            };
+            let r = draw_card_pill(
                 &painter,
-                img_box.right_top() + egui::vec2(-4.0, 4.0),
-                egui::Align2::RIGHT_TOP,
-                "PICK",
+                egui::pos2(px, py),
+                egui::Align2::LEFT_TOP,
+                "\u{2713} Picked",
                 10.0,
-                5.0,
-                1.5,
-                PICK_BG,
-                PICK_FG,
-                1.0,
+                6.0,
+                2.5,
+                bg,
+                fg,
+                border_w,
             );
+            if border_w > 0.0 {
+                painter.rect_stroke(
+                    r,
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(border_w, border_col),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            px = r.right() + 5.0;
         }
         TriageMark::Rejected => {
-            draw_card_pill(
+            let r = draw_card_pill(
                 &painter,
-                img_box.right_top() + egui::vec2(-4.0, 4.0),
-                egui::Align2::RIGHT_TOP,
-                "REJ",
+                egui::pos2(px, py),
+                egui::Align2::LEFT_TOP,
+                "\u{2715} Rejected",
                 10.0,
-                5.0,
-                1.5,
-                REJECT_BG,
-                REJECT_FG,
+                6.0,
+                2.5,
+                egui::Color32::from_rgba_premultiplied(46, 18, 17, 175),
+                ui::theme::REJECT,
                 1.0,
             );
+            painter.rect_stroke(
+                r,
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.0, ui::theme::REJECT.linear_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+            px = r.right() + 5.0;
         }
         TriageMark::Unmarked => {}
     }
+    if has_bl_issue {
+        let r = draw_card_pill(
+            &painter,
+            egui::pos2(px, py),
+            egui::Align2::LEFT_TOP,
+            "BL Issue",
+            10.0,
+            6.0,
+            2.5,
+            egui::Color32::from_rgba_premultiplied(42, 22, 4, 185),
+            ui::theme::AMBER,
+            1.0,
+        );
+        painter.rect_stroke(
+            r,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.0, ui::theme::AMBER.linear_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        px = r.right() + 5.0;
+    } else if is_bl_fixed {
+        let r = draw_card_pill(
+            &painter,
+            egui::pos2(px, py),
+            egui::Align2::LEFT_TOP,
+            "BL Fixed",
+            10.0,
+            6.0,
+            2.5,
+            egui::Color32::from_rgba_premultiplied(42, 22, 4, 185),
+            ui::theme::AMBER,
+            1.0,
+        );
+        painter.rect_stroke(
+            r,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.0, ui::theme::AMBER.linear_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        px = r.right() + 5.0;
+    }
 
-    // Top-left overlay pills on thumbnail (instant header tags + Stage 2 deep tags)
     let is_manual = header
         .map(|h| h.is_manual)
         .or_else(|| badge.map(|b| b.is_manual))
         .unwrap_or(false);
-    let is_oof = header.is_some_and(|h| h.is_oof);
-    let af_mode_short = if is_manual {
-        None
-    } else {
-        header.and_then(|h| h.af_mode_short)
-    };
-
-    let mut top_pills: Vec<(&str, egui::Color32, egui::Color32)> = Vec::new();
-    if has_bl_issue {
-        top_pills.push((
-            "\u{26A0} BL Issue",
-            egui::Color32::from_rgb(217, 119, 6),
-            egui::Color32::WHITE,
-        ));
-    } else if is_bl_fixed {
-        top_pills.push((
-            "\u{2713} BL Fixed",
-            egui::Color32::from_rgb(17, 94, 89),
-            egui::Color32::from_rgb(94, 234, 212),
-        ));
-    }
     if is_manual {
-        top_pills.push((
+        let r = draw_card_pill(
+            &painter,
+            egui::pos2(px, py),
+            egui::Align2::LEFT_TOP,
             "MF",
-            egui::Color32::from_rgba_unmultiplied(55, 36, 8, 225),
-            egui::Color32::from_rgb(245, 175, 45),
-        ));
-    } else if is_oof {
-        top_pills.push((
-            "OOF",
-            egui::Color32::from_rgba_unmultiplied(68, 20, 14, 225),
-            egui::Color32::from_rgb(255, 95, 60),
-        ));
-    }
-    if let Some(mode) = af_mode_short {
-        top_pills.push((
-            mode,
-            egui::Color32::from_rgba_unmultiplied(18, 34, 44, 220),
-            egui::Color32::from_rgb(135, 220, 238),
-        ));
+            10.0,
+            5.0,
+            2.0,
+            ui::theme::AMBER_DARK_BG,
+            ui::theme::AMBER,
+            1.0,
+        );
+        px = r.right() + 5.0;
     }
     if let Some(b) = badge {
         if b.analyzed {
             if b.af_clipped_warn {
-                top_pills.push((
+                let r = draw_card_pill(
+                    &painter,
+                    egui::pos2(px, py),
+                    egui::Align2::LEFT_TOP,
                     "CLIP",
-                    egui::Color32::from_rgba_unmultiplied(68, 24, 12, 225),
-                    egui::Color32::from_rgb(255, 120, 50),
-                ));
+                    9.5,
+                    5.0,
+                    2.0,
+                    ui::theme::AMBER_DARK_BG,
+                    ui::theme::AMBER,
+                    1.0,
+                );
+                px = r.right() + 5.0;
             }
             if b.low_snr {
-                top_pills.push((
+                let _ = draw_card_pill(
+                    &painter,
+                    egui::pos2(px, py),
+                    egui::Align2::LEFT_TOP,
                     "LOW SNR",
-                    egui::Color32::from_rgba_unmultiplied(58, 42, 10, 225),
-                    egui::Color32::from_rgb(255, 200, 60),
-                ));
-            }
-            if b.bl_fix_applied && !has_bl_issue && !is_bl_fixed {
-                top_pills.push((
-                    "BL",
-                    egui::Color32::from_rgba_unmultiplied(46, 24, 68, 225),
-                    egui::Color32::from_rgb(205, 145, 255),
-                ));
+                    9.5,
+                    5.0,
+                    2.0,
+                    ui::theme::AMBER_DARK_BG,
+                    ui::theme::AMBER,
+                    1.0,
+                );
             }
         }
     }
 
-    let max_pill_x = if mark != TriageMark::Unmarked {
-        img_box.right() - 48.0
-    } else {
-        img_box.right() - 4.0
-    };
-    let mut px = img_box.left() + 4.0;
-    let mut py = img_box.top() + 4.0;
-    for (text, pbg, pfg) in top_pills {
-        let pw = measure_pill_width(&painter, text, 9.5, 4.0);
-        if px > img_box.left() + 4.0 && px + pw > max_pill_x {
-            px = img_box.left() + 4.0;
-            py += 18.0;
-        }
-        if py + 15.0 <= img_box.bottom() {
-            draw_card_pill(
-                &painter,
-                egui::pos2(px, py),
-                egui::Align2::LEFT_TOP,
-                text,
-                9.5,
-                4.0,
-                1.5,
-                pbg,
-                pfg,
-                0.8,
-            );
-            px += pw + 4.0;
-        }
-    }
-
-    // Bottom Line 1: filename + right-aligned lnR pill when analyzed
-    let line1_y = img_box.bottom() + 15.0;
-    let has_analyzed_pill = badge.is_some_and(|b| b.analyzed);
-    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("NEF");
-    let label = truncate_label(filename, if has_analyzed_pill { 17 } else { 28 });
-    let label_color = if is_sel {
-        egui::Color32::WHITE
-    } else {
-        egui::Color32::from_gray(220)
-    };
-    painter.text(
-        egui::pos2(rect.left() + 7.0, line1_y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(12.0),
-        label_color,
-    );
-
+    // Top-right floating Sharpness Pill (Section C/D: dark scrim + 1px semantic border, no dot)
     if let Some(b) = badge {
         if b.analyzed {
-            let mut hover: Option<String> = None;
-            let (lnr_text, lnr_bg, lnr_fg) = match b.af_ln_r {
-                Some(v) => {
-                    let ln_r = v as f32;
-                    let pct = focus::sharpness_percent_from_ln_r(ln_r);
-                    let grade = focus::sharpness_grade_from_percent(pct);
-                    hover = Some(format!("lnR = {ln_r:+.2}"));
-                    match grade {
-                        focus::SharpnessGrade::Sharp => (
-                            format!("{pct}%"),
-                            egui::Color32::from_rgb(6, 56, 40),
-                            egui::Color32::from_rgb(52, 211, 153),
-                        ),
-                        focus::SharpnessGrade::Soft => (
-                            format!("{pct}%"),
-                            egui::Color32::from_rgb(58, 42, 10),
-                            egui::Color32::from_rgb(245, 158, 11),
-                        ),
-                        focus::SharpnessGrade::Oof => (
-                            format!("{pct}% OOF"),
-                            egui::Color32::from_rgb(68, 20, 14),
-                            egui::Color32::from_rgb(248, 113, 113),
-                        ),
-                    }
-                }
-                None => (
-                    "n/a".to_string(),
-                    egui::Color32::from_gray(38),
-                    egui::Color32::from_gray(165),
-                ),
-            };
-            let pill_rect = draw_card_pill(
-                &painter,
-                egui::pos2(rect.right() - 7.0, line1_y),
-                egui::Align2::RIGHT_CENTER,
-                &lnr_text,
-                10.0,
-                5.0,
-                1.5,
-                lnr_bg,
-                lnr_fg,
-                0.8,
-            );
-            if let Some(text) = hover {
+            if let Some(v) = b.af_ln_r {
+                let ln_r = v as f32;
+                let pct = focus::sharpness_percent_from_ln_r(ln_r);
+                let tier_col = ui::theme::sharpness_tier_color(pct);
+                let pill_text = if pct < 45 {
+                    format!("{pct}% OOF")
+                } else {
+                    format!("{pct}%")
+                };
+                let galley =
+                    painter.layout_no_wrap(pill_text, ui::theme::font_mono_medium(11.0), tier_col);
+                let pw = 8.0 + galley.size().x + 8.0;
+                let ph = 20.0;
+                let pr = egui::Rect::from_min_size(
+                    egui::pos2(img_box.right() - 8.0 - pw, img_box.top() + 8.0),
+                    egui::vec2(pw, ph),
+                );
+                painter.rect(
+                    pr,
+                    egui::CornerRadius::same(4),
+                    ui::theme::BADGE_SCRIM,
+                    egui::Stroke::new(1.0, tier_col.linear_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    egui::pos2(pr.left() + 8.0, pr.center().y - galley.size().y * 0.5),
+                    galley,
+                    tier_col,
+                );
                 ui.interact(
-                    pill_rect,
+                    pr,
                     ui.id().with(("grid_sharp_pill", idx)),
                     egui::Sense::hover(),
                 )
-                .on_hover_text(text);
+                .on_hover_text(format!("lnR = {ln_r:+.2}"));
             }
         }
     }
 
-    // Bottom Line 2: compact EXIF summary + dim index
-    let line2_y = rect.bottom() - 14.0;
-    let exif_str = header
-        .map(|h| truncate_label(&h.exif_line, 26))
-        .unwrap_or_else(|| "--".to_string());
+    // Bottom-right quick-triage buttons overlaid inside img_box (hover or selected)
+    let mut quick_triage: Option<TriageMark> = None;
+    let show_quick_actions = pointer_in_card || is_sel;
+    if show_quick_actions {
+        let btn_sz = 24.0;
+        let rej_rect = egui::Rect::from_min_size(
+            egui::pos2(img_box.right() - 8.0 - btn_sz, img_box.bottom() - 8.0 - btn_sz),
+            egui::vec2(btn_sz, btn_sz),
+        );
+        let pick_rect = egui::Rect::from_min_size(
+            egui::pos2(rej_rect.left() - 4.0 - btn_sz, rej_rect.top()),
+            egui::vec2(btn_sz, btn_sz),
+        );
+
+        let pick_resp = ui.interact(
+            pick_rect,
+            ui.id().with(("grid_pick", idx)),
+            egui::Sense::click(),
+        );
+        let pick_active = mark == TriageMark::Picked;
+        painter.rect(
+            pick_rect,
+            egui::CornerRadius::same(4),
+            if pick_active {
+                ui::theme::PRIMARY_CONTAINER
+            } else {
+                ui::theme::BADGE_SCRIM
+            },
+            egui::Stroke::new(
+                1.0,
+                if pick_active {
+                    ui::theme::PRIMARY_CONTAINER
+                } else {
+                    ui::theme::OUTLINE_VARIANT
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        ui::icons::paint_icon(
+            &painter,
+            pick_rect.shrink(5.0),
+            ui::icons::Icon::Check,
+            if pick_active {
+                ui::theme::ON_PRIMARY_CONTAINER
+            } else if pick_resp.hovered() {
+                ui::theme::PRIMARY
+            } else {
+                ui::theme::ON_SURFACE_VARIANT
+            },
+        );
+        if pick_resp.clicked() {
+            quick_triage = Some(if pick_active {
+                TriageMark::Unmarked
+            } else {
+                TriageMark::Picked
+            });
+        }
+
+        let rej_resp = ui.interact(
+            rej_rect,
+            ui.id().with(("grid_rej", idx)),
+            egui::Sense::click(),
+        );
+        let rej_active = mark == TriageMark::Rejected;
+        painter.rect(
+            rej_rect,
+            egui::CornerRadius::same(4),
+            if rej_active {
+                ui::theme::REJECT
+            } else {
+                ui::theme::BADGE_SCRIM
+            },
+            egui::Stroke::new(
+                1.0,
+                if rej_active {
+                    ui::theme::REJECT
+                } else {
+                    ui::theme::OUTLINE_VARIANT
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        ui::icons::paint_icon(
+            &painter,
+            rej_rect.shrink(5.0),
+            ui::icons::Icon::Close,
+            if rej_active {
+                egui::Color32::from_rgb(101, 9, 17)
+            } else if rej_resp.hovered() {
+                ui::theme::REJECT
+            } else {
+                ui::theme::ON_SURFACE_VARIANT
+            },
+        );
+        if rej_resp.clicked() {
+            quick_triage = Some(if rej_active {
+                TriageMark::Unmarked
+            } else {
+                TriageMark::Rejected
+            });
+        }
+    }
+
+    // Footer: Row 1 mono filename + right status label; Row 2 compact EXIF line
+    let footer_top = img_box.bottom();
+    let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("RAW");
     painter.text(
-        egui::pos2(rect.left() + 7.0, line2_y),
+        egui::pos2(rect.left() + 10.0, footer_top + 16.0),
+        egui::Align2::LEFT_CENTER,
+        truncate_label(filename, 24),
+        ui::theme::font_mono_medium(12.0),
+        ui::theme::ON_SURFACE,
+    );
+
+    let (status_lbl, status_col) = if is_sel {
+        ("Selected", ui::theme::PRIMARY)
+    } else if has_bl_issue || is_bl_fixed {
+        ("Z8 BL", ui::theme::AMBER)
+    } else if mark == TriageMark::Rejected {
+        ("Rejected", ui::theme::REJECT)
+    } else if mark == TriageMark::Picked {
+        ("Picked", ui::theme::PRIMARY)
+    } else {
+        ("Unmarked", ui::theme::ON_SURFACE_VARIANT)
+    };
+    painter.text(
+        egui::pos2(rect.right() - 10.0, footer_top + 16.0),
+        egui::Align2::RIGHT_CENTER,
+        status_lbl,
+        ui::theme::font_inter_semibold(10.0),
+        status_col,
+    );
+
+    let exif_str = header
+        .map(|h| truncate_label(&h.exif_line, 34))
+        .unwrap_or_else(|| "--".to_owned());
+    painter.text(
+        egui::pos2(rect.left() + 10.0, footer_top + 34.0),
         egui::Align2::LEFT_CENTER,
         exif_str,
-        egui::FontId::proportional(11.0),
-        egui::Color32::from_gray(145),
-    );
-    painter.text(
-        egui::pos2(rect.right() - 7.0, line2_y),
-        egui::Align2::RIGHT_CENTER,
-        format!("#{}", idx + 1),
-        egui::FontId::monospace(10.0),
-        egui::Color32::from_gray(100),
+        ui::theme::font_mono(11.0),
+        ui::theme::ON_SURFACE_VARIANT,
     );
 
-    let amber_border = egui::Color32::from_rgb(245, 158, 11);
-    let border = match mark {
-        TriageMark::Picked => egui::Stroke::new(2.0, PICK_FG),
-        TriageMark::Rejected => egui::Stroke::new(2.0, REJECT_FG),
-        TriageMark::Unmarked => {
-            if is_sel {
-                egui::Stroke::new(2.0, CYAN_BORDER)
-            } else if has_bl_issue {
-                egui::Stroke::new(2.0, amber_border)
-            } else if resp.hovered() {
-                egui::Stroke::new(1.0, egui::Color32::from_gray(115))
-            } else {
-                egui::Stroke::new(1.0, egui::Color32::from_gray(46))
-            }
-        }
+    if is_sel {
+        painter.rect_stroke(
+            rect.expand(1.0),
+            cr,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(78, 222, 163, 76),
+            ),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let border = if is_sel {
+        egui::Stroke::new(2.0, ui::theme::PRIMARY)
+    } else if has_bl_issue {
+        egui::Stroke::new(1.5, ui::theme::AMBER)
+    } else if pointer_in_card {
+        egui::Stroke::new(1.0, ui::theme::OUTLINE)
+    } else {
+        egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT)
     };
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(6),
-        border,
-        egui::StrokeKind::Inside,
-    );
-    if has_bl_issue && (is_sel || mark != TriageMark::Unmarked) {
-        // Keep the selection / triage border and add an inner amber ring.
-        painter.rect_stroke(
-            rect.shrink(2.0),
-            egui::CornerRadius::same(5),
-            egui::Stroke::new(2.0, amber_border),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if is_sel && mark != TriageMark::Unmarked {
-        painter.rect_stroke(
-            img_box,
-            egui::CornerRadius::same(3),
-            egui::Stroke::new(2.0, CYAN_BORDER),
-            egui::StrokeKind::Inside,
-        );
-    }
+    painter.rect_stroke(rect, cr, border, egui::StrokeKind::Inside);
 
-    resp
+    (resp, quick_triage)
 }
 
 fn thumb_worker_loop(
@@ -10103,7 +11688,11 @@ fn is_supported_raw_file(path: &Path) -> bool {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("nef") || ext.eq_ignore_ascii_case("arw")
+                ext.eq_ignore_ascii_case("nef")
+                    || ext.eq_ignore_ascii_case("arw")
+                    || ext.eq_ignore_ascii_case("cr2")
+                    || ext.eq_ignore_ascii_case("cr3")
+                    || ext.eq_ignore_ascii_case("orf")
             })
 }
 
@@ -10193,7 +11782,10 @@ fn main() {
                                     .max_texture_dimension_2d,
                                 ..base_limits
                             },
+                            experimental_features:
+                                eframe::wgpu::ExperimentalFeatures::disabled(),
                             memory_hints: eframe::wgpu::MemoryHints::default(),
+                            trace: eframe::wgpu::Trace::Off,
                         }
                     }),
                     ..Default::default()
