@@ -6428,7 +6428,6 @@ impl RawPickerApp {
                         }
                     })
                     .unwrap_or_else(|| "\u{2014}".to_owned());
-                let dist_sub: Option<&str> = None;
                 let mag_opt = opt.effective_magnification.filter(|&m| m > 1e-4);
                 let mag_col = if mag_opt.is_some() {
                     if is_est_mag {
@@ -6448,7 +6447,7 @@ impl RawPickerApp {
                         }
                     })
                     .unwrap_or_else(|| "\u{2014}".to_owned());
-                let (dof_str, dof_col, dof_sub, dof_tip) =
+                let (dof_str, dof_col, dof_tip) =
                     if let Some(d) = opt.shot_balanced_dof_mm {
                         let tip = if is_est_mag && mag_opt.is_some() {
                             Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)")
@@ -6458,7 +6457,6 @@ impl RawPickerApp {
                         (
                             format!("{approx_prefix}{d:.2} mm"),
                             ui::theme::ON_SURFACE,
-                            None,
                             tip,
                         )
                     } else if let Some(std_dof) = opt.standard_dof {
@@ -6475,13 +6473,11 @@ impl RawPickerApp {
                         (
                             s,
                             ui::theme::ON_SURFACE,
-                            Some("std CoC"),
                             Some("Standard Circle-of-Confusion DoF (CoC = 0.03 mm \u{00D7} sensor_width / 36 mm)"),
                         )
                     } else {
-                        ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT, None, None)
+                        ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT, None)
                     };
-                let mag_sub: Option<&str> = None;
                 let mag_tip = if wet_active {
                     Some("Effective magnification combines native magnification with (focal_length / 1000) \u{00D7} diopter")
                 } else if is_est_mag && mag_opt.is_some() {
@@ -6489,14 +6485,14 @@ impl RawPickerApp {
                 } else {
                     None
                 };
-                let tiles: [(&str, String, egui::Color32, Option<&str>, Option<&str>); 3] = [
-                    ("Focus Dist.", dist_str, dist_col, dist_sub, None),
-                    ("Magnification", mag_str, mag_col, mag_sub, mag_tip),
-                    ("Depth of Field", dof_str, dof_col, dof_sub, dof_tip),
+                let tiles: [(&str, String, egui::Color32, Option<&str>); 3] = [
+                    ("Focus Dist.", dist_str, dist_col, None),
+                    ("Magnification", mag_str, mag_col, mag_tip),
+                    ("Depth of Field", dof_str, dof_col, dof_tip),
                 ];
 
                 ui.columns(3, |cols| {
-                    for (col, (lbl, val, val_col, sub_note, tip)) in
+                    for (col, (lbl, val, val_col, tip)) in
                         cols.iter_mut().zip(tiles.iter())
                     {
                         let frame_resp = egui::Frame::new()
@@ -6521,13 +6517,6 @@ impl RawPickerApp {
                                             .font(ui::theme::font_mono_medium(13.0))
                                             .color(*val_col),
                                     );
-                                    if let Some(note) = sub_note {
-                                        ui.label(
-                                            egui::RichText::new(*note)
-                                                .font(ui::theme::font_mono(9.5))
-                                                .color(ui::theme::AMBER),
-                                        );
-                                    }
                                 });
                             });
                         if let Some(t) = tip {
