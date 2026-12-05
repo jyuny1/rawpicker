@@ -247,6 +247,7 @@ struct AnalysisMetrics {
     as_shot_kelvin: Option<f32>,
     crop_rect: (usize, usize, usize, usize),
     focus_computed: bool,
+    focus_attempted: bool,
     cells: Vec<HeatmapCell>,
 }
 
@@ -2216,6 +2217,19 @@ impl RawPickerApp {
                         .is_some_and(|p| p == &payload.path);
                     let job_id = payload.job_id;
                     let focus_computed = payload.analysis.focus_computed;
+                    let focus_attempted = payload.analysis.focus_attempted;
+                    if (focus_computed || focus_attempted)
+                        && self
+                            .heatmap_in_flight
+                            .as_ref()
+                            .is_some_and(|(jid, p, bl)| {
+                                *jid == job_id
+                                    && p == &payload.path
+                                    && *bl == payload.black_level_fix_enabled
+                            })
+                    {
+                        self.heatmap_in_flight = None;
+                    }
                     self.insert_raw_direct_payload(ctx, *payload, "photo_raw_direct", true);
                     self.evict_non_current_oversized();
                     if is_current_photo {
@@ -2225,7 +2239,11 @@ impl RawPickerApp {
                         self.loading_preview = false;
                         self.loading_analysis = false;
                         self.in_flight_path = None;
-                        if is_current_photo && self.show_heatmap && !focus_computed {
+                        if is_current_photo
+                            && self.show_heatmap
+                            && !focus_computed
+                            && !focus_attempted
+                        {
                             self.request_compute_focus_heatmap();
                         }
                         ctx.request_repaint_after(Duration::from_millis(260));
@@ -2427,6 +2445,19 @@ impl RawPickerApp {
                     }
                     self.analyzed_badges.insert(payload.path.clone(), new_badge);
                     let focus_computed = payload.metrics.focus_computed;
+                    let focus_attempted = payload.metrics.focus_attempted;
+                    if (focus_computed || focus_attempted)
+                        && self
+                            .heatmap_in_flight
+                            .as_ref()
+                            .is_some_and(|(jid, p, bl)| {
+                                *jid == payload.job_id
+                                    && p == &payload.path
+                                    && *bl == payload.black_level_fix_enabled
+                            })
+                    {
+                        self.heatmap_in_flight = None;
+                    }
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         if payload.metrics.as_shot_kelvin.is_some() {
                             entry.as_shot_kelvin = payload.metrics.as_shot_kelvin;
@@ -2437,7 +2468,11 @@ impl RawPickerApp {
                     if payload.job_id == self.active_job_id {
                         self.loading_analysis = false;
                         self.in_flight_path = None;
-                        if is_current_photo && self.show_heatmap && !focus_computed {
+                        if is_current_photo
+                            && self.show_heatmap
+                            && !focus_computed
+                            && !focus_attempted
+                        {
                             self.request_compute_focus_heatmap();
                         }
                         if !self.loading_preview {
@@ -2473,7 +2508,9 @@ impl RawPickerApp {
                             m.low_snr = low_snr;
                             m.cells = cells;
                             m.focus_computed = true;
+                            m.focus_attempted = true;
                         }
+                        entry.analysis_error = None;
                     }
                 }
                 WorkerEvent::FocusHeatmapError {
@@ -2491,7 +2528,7 @@ impl RawPickerApp {
                     if job_id == self.active_job_id {
                         if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
                             if let Some(ref mut m) = entry.analysis {
-                                m.focus_computed = true;
+                                m.focus_attempted = true;
                             }
                             entry.analysis_error = Some(message);
                         }
@@ -2510,6 +2547,7 @@ impl RawPickerApp {
                         self.loading_preview = false;
                         self.loading_analysis = false;
                         self.in_flight_path = None;
+                        self.heatmap_in_flight = None;
                         if is_current {
                             self.status_error = Some(message);
                         }
@@ -2526,6 +2564,7 @@ impl RawPickerApp {
                         }
                         self.loading_analysis = false;
                         self.in_flight_path = None;
+                        self.heatmap_in_flight = None;
                     }
                 }
                 WorkerEvent::PrefetchReady(payload) => {
@@ -5520,9 +5559,9 @@ impl RawPickerApp {
                     egui::Rect::from_x_y_ranges(x_min..=x_max.max(x_min), ui.max_rect().y_range());
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(slice_rect), |viewport_ui| {
-                    viewport_ui.skip_ahead_auto_ids(range.start);
                     viewport_ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SPACING_X;
+                        ui.skip_ahead_auto_ids(range.start);
                         for &idx in &self.grid_visible_indices[range] {
                             let path = &self.files[idx];
                             let is_sel = selected_idx == Some(idx);
@@ -10265,6 +10304,7 @@ fn metrics_from_meta(
         as_shot_kelvin: meta.as_shot_kelvin,
         crop_rect: meta.crop_rect,
         focus_computed: false,
+        focus_attempted: false,
         cells: Vec::new(),
     }
 }
@@ -10376,27 +10416,40 @@ fn worker_loop(
                         if let Some(photo_meta) = cached_meta {
                             let mut metrics =
                                 metrics_from_meta(&photo_meta, true, black_level_fix_enabled);
+                            let mut focus_err: Option<String> = None;
                             if need_focus {
-                                if let Ok(ref_stats) =
-                                    ensure_ref_stats(&mut ref_stats_cache, &focus_params)
-                                {
-                                    let focus_af_box =
-                                        build_focus_af_box(&photo_meta.exif, photo_meta.crop_rect);
-                                    if let Some(ref mut engine) = gpu_engine {
-                                        if let Ok((an, _)) = engine.analyze_resident_raw(
-                                            None,
-                                            focus_af_box,
-                                            ref_stats,
-                                            &focus_params,
-                                        ) {
-                                            let (af_ln_r, af_clipped_warn, low_snr, cells) =
-                                                focus_results_from_analysis(&an);
-                                            metrics.af_ln_r = af_ln_r;
-                                            metrics.af_clipped_warn = af_clipped_warn;
-                                            metrics.low_snr = low_snr;
-                                            metrics.cells = cells;
-                                            metrics.focus_computed = true;
+                                metrics.focus_attempted = true;
+                                match ensure_ref_stats(&mut ref_stats_cache, &focus_params) {
+                                    Ok(ref_stats) => {
+                                        let focus_af_box = build_focus_af_box(
+                                            &photo_meta.exif,
+                                            photo_meta.crop_rect,
+                                        );
+                                        if let Some(ref mut engine) = gpu_engine {
+                                            match engine.analyze_resident_raw(
+                                                None,
+                                                focus_af_box,
+                                                ref_stats,
+                                                &focus_params,
+                                            ) {
+                                                Ok((an, _)) => {
+                                                    let (af_ln_r, af_clipped_warn, low_snr, cells) =
+                                                        focus_results_from_analysis(&an);
+                                                    metrics.af_ln_r = af_ln_r;
+                                                    metrics.af_clipped_warn = af_clipped_warn;
+                                                    metrics.low_snr = low_snr;
+                                                    metrics.cells = cells;
+                                                    metrics.focus_computed = true;
+                                                }
+                                                Err(e) => {
+                                                    focus_err = Some(e);
+                                                }
+                                            }
                                         }
+                                    }
+                                    Err(e) => {
+                                        focus_err =
+                                            Some(format!("Reference calibration failed: {e}"));
                                     }
                                 }
                             }
@@ -10457,6 +10510,7 @@ fn worker_loop(
                                             black_level_fix_enabled,
                                             levels,
                                         });
+                                        let err_path = focus_err.as_ref().map(|_| path.clone());
                                         let _ = evt_tx.send(WorkerEvent::RawDirectReady(Box::new(
                                             RawDirectPayload {
                                                 job_id,
@@ -10483,6 +10537,15 @@ fn worker_loop(
                                                 analysis: metrics,
                                             },
                                         )));
+                                        if let (Some(err_path), Some(message)) =
+                                            (err_path, focus_err)
+                                        {
+                                            let _ = evt_tx.send(WorkerEvent::FocusHeatmapError {
+                                                job_id,
+                                                path: err_path,
+                                                message,
+                                            });
+                                        }
                                         egui_ctx.request_repaint();
                                     }
                                     continue;
@@ -10592,50 +10655,61 @@ fn worker_loop(
 
                         let mut metrics =
                             metrics_from_meta(&photo_meta, upload_ok, black_level_fix_enabled);
+                        let mut focus_err: Option<String> = None;
 
                         if need_focus {
-                            if let Ok(ref_stats) =
-                                ensure_ref_stats(&mut ref_stats_cache, &focus_params)
-                            {
-                                let focus_af_box = build_focus_af_box(&exif, crop_rect);
-                                let gpu_focus_res = if upload_ok {
-                                    gpu_engine.as_mut().and_then(|engine| {
-                                        engine
-                                            .analyze_resident_raw(
-                                                Some(&decoded.data),
-                                                focus_af_box,
-                                                ref_stats,
-                                                &focus_params,
-                                            )
-                                            .ok()
-                                            .map(|(an, _)| an)
-                                    })
-                                } else {
-                                    None
-                                };
-                                let focus_an = match gpu_focus_res {
-                                    Some(an) => Ok(an),
-                                    None => focus::analyze_image(
-                                        &decoded.data,
-                                        decoded.width,
-                                        decoded.height,
-                                        decoded.dev_params.layout,
-                                        decoded.dev_params.black_bayer,
-                                        decoded.dev_params.white_bayer,
-                                        decoded.dev_params.crop_rect,
-                                        focus_af_box,
-                                        ref_stats,
-                                        &focus_params,
-                                    ),
-                                };
-                                if let Ok(an) = focus_an {
-                                    let (af_ln_r, af_clipped_warn, low_snr, cells) =
-                                        focus_results_from_analysis(&an);
-                                    metrics.af_ln_r = af_ln_r;
-                                    metrics.af_clipped_warn = af_clipped_warn;
-                                    metrics.low_snr = low_snr;
-                                    metrics.cells = cells;
-                                    metrics.focus_computed = true;
+                            metrics.focus_attempted = true;
+                            match ensure_ref_stats(&mut ref_stats_cache, &focus_params) {
+                                Ok(ref_stats) => {
+                                    let focus_af_box = build_focus_af_box(&exif, crop_rect);
+                                    let gpu_focus_res = if upload_ok {
+                                        gpu_engine.as_mut().and_then(|engine| {
+                                            engine
+                                                .analyze_resident_raw(
+                                                    Some(&decoded.data),
+                                                    focus_af_box,
+                                                    ref_stats,
+                                                    &focus_params,
+                                                )
+                                                .ok()
+                                                .map(|(an, _)| an)
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let focus_an = match gpu_focus_res {
+                                        Some(an) => Ok(an),
+                                        None => focus::analyze_image(
+                                            &decoded.data,
+                                            decoded.width,
+                                            decoded.height,
+                                            decoded.dev_params.layout,
+                                            decoded.dev_params.black_bayer,
+                                            decoded.dev_params.white_bayer,
+                                            decoded.dev_params.crop_rect,
+                                            focus_af_box,
+                                            ref_stats,
+                                            &focus_params,
+                                        ),
+                                    };
+                                    match focus_an {
+                                        Ok(an) => {
+                                            let (af_ln_r, af_clipped_warn, low_snr, cells) =
+                                                focus_results_from_analysis(&an);
+                                            metrics.af_ln_r = af_ln_r;
+                                            metrics.af_clipped_warn = af_clipped_warn;
+                                            metrics.low_snr = low_snr;
+                                            metrics.cells = cells;
+                                            metrics.focus_computed = true;
+                                        }
+                                        Err(e) => {
+                                            focus_err = Some(e);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    focus_err =
+                                        Some(format!("Reference calibration failed: {e}"));
                                 }
                             }
                         }
@@ -10694,6 +10768,7 @@ fn worker_loop(
                                             black_level_fix_enabled,
                                             levels,
                                         });
+                                        let err_path = focus_err.as_ref().map(|_| path.clone());
                                         let _ = evt_tx.send(WorkerEvent::RawDirectReady(Box::new(
                                             RawDirectPayload {
                                                 job_id,
@@ -10720,6 +10795,15 @@ fn worker_loop(
                                                 analysis: metrics,
                                             },
                                         )));
+                                        if let (Some(err_path), Some(message)) =
+                                            (err_path, focus_err)
+                                        {
+                                            let _ = evt_tx.send(WorkerEvent::FocusHeatmapError {
+                                                job_id,
+                                                path: err_path,
+                                                message,
+                                            });
+                                        }
                                         egui_ctx.request_repaint();
                                     }
                                     continue;
@@ -10743,6 +10827,7 @@ fn worker_loop(
                             &egui_ctx,
                         ) {
                             if latest_job_id.load(Ordering::Relaxed) == job_id {
+                                let err_path = focus_err.as_ref().map(|_| path.clone());
                                 let _ = evt_tx.send(WorkerEvent::AnalysisReady(Box::new(
                                     AnalysisPayload {
                                         job_id,
@@ -10751,6 +10836,13 @@ fn worker_loop(
                                         metrics,
                                     },
                                 )));
+                                if let (Some(err_path), Some(message)) = (err_path, focus_err) {
+                                    let _ = evt_tx.send(WorkerEvent::FocusHeatmapError {
+                                        job_id,
+                                        path: err_path,
+                                        message,
+                                    });
+                                }
                                 egui_ctx.request_repaint();
                             }
                         }
@@ -10866,6 +10958,7 @@ fn worker_loop(
                         metrics_from_meta(&photo_meta, upload_ok, black_level_fix_enabled);
 
                     if need_focus {
+                        metrics.focus_attempted = true;
                         match ensure_ref_stats(&mut ref_stats_cache, &focus_params) {
                             Ok(ref_stats) => {
                                 let focus_af_box = build_focus_af_box(&exif, crop_rect);

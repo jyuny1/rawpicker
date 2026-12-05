@@ -1331,6 +1331,9 @@ impl FocusGpuEngine {
             .ok_or_else(|| "RAW buffer byte size overflow".to_string())?)
             as u64;
         self.check_buffer_limits(raw_byte_size)?;
+        if dev_params.is_some() {
+            self.ensure_dev_scratch(width, height)?;
+        }
 
         let raw_slice = &data[..pixel_count];
         let padded_storage: Vec<u16>;
@@ -1416,9 +1419,6 @@ impl FocusGpuEngine {
         self.active_slot_idx = Some(slot_idx);
         if pin {
             self.pinned_key = key;
-        }
-        if dev_params.is_some() {
-            self.ensure_dev_scratch(width, height)?;
         }
 
         Ok(evicted_key)
