@@ -4172,6 +4172,7 @@ impl eframe::App for RawPickerApp {
         self.drain_batch_bl_export_events();
         self.drain_jpg_export_events();
         self.drain_gdrive_events();
+        self.handle_dropped_files(ctx);
         self.refresh_grid_cache();
         self.handle_keyboard(ctx);
         self.maybe_dispatch_prefetch(ctx);
@@ -4254,6 +4255,10 @@ impl eframe::App for RawPickerApp {
 
         if self.overflow_popover_open {
             self.render_overflow_popover(ctx);
+        }
+
+        if self.is_folder_drop_enabled() {
+            self.render_folder_drop_overlay(ctx);
         }
 
         self.render_gdrive_window(ctx);
@@ -4992,7 +4997,7 @@ impl RawPickerApp {
                         ui.add_space(14.0);
                         ui.label(
                             egui::RichText::new(
-                                "Tip: pass a folder path as CLI argument 1 — rawpicker /path/to/raws",
+                                "Drop a folder here, or run: rawpicker /path/to/raws",
                             )
                             .font(ui::theme::font_mono(11.0))
                             .color(ui::theme::OUTLINE),
@@ -5009,6 +5014,135 @@ impl RawPickerApp {
                     });
                 });
         });
+    }
+
+    fn has_modal_dialog_open(&self) -> bool {
+        self.gdrive.open || self.bl_export_dialog.open || self.jpg_export_dialog.open
+    }
+
+    fn is_folder_drop_enabled(&self) -> bool {
+        can_accept_folder_drop(
+            self.files.is_empty(),
+            self.view_mode,
+            self.has_modal_dialog_open(),
+        )
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if !self.is_folder_drop_enabled() {
+            return;
+        }
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped_paths.is_empty() {
+            return;
+        }
+        self.overflow_popover_open = false;
+        match resolve_dropped_paths(&dropped_paths) {
+            DroppedPathsResolution::Open(sel) => {
+                self.load_folder(sel.folder, sel.selected_file.as_deref());
+            }
+            DroppedPathsResolution::Unsupported => {
+                self.status_error = Some(
+                    "Drop a folder or supported RAW file (.NEF / .ARW / .CR2 / .CR3 / .ORF)."
+                        .to_string(),
+                );
+            }
+            DroppedPathsResolution::Empty => {}
+        }
+    }
+
+    fn render_folder_drop_overlay(&self, ctx: &egui::Context) {
+        if !self.is_folder_drop_enabled() {
+            return;
+        }
+        let (is_hovering, hovered_label) = ctx.input(|i| {
+            if i.raw.hovered_files.is_empty() {
+                return (false, None);
+            }
+            let label = i
+                .raw
+                .hovered_files
+                .iter()
+                .filter_map(|f| f.path.as_deref())
+                .find(|p| p.is_dir())
+                .or_else(|| {
+                    i.raw
+                        .hovered_files
+                        .iter()
+                        .filter_map(|f| f.path.as_deref())
+                        .next()
+                })
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (true, label)
+        });
+        if !is_hovering {
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::new("folder_drop_overlay"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 168),
+                );
+            });
+
+        egui::Area::new(egui::Id::new("folder_drop_overlay_card"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let card_w = 340.0_f32.min((screen.width() - 48.0).max(200.0));
+                egui::Frame::new()
+                    .fill(ui::theme::SURFACE_LOW)
+                    .stroke(egui::Stroke::new(2.0, ui::theme::PRIMARY))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .shadow(ui::theme::popup_shadow())
+                    .inner_margin(egui::Margin::symmetric(28, 24))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 56.0).max(140.0));
+                        ui.vertical_centered(|ui| {
+                            let (icon_r, _) =
+                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                            ui::icons::paint_icon(
+                                ui.painter(),
+                                icon_r,
+                                ui::icons::Icon::Folder,
+                                ui::theme::PRIMARY,
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Drop folder to open")
+                                    .font(ui::theme::font_inter_semibold(16.0))
+                                    .color(ui::theme::ON_SURFACE),
+                            );
+                            ui.add_space(4.0);
+                            let subtitle = hovered_label
+                                .as_deref()
+                                .unwrap_or("Loads RAW photos into Grid view");
+                            ui.label(
+                                egui::RichText::new(subtitle)
+                                    .font(ui::theme::font_mono(11.5))
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                        });
+                    });
+            });
     }
 
     fn render_status_bar(&self, ctx: &egui::Context) {
@@ -11604,6 +11738,46 @@ fn aperture_gauge_t(f_number: f64, onset_n_eff: f64) -> f32 {
     ((f_number.clamp(f_min, f_max).ln() - f_min.ln()) / (f_max.ln() - f_min.ln())) as f32
 }
 
+fn can_accept_folder_drop(
+    files_empty: bool,
+    view_mode: ViewMode,
+    has_modal_open: bool,
+) -> bool {
+    !has_modal_open && (files_empty || view_mode == ViewMode::Grid)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DroppedPathsResolution {
+    Open(ui::file_dialog::OpenRawSelection),
+    Unsupported,
+    Empty,
+}
+
+fn resolve_dropped_paths(paths: &[PathBuf]) -> DroppedPathsResolution {
+    if paths.is_empty() {
+        return DroppedPathsResolution::Empty;
+    }
+    if let Some(dir) = paths.iter().find(|p| p.is_dir()) {
+        return DroppedPathsResolution::Open(ui::file_dialog::OpenRawSelection {
+            folder: dir.clone(),
+            selected_file: None,
+        });
+    }
+    if let Some((folder, file)) = paths.iter().find_map(|p| {
+        if p.is_file() && is_supported_raw_file(p) {
+            ui::file_dialog::folder_from_picked_file(p).map(|folder| (folder, p.clone()))
+        } else {
+            None
+        }
+    }) {
+        return DroppedPathsResolution::Open(ui::file_dialog::OpenRawSelection {
+            folder,
+            selected_file: Some(file),
+        });
+    }
+    DroppedPathsResolution::Unsupported
+}
+
 fn main() {
     let arg1 = env::args_os().nth(1).map(PathBuf::from);
     let (initial_folder, initial_file) = resolve_cli_arg(arg1);
@@ -11612,7 +11786,8 @@ fn main() {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_title("rawpicker — RAW Focus Culling"),
+            .with_title("rawpicker — RAW Focus Culling")
+            .with_drag_and_drop(true),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
                 eframe::egui_wgpu::WgpuSetupCreateNew {
@@ -11785,5 +11960,84 @@ mod tests {
         assert_eq!(aperture_gauge_t(f64::NAN, 8.0), 0.0);
         assert_eq!(aperture_gauge_t(8.0, 0.0), 0.0);
         assert_eq!(aperture_gauge_t(8.0, f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn can_accept_folder_drop_only_on_welcome_and_grid_without_modals() {
+        // Welcome page (files_empty = true) accepts drops regardless of ViewMode when no modal is open.
+        assert!(can_accept_folder_drop(true, ViewMode::Single, false));
+        assert!(can_accept_folder_drop(true, ViewMode::Grid, false));
+        // Grid page accepts drops when no modal is open.
+        assert!(can_accept_folder_drop(false, ViewMode::Grid, false));
+        // Detail/Single page rejects drops when photos are loaded.
+        assert!(!can_accept_folder_drop(false, ViewMode::Single, false));
+        // Any open modal disables drops everywhere.
+        assert!(!can_accept_folder_drop(true, ViewMode::Single, true));
+        assert!(!can_accept_folder_drop(true, ViewMode::Grid, true));
+        assert!(!can_accept_folder_drop(false, ViewMode::Grid, true));
+        assert!(!can_accept_folder_drop(false, ViewMode::Single, true));
+    }
+
+    #[test]
+    fn resolve_dropped_paths_handles_dirs_raw_files_unsupported_and_empty() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rawpicker_dnd_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let sub_dir = root.join("shoot_01");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let nef_file = root.join("DSC_0001.NEF");
+        let txt_file = root.join("notes.txt");
+        let missing = root.join("missing_folder");
+        fs::write(&nef_file, b"stub").unwrap();
+        fs::write(&txt_file, b"hello").unwrap();
+
+        assert_eq!(resolve_dropped_paths(&[]), DroppedPathsResolution::Empty);
+
+        // Single directory opens directly in Grid mode (selected_file: None).
+        assert_eq!(
+            resolve_dropped_paths(&[sub_dir.clone()]),
+            DroppedPathsResolution::Open(ui::file_dialog::OpenRawSelection {
+                folder: sub_dir.clone(),
+                selected_file: None,
+            })
+        );
+
+        // Directory is preferred even if a supported RAW file appears earlier in the drop list.
+        assert_eq!(
+            resolve_dropped_paths(&[nef_file.clone(), sub_dir.clone()]),
+            DroppedPathsResolution::Open(ui::file_dialog::OpenRawSelection {
+                folder: sub_dir.clone(),
+                selected_file: None,
+            })
+        );
+
+        // Supported RAW file falls back to opening its parent folder and selecting that file.
+        assert_eq!(
+            resolve_dropped_paths(&[txt_file.clone(), nef_file.clone()]),
+            DroppedPathsResolution::Open(ui::file_dialog::OpenRawSelection {
+                folder: root.clone(),
+                selected_file: Some(nef_file.clone()),
+            })
+        );
+
+        // Unsupported file or non-existent path resolves to Unsupported.
+        assert_eq!(
+            resolve_dropped_paths(&[txt_file.clone()]),
+            DroppedPathsResolution::Unsupported
+        );
+        assert_eq!(
+            resolve_dropped_paths(&[missing]),
+            DroppedPathsResolution::Unsupported
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
