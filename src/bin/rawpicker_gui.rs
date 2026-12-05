@@ -44,7 +44,7 @@ use rawpicker::triage::{
 use rawpicker::viewer;
 use rawpicker::meta::{
     self, caps_for_vendor_model, frame as meta_frame, vendor_from_make, AfAreaMode, AfPrecision,
-    AfRegion, AfRegionRole, CameraCaps, FocusMode, FocusResult, NikonExifSummary, Vendor,
+    AfRegion, CameraCaps, FocusMode, FocusResult, NikonExifSummary, NormRect, Vendor,
 };
 
 const CACHE_CAPACITY: usize = 8;
@@ -7806,6 +7806,7 @@ fn draw_vendor_af_box(
     rect: egui::Rect,
     exif: &NikonExifSummary,
     is_multi_point: bool,
+    allow_synthetic_dynamic_assist: bool,
 ) {
     let min_dim = rect.width().min(rect.height());
     let color = vendor_af_primary_color(exif);
@@ -7986,36 +7987,48 @@ fn draw_vendor_af_box(
                     egui::Stroke::new(2.0, color),
                     egui::StrokeKind::Middle,
                 );
-                let sq_sz = (min_dim * 0.22).clamp(4.0, 14.0);
-                let offset_mult = match mode {
-                    AfAreaMode::DynamicL => 0.85,
-                    _ => 0.72,
-                };
-                let ox = rect.width() * offset_mult;
-                let oy = rect.height() * offset_mult;
-                let center = rect.center();
-                let assist_stroke = egui::Stroke::new(1.25, color.gamma_multiply(0.9));
+                if allow_synthetic_dynamic_assist {
+                    let sq_sz = (min_dim * 0.22).clamp(4.0, 14.0);
+                    let offset_mult = match mode {
+                        AfAreaMode::DynamicL => 0.85,
+                        _ => 0.72,
+                    };
+                    let ox = rect.width() * offset_mult;
+                    let oy = rect.height() * offset_mult;
+                    let center = rect.center();
+                    let assist_stroke = egui::Stroke::new(1.25, color.gamma_multiply(0.9));
 
-                let cardinal = [
-                    egui::vec2(0.0, -oy),
-                    egui::vec2(ox, 0.0),
-                    egui::vec2(0.0, oy),
-                    egui::vec2(-ox, 0.0),
-                ];
-                for d in cardinal {
-                    let r = egui::Rect::from_center_size(center + d, egui::vec2(sq_sz, sq_sz));
-                    painter.rect_stroke(r, egui::CornerRadius::ZERO, assist_stroke, egui::StrokeKind::Middle);
-                }
-                if matches!(mode, AfAreaMode::DynamicM | AfAreaMode::DynamicL) {
-                    let diag = [
-                        egui::vec2(-ox * 0.75, -oy * 0.75),
-                        egui::vec2(ox * 0.75, -oy * 0.75),
-                        egui::vec2(ox * 0.75, oy * 0.75),
-                        egui::vec2(-ox * 0.75, oy * 0.75),
+                    let cardinal = [
+                        egui::vec2(0.0, -oy),
+                        egui::vec2(ox, 0.0),
+                        egui::vec2(0.0, oy),
+                        egui::vec2(-ox, 0.0),
                     ];
-                    for d in diag {
+                    for d in cardinal {
                         let r = egui::Rect::from_center_size(center + d, egui::vec2(sq_sz, sq_sz));
-                        painter.rect_stroke(r, egui::CornerRadius::ZERO, assist_stroke, egui::StrokeKind::Middle);
+                        painter.rect_stroke(
+                            r,
+                            egui::CornerRadius::ZERO,
+                            assist_stroke,
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                    if matches!(mode, AfAreaMode::DynamicM | AfAreaMode::DynamicL) {
+                        let diag = [
+                            egui::vec2(-ox * 0.75, -oy * 0.75),
+                            egui::vec2(ox * 0.75, -oy * 0.75),
+                            egui::vec2(ox * 0.75, oy * 0.75),
+                            egui::vec2(-ox * 0.75, oy * 0.75),
+                        ];
+                        for d in diag {
+                            let r = egui::Rect::from_center_size(center + d, egui::vec2(sq_sz, sq_sz));
+                            painter.rect_stroke(
+                                r,
+                                egui::CornerRadius::ZERO,
+                                assist_stroke,
+                                egui::StrokeKind::Middle,
+                            );
+                        }
                     }
                 }
             }
@@ -8073,7 +8086,16 @@ fn draw_af_overlays(
     photo: &CachedPhoto,
 ) {
     let exif = &photo.exif;
-    if exif.af_regions.is_empty() {
+    let caps = caps_for_vendor_model(
+        exif.vendor,
+        exif.camera_model.as_deref().unwrap_or(""),
+    );
+    let plan = meta::resolve_af_overlay_plan(exif, &caps);
+    if plan.primary.is_empty()
+        && plan.selected.is_empty()
+        && plan.inactive.is_empty()
+        && plan.faces.is_empty()
+    {
         return;
     }
 
@@ -8082,105 +8104,68 @@ fn draw_af_overlays(
     let ow = photo.oriented_w.max(1) as f32;
     let oh = photo.oriented_h.max(1) as f32;
 
-    let mapped: Vec<(usize, &AfRegion, egui::Rect)> = exif
-        .af_regions
-        .iter()
-        .enumerate()
-        .map(|(i, region)| {
-            let norm_rect =
-                af_region_rect_norm(region, exif.orientation, orig_w, orig_h, ow, oh);
-            let screen_rect = norm_rect_to_screen(norm_rect, img_rect);
-            (i, region, screen_rect)
-        })
-        .collect();
-
-    let has_explicit_primary = mapped
-        .iter()
-        .any(|(_, r, _)| matches!(r.role, AfRegionRole::Primary | AfRegionRole::InFocus));
-    let fallback_primary_idx = if has_explicit_primary {
-        None
-    } else {
-        mapped
-            .iter()
-            .find(|(_, r, _)| r.role == AfRegionRole::Selected)
-            .or_else(|| mapped.first())
-            .map(|(i, _, _)| *i)
+    let to_screen = |region: &AfRegion| -> egui::Rect {
+        let norm_rect =
+            norm_rect_to_oriented_norm(&region.rect, exif.orientation, orig_w, orig_h, ow, oh);
+        norm_rect_to_screen(norm_rect, img_rect)
     };
-    let is_primary_idx = |idx: usize, role: AfRegionRole| -> bool {
-        if has_explicit_primary {
-            matches!(role, AfRegionRole::Primary | AfRegionRole::InFocus)
-        } else {
-            fallback_primary_idx == Some(idx)
-        }
-    };
-
-    let primary_count = mapped
-        .iter()
-        .filter(|(i, r, _)| is_primary_idx(*i, r.role))
-        .count();
-    let has_secondary = mapped
-        .iter()
-        .any(|(i, r, _)| !is_primary_idx(*i, r.role) && r.role != AfRegionRole::Face);
-    let is_multi_point = primary_count > 1 || has_secondary;
 
     let color = vendor_af_primary_color(exif);
     let face_amber = egui::Color32::from_rgb(245, 158, 11);
-    let selected_white = egui::Color32::from_rgba_unmultiplied(226, 226, 230, 204);
-    let used_color = color.gamma_multiply(0.5);
+    let selected_white = egui::Color32::from_rgba_unmultiplied(226, 226, 230, 97);
+    let inactive_slate = egui::Color32::from_rgba_unmultiplied(148, 163, 184, 77);
 
     // Layer 1: Face / Subject Detection
-    for (i, region, screen_rect) in &mapped {
-        if !is_primary_idx(*i, region.role) && region.role == AfRegionRole::Face {
-            draw_corner_brackets(painter, *screen_rect, face_amber, 1.6, 0.22);
-        }
+    for region in &plan.faces {
+        let screen_rect = to_screen(region);
+        draw_corner_brackets(painter, screen_rect, face_amber, 1.6, 0.22);
     }
 
     // Layer 2: Selected (Not in Focus) / Target Area
-    let selected_radius = if exif.vendor == Vendor::Canon {
-        egui::CornerRadius::same(2)
-    } else {
-        egui::CornerRadius::ZERO
+    let mut anchor_union: Option<egui::Rect> = None;
+    let mut extend_anchor = |sr: egui::Rect| {
+        anchor_union = Some(match anchor_union {
+            Some(acc) => acc.union(sr),
+            None => sr,
+        });
     };
-    for (i, region, screen_rect) in &mapped {
-        if !is_primary_idx(*i, region.role) && region.role == AfRegionRole::Selected {
-            painter.rect_stroke(
-                *screen_rect,
-                selected_radius,
-                egui::Stroke::new(1.4, selected_white),
-                egui::StrokeKind::Middle,
-            );
+
+    for region in &plan.selected {
+        let screen_rect = to_screen(region);
+        if exif.vendor == Vendor::Canon {
+            draw_rounded_corner_brackets(painter, screen_rect, selected_white, 1.4, 0.24, 2.0);
+        } else {
+            draw_corner_brackets(painter, screen_rect, selected_white, 1.4, 0.24);
         }
+        extend_anchor(screen_rect);
     }
 
     // Layer 3: Used / Assist PDAF
-    for (i, region, screen_rect) in &mapped {
-        if !is_primary_idx(*i, region.role) && region.role == AfRegionRole::Used {
-            painter.rect_stroke(
-                *screen_rect,
-                egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.25, used_color),
-                egui::StrokeKind::Middle,
-            );
-        }
+    for region in &plan.inactive {
+        let screen_rect = to_screen(region);
+        draw_corner_brackets(painter, screen_rect, inactive_slate, 1.2, 0.24);
+        extend_anchor(screen_rect);
     }
 
     // Layer 4: Primary / Active Focus Boxes
     let mut first_primary: Option<(&AfRegion, egui::Rect)> = None;
-    for (i, region, screen_rect) in &mapped {
-        if is_primary_idx(*i, region.role) {
-            draw_vendor_af_box(painter, *screen_rect, exif, is_multi_point);
-            if first_primary.is_none() {
-                first_primary = Some((*region, *screen_rect));
-            }
+    for region in &plan.primary {
+        let screen_rect = to_screen(region);
+        draw_vendor_af_box(
+            painter,
+            screen_rect,
+            exif,
+            plan.is_multi_point,
+            plan.allow_synthetic_dynamic_assist,
+        );
+        extend_anchor(screen_rect);
+        if first_primary.is_none() {
+            first_primary = Some((region, screen_rect));
         }
     }
 
-    // Layer 5: Single mode label pill anchored to first primary box
-    if let Some((region, rect)) = first_primary {
-        let caps = caps_for_vendor_model(
-            exif.vendor,
-            exif.camera_model.as_deref().unwrap_or(""),
-        );
+    // Layer 5: Single mode label pill anchored above union of primary, selected, and inactive (excluding faces)
+    if let (Some((region, _)), Some(anchor_rect)) = (first_primary, anchor_union) {
         let mode_text = format_focus_mode(exif);
         let mut label = if caps.has_camera_focus_result {
             let res_text = match exif.focus_result {
@@ -8212,12 +8197,6 @@ fn draw_af_overlays(
         }
 
         if !label.is_empty() {
-            let mut anchor_rect = rect;
-            for (_, r, sr) in &mapped {
-                if r.role != AfRegionRole::Face {
-                    anchor_rect = anchor_rect.union(*sr);
-                }
-            }
             let place_below = anchor_rect.top() - viewport_rect.top() < 30.0;
             let x = anchor_rect.left().max(viewport_rect.left() + 8.0);
             let (pos, anchor) = if place_below {
@@ -8323,23 +8302,15 @@ fn norm_rect_to_screen(norm_rect: egui::Rect, target_rect: egui::Rect) -> egui::
     egui::Rect::from_min_max(min, max)
 }
 
-fn primary_or_selected_af_region(exif: &NikonExifSummary) -> Option<&AfRegion> {
-    exif.af_regions
-        .iter()
-        .find(|r| r.role == AfRegionRole::Primary)
-        .or_else(|| exif.af_regions.iter().find(|r| r.role == AfRegionRole::Selected))
-        .or_else(|| exif.af_regions.first())
-}
-
-fn af_region_rect_norm(
-    region: &AfRegion,
+fn norm_rect_to_oriented_norm(
+    rect: &NormRect,
     orientation: u16,
     orig_w: f32,
     orig_h: f32,
     oriented_w: f32,
     oriented_h: f32,
 ) -> egui::Rect {
-    let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(&region.rect, orig_w, orig_h);
+    let (x0, y0, x1, y1) = meta_frame::norm_to_pixels(rect, orig_w, orig_h);
     let cx = (x0 + x1) * 0.5;
     let cy = (y0 + y1) * 0.5;
     let w = (x1 - x0).max(4.0);
@@ -8356,13 +8327,17 @@ fn af_box_rect_norm(photo: &CachedPhoto) -> Option<egui::Rect> {
     if photo.exif.focus_mode == FocusMode::Manual {
         return None;
     }
-    let region = primary_or_selected_af_region(&photo.exif)?;
+    let caps = caps_for_vendor_model(
+        photo.exif.vendor,
+        photo.exif.camera_model.as_deref().unwrap_or(""),
+    );
+    let anchor = meta::resolve_af_overlay_plan(&photo.exif, &caps).zoom_anchor?;
     let orig_w = photo.orig_w.max(1) as f32;
     let orig_h = photo.orig_h.max(1) as f32;
     let ow = photo.oriented_w.max(1) as f32;
     let oh = photo.oriented_h.max(1) as f32;
-    Some(af_region_rect_norm(
-        region,
+    Some(norm_rect_to_oriented_norm(
+        &anchor,
         photo.exif.orientation,
         orig_w,
         orig_h,
@@ -8507,13 +8482,21 @@ fn af_area_mode_pill(mode: AfAreaMode) -> Option<&'static str> {
         AfAreaMode::Canon(s) => {
             if s.contains("Tracking") {
                 Some("Trk")
+            } else if s.contains("Face") {
+                Some("Face")
             } else if s.contains("Spot") {
                 Some("Spot")
             } else if s.contains("Zone") {
                 Some("Zone")
+            } else if s.contains("Flexizone") {
+                if s.contains("Single") {
+                    Some("S")
+                } else {
+                    Some("Flex")
+                }
             } else if s.contains("Expand") {
                 Some("Exp")
-            } else if s.contains("Auto") {
+            } else if s.contains("Auto") || s.contains("Whole") {
                 Some("Auto")
             } else {
                 Some("S")

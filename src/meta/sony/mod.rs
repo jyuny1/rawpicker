@@ -73,10 +73,10 @@ fn sony_area_mode(code: u16) -> Option<AfAreaMode> {
         0 => Some(AfAreaMode::Sony("Wide")),
         1 => Some(AfAreaMode::Sony("Center")),
         3 => Some(AfAreaMode::Sony("Flexible Spot")),
-        4 => Some(AfAreaMode::Sony("Tracking")),
+        4 => Some(AfAreaMode::Sony("Flexible Spot (LA-EA4)")),
         11 => Some(AfAreaMode::Sony("Zone")),
         12 => Some(AfAreaMode::Sony("Expanded Flexible Spot")),
-        13 => Some(AfAreaMode::Sony("Tracking: Wide")),
+        13 => Some(AfAreaMode::Sony("Custom AF Area")),
         14 => Some(AfAreaMode::Sony("Tracking: Zone")),
         15 => Some(AfAreaMode::Sony("Tracking: Center")),
         16 => Some(AfAreaMode::Sony("Tracking: Spot S/M/L")),
@@ -192,35 +192,70 @@ pub(crate) fn parse_sony_makernote(
             }
             TAG_SONY_TAG_9402 => {
                 if let Some(bytes) = reader.entry_bytes(entry) {
-                    if bytes.len() > 0x2D {
+                    if bytes.len() > 0x17 {
                         let d0 = decipher_byte(bytes[0]);
                         if d0 != 0x05 && d0 != 0xFF {
-                            let fp = decipher_byte(bytes[0x2D]);
-                            summary.sony_focus_position2 = Some(fp);
-                            if (1..255).contains(&fp) {
-                                let fl35 = summary
-                                    .focal_length_35mm
-                                    .filter(|&v| v > 0.0)
-                                    .or_else(|| {
-                                        summary.focal_length_mm.filter(|&fl| fl > 0.0).map(|fl| {
-                                            let crop = if is_sony_apsc_model(
-                                                summary.camera_model.as_deref(),
-                                            ) {
-                                                1.5
-                                            } else {
-                                                1.0
-                                            };
-                                            (fl * crop) as f32
-                                        })
-                                    });
-                                if let Some(fl35) = fl35 {
-                                    if fl35 > 0.0 {
-                                        let dist = (((2.0_f64.powf(fp as f64 / 16.0 - 5.0)
-                                            + 1.0)
-                                            * f64::from(fl35))
-                                            / 1000.0)
-                                            as f32;
-                                        summary.focus_distance_m = Some(dist);
+                            match decipher_byte(bytes[0x17]) {
+                                14 => {
+                                    if summary.af_tracking.is_none() {
+                                        summary.af_tracking = Some("Tracking");
+                                    }
+                                }
+                                15 => {
+                                    if summary.af_tracking.is_none() {
+                                        summary.af_tracking = Some("Face Tracking");
+                                    }
+                                }
+                                20 => {
+                                    if summary.af_tracking.is_none() {
+                                        summary.af_tracking = Some("Animal Eye");
+                                    }
+                                }
+                                21 => {
+                                    if summary.af_tracking.is_none() {
+                                        summary.af_tracking = Some("Human Eye");
+                                    }
+                                }
+                                22 => {
+                                    if summary.af_tracking.is_none() {
+                                        summary.af_tracking = Some("Object Tracking");
+                                    }
+                                }
+                                255 => {
+                                    summary.focus_mode = FocusMode::Manual;
+                                }
+                                _ => {}
+                            }
+                            if bytes.len() > 0x2D {
+                                let fp = decipher_byte(bytes[0x2D]);
+                                summary.sony_focus_position2 = Some(fp);
+                                if (1..255).contains(&fp) {
+                                    let fl35 = summary
+                                        .focal_length_35mm
+                                        .filter(|&v| v > 0.0)
+                                        .or_else(|| {
+                                            summary.focal_length_mm.filter(|&fl| fl > 0.0).map(
+                                                |fl| {
+                                                    let crop = if is_sony_apsc_model(
+                                                        summary.camera_model.as_deref(),
+                                                    ) {
+                                                        1.5
+                                                    } else {
+                                                        1.0
+                                                    };
+                                                    (fl * crop) as f32
+                                                },
+                                            )
+                                        });
+                                    if let Some(fl35) = fl35 {
+                                        if fl35 > 0.0 {
+                                            let dist = (((2.0_f64.powf(fp as f64 / 16.0 - 5.0)
+                                                + 1.0)
+                                                * f64::from(fl35))
+                                                / 1000.0)
+                                                as f32;
+                                            summary.focus_distance_m = Some(dist);
+                                        }
                                     }
                                 }
                             }
@@ -251,26 +286,45 @@ pub(crate) fn parse_sony_makernote(
         if img_w > 0 && img_h > 0 {
             summary.focus_frame_dims = Some((u32::from(img_w), u32::from(img_h)));
             if summary.focus_mode != FocusMode::Manual {
-                if let Some([box_w, box_h, valid]) = focus_frame_size {
-                    if valid != 0 && box_w > 0 && box_h > 0 {
-                        let ab = AfBox {
-                            x: u32::from(cx),
-                            y: u32::from(cy),
-                            w: u32::from(box_w),
-                            h: u32::from(box_h),
-                            af_image_w: u32::from(img_w),
-                            af_image_h: u32::from(img_h),
-                        };
-                        summary.af_box = Some(ab);
-                        if let Some(rect) = af_box_to_norm(&ab) {
-                            summary.af_regions.push(AfRegion {
-                                rect,
-                                role: AfRegionRole::Selected,
-                                precision: AfPrecision::Exact,
-                                label: None,
-                            });
+                match focus_frame_size {
+                    Some([box_w, box_h, valid]) => {
+                        if valid != 0 && box_w > 0 && box_h > 0 {
+                            let ab = AfBox {
+                                x: u32::from(cx),
+                                y: u32::from(cy),
+                                w: u32::from(box_w),
+                                h: u32::from(box_h),
+                                af_image_w: u32::from(img_w),
+                                af_image_h: u32::from(img_h),
+                            };
+                            summary.af_box = Some(ab);
+                            if let Some(rect) = af_box_to_norm(&ab) {
+                                summary.af_regions.push(AfRegion {
+                                    rect,
+                                    role: AfRegionRole::Selected,
+                                    precision: AfPrecision::Exact,
+                                    label: None,
+                                });
+                            }
                         }
                     }
+                    None if cx <= img_w && cy <= img_h => {
+                        let fw = f32::from(img_w);
+                        let fh = f32::from(img_h);
+                        let rect = NormRect::from_center_size(
+                            f32::from(cx) / fw,
+                            f32::from(cy) / fh,
+                            0.04,
+                            0.04 * (fw / fh),
+                        );
+                        summary.af_regions.push(AfRegion {
+                            rect,
+                            role: AfRegionRole::Selected,
+                            precision: AfPrecision::GridApprox,
+                            label: Some("AF".to_string()),
+                        });
+                    }
+                    None => {}
                 }
             }
         }
@@ -301,8 +355,8 @@ fn parse_tag_202a(bytes: &[u8], af_regions: &mut Vec<AfRegion>) {
         f32::from(area_h)
     };
 
-    const BOX_W: f32 = 0.039;
-    const BOX_H: f32 = 0.039 * 1.5;
+    const BOX_W: f32 = 0.039 * 0.5;
+    let box_h = BOX_W * (map_w / map_h);
 
     for i in 0..count {
         let off = 6 + i * 4;
@@ -317,7 +371,7 @@ fn parse_tag_202a(bytes: &[u8], af_regions: &mut Vec<AfRegion>) {
             continue;
         }
         af_regions.push(AfRegion {
-            rect: NormRect::from_center_size(cx, cy, BOX_W, BOX_H),
+            rect: NormRect::from_center_size(cx, cy, BOX_W, box_h),
             role: AfRegionRole::Used,
             precision: AfPrecision::GridApprox,
             label: None,
@@ -811,5 +865,119 @@ mod tests {
         let dist = meta.focus_distance_m.expect("focus_distance_m fallback");
         // (2^(109/16 - 5) + 1) * (90 * 1.5) / 1000 ≈ 0.606 m
         assert!((dist - 0.606).abs() < 0.02, "dist={dist}");
+    }
+
+    #[test]
+    fn sony_area_mode_4_and_13_and_9402_byte_17_and_2027_fallback_and_202a_size() {
+        // 1. 0x201C codes 4 and 13
+        assert_eq!(
+            sony_area_mode(4),
+            Some(AfAreaMode::Sony("Flexible Spot (LA-EA4)"))
+        );
+        assert_eq!(sony_area_mode(13), Some(AfAreaMode::Sony("Custom AF Area")));
+
+        // 2. 0x9402[0x17] = 21 (Human Eye) + 0x2027 without 0x2037 fallback + 0x202A size
+        let focus_loc = [
+            6000u16.to_le_bytes(),
+            4000u16.to_le_bytes(),
+            3000u16.to_le_bytes(),
+            2000u16.to_le_bytes(),
+        ]
+        .concat();
+        let mut tag_9402 = vec![cipher_byte(0); 0x30];
+        tag_9402[0] = cipher_byte(0x26);
+        tag_9402[0x17] = cipher_byte(21); // Human Eye
+
+        let mut tag_202a = vec![1u8, 1u8];
+        tag_202a.extend_from_slice(&640u16.to_le_bytes());
+        tag_202a.extend_from_slice(&428u16.to_le_bytes());
+        tag_202a.extend_from_slice(&160u16.to_le_bytes());
+        tag_202a.extend_from_slice(&120u16.to_le_bytes());
+
+        let arw = build_synthetic_arw(
+            vec![
+                RawIfdEntry {
+                    tag: TAG_SONY_FOCUS_MODE,
+                    field_type: 1,
+                    count: 1,
+                    inline_or_data: vec![3], // AF-C
+                },
+                RawIfdEntry {
+                    tag: TAG_SONY_AF_AREA_MODE_SETTING,
+                    field_type: 1,
+                    count: 1,
+                    inline_or_data: vec![13], // Custom AF Area
+                },
+                RawIfdEntry {
+                    tag: TAG_SONY_FOCUS_LOCATION,
+                    field_type: 3,
+                    count: 4,
+                    inline_or_data: focus_loc.clone(),
+                },
+                RawIfdEntry {
+                    tag: TAG_SONY_TAG_202A,
+                    field_type: 7,
+                    count: tag_202a.len() as u32,
+                    inline_or_data: tag_202a,
+                },
+                RawIfdEntry {
+                    tag: TAG_SONY_TAG_9402,
+                    field_type: 7,
+                    count: tag_9402.len() as u32,
+                    inline_or_data: tag_9402,
+                },
+            ],
+            None,
+        );
+        let meta = parse_nikon_metadata(&arw).expect("valid ARW");
+        assert_eq!(meta.af_area_mode, Some(AfAreaMode::Sony("Custom AF Area")));
+        assert_eq!(meta.af_tracking, Some("Human Eye"));
+        assert_eq!(meta.af_box, None);
+        assert_eq!(meta.af_regions.len(), 2);
+
+        // 0x2027 fallback region
+        let fb = &meta.af_regions[0];
+        assert_eq!(fb.role, AfRegionRole::Selected);
+        assert_eq!(fb.precision, AfPrecision::GridApprox);
+        assert_eq!(fb.label.as_deref(), Some("AF"));
+        assert!(((fb.rect.x1 - fb.rect.x0) - 0.04).abs() < 1e-5);
+        assert!(((fb.rect.y1 - fb.rect.y0) - 0.06).abs() < 1e-5);
+
+        // 0x202A region width == 0.0195, height == 0.0195 * (640/480) = 0.026
+        let pdaf = &meta.af_regions[1];
+        assert_eq!(pdaf.role, AfRegionRole::Used);
+        assert!(((pdaf.rect.x1 - pdaf.rect.x0) - 0.0195).abs() < 1e-5);
+        assert!(((pdaf.rect.y1 - pdaf.rect.y0) - (0.0195 * (640.0 / 480.0))).abs() < 1e-5);
+
+        // 3. 0x9402[0x17] == 255 overrides focus_mode to Manual and suppresses 0x2027 fallback
+        let mut tag_9402_mf = vec![cipher_byte(0); 0x30];
+        tag_9402_mf[0] = cipher_byte(0x26);
+        tag_9402_mf[0x17] = cipher_byte(255); // Manual
+        let mf_arw = build_synthetic_arw(
+            vec![
+                RawIfdEntry {
+                    tag: TAG_SONY_FOCUS_MODE,
+                    field_type: 1,
+                    count: 1,
+                    inline_or_data: vec![3], // AF-C initially
+                },
+                RawIfdEntry {
+                    tag: TAG_SONY_FOCUS_LOCATION,
+                    field_type: 3,
+                    count: 4,
+                    inline_or_data: focus_loc,
+                },
+                RawIfdEntry {
+                    tag: TAG_SONY_TAG_9402,
+                    field_type: 7,
+                    count: tag_9402_mf.len() as u32,
+                    inline_or_data: tag_9402_mf,
+                },
+            ],
+            None,
+        );
+        let mf_meta = parse_nikon_metadata(&mf_arw).expect("valid MF 9402 ARW");
+        assert_eq!(mf_meta.focus_mode, FocusMode::Manual);
+        assert!(mf_meta.af_regions.is_empty());
     }
 }

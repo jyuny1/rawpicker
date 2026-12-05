@@ -348,7 +348,7 @@ pub(crate) fn parse_nikon_makernote(
             TAG_MN_AF_INFO_2 => {
                 if let Some(af_bytes) = mn_reader.entry_bytes(entry) {
                     match af_bytes.get(0..4) {
-                        Some(b"0400") => {
+                        Some(b"0400") | Some(b"0401") | Some(b"0402") => {
                             if let Some((area_mode, af_box, focus_res)) =
                                 parse_af_info2_v0400(af_bytes, mn_reader.endian)
                             {
@@ -382,6 +382,11 @@ pub(crate) fn parse_nikon_makernote(
             }
             _ => {}
         }
+    }
+
+    if summary.focus_mode == FocusMode::Manual {
+        summary.af_box = None;
+        summary.af_regions.clear();
     }
 
     if let Some(ld) = lens_data_bytes {
@@ -640,6 +645,65 @@ mod tests {
         parse_nikon_makernote(&mn_short, &mut summary);
         assert_eq!(summary.picture_control_name, None);
         assert_eq!(summary.picture_control_base, None);
+    }
+
+    #[test]
+    fn nikon_v0401_v0402_and_manual_guard() {
+        let mut af_bytes = vec![0u8; 0x4B];
+        af_bytes[0..4].copy_from_slice(b"0402");
+        af_bytes[0x05] = 193; // Single
+        af_bytes[0x07] = 1; // AFCoordinatesAvailable
+        af_bytes[0x3E..0x40].copy_from_slice(&8256u16.to_le_bytes());
+        af_bytes[0x40..0x42].copy_from_slice(&5504u16.to_le_bytes());
+        af_bytes[0x42..0x44].copy_from_slice(&4000u16.to_le_bytes());
+        af_bytes[0x44..0x46].copy_from_slice(&2700u16.to_le_bytes());
+        af_bytes[0x46..0x48].copy_from_slice(&300u16.to_le_bytes());
+        af_bytes[0x48..0x4A].copy_from_slice(&300u16.to_le_bytes());
+        af_bytes[0x4A] = 1;
+
+        let build_mn = |focus_mode: &[u8], af_info: &[u8]| -> Vec<u8> {
+            let mut mn = Vec::new();
+            mn.extend_from_slice(b"Nikon\0");
+            mn.extend_from_slice(&[0x02, 0x10, 0x00, 0x00]);
+            let offset_base = mn.len();
+            mn.extend_from_slice(b"II");
+            mn.extend_from_slice(&u16_bytes(0x002A, true));
+            mn.extend_from_slice(&u32_bytes(8, true));
+            build_ifd(
+                &mut mn,
+                &[
+                    RawIfdEntry {
+                        tag: TAG_MN_FOCUS_MODE,
+                        field_type: 2,
+                        count: focus_mode.len() as u32,
+                        inline_or_data: focus_mode.to_vec(),
+                    },
+                    RawIfdEntry {
+                        tag: TAG_MN_AF_INFO_2,
+                        field_type: 7,
+                        count: af_info.len() as u32,
+                        inline_or_data: af_info.to_vec(),
+                    },
+                ],
+                0,
+                true,
+                offset_base,
+            );
+            mn
+        };
+
+        let mut af_s = NikonExifSummary::default();
+        parse_nikon_makernote(&build_mn(b"AF-S  ", &af_bytes), &mut af_s);
+        assert_eq!(af_s.af_area_mode, Some(AfAreaMode::Single));
+        assert!(af_s.af_box.is_some());
+        assert_eq!(af_s.af_regions.len(), 1);
+
+        let mut mf = NikonExifSummary::default();
+        parse_nikon_makernote(&build_mn(b"Manual", &af_bytes), &mut mf);
+        assert_eq!(mf.focus_mode, FocusMode::Manual);
+        assert_eq!(mf.af_area_mode, Some(AfAreaMode::Single));
+        assert_eq!(mf.af_box, None);
+        assert!(mf.af_regions.is_empty());
     }
 
     #[test]

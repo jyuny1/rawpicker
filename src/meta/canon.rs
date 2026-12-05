@@ -103,6 +103,11 @@ pub(crate) fn parse_canon_makernote(
             _ => {}
         }
     }
+
+    if summary.focus_mode == FocusMode::Manual {
+        summary.af_regions.clear();
+        summary.af_box = None;
+    }
 }
 
 fn parse_canon_af_info(
@@ -157,26 +162,39 @@ fn parse_canon_af_info(
     let selected_base = in_focus_base + mask_words;
 
     summary.focus_frame_dims = Some((u32::from(af_w), u32::from(af_h)));
-    if area_mode_raw == 18 {
-        summary.af_tracking = Some("Face+Tracking");
-    }
     summary.af_area_mode = Some(match area_mode_raw {
-        0 => AfAreaMode::Single, // Off / Manual
-        1 => AfAreaMode::Canon("Expand AF"),
-        2 | 12 => AfAreaMode::Canon("Single-point"),
-        3 => AfAreaMode::WideArea,
+        0 => AfAreaMode::Single,
+        1 => AfAreaMode::Canon("Expand AF (Surround)"),
+        2 => AfAreaMode::Canon("Single-point"),
         4 => AfAreaMode::Canon("Auto-Area"),
-        5 | 9 | 15 => AfAreaMode::Canon("Zone AF"),
-        6 | 11 => AfAreaMode::Canon("Spot AF"),
-        7 | 13 => AfAreaMode::Canon("Expand AF (4pt)"),
-        8 | 14 => AfAreaMode::Canon("Expand AF (8pt)"),
-        10 | 16 | 17 => AfAreaMode::Canon("Large Zone AF"),
-        18 => AfAreaMode::Canon("Face+Tracking"),
+        5 => AfAreaMode::Canon("Face Detect"),
+        6 => AfAreaMode::Canon("Face+Tracking"),
+        7 => AfAreaMode::Canon("Zone AF"),
+        8 => AfAreaMode::Canon("Expand AF (4pt)"),
+        9 => AfAreaMode::Canon("Spot AF"),
+        10 => AfAreaMode::Canon("Expand AF (8pt)"),
+        11 => AfAreaMode::Canon("Flexizone Multi (49pt)"),
+        12 => AfAreaMode::Canon("Flexizone Multi (9pt)"),
+        13 => AfAreaMode::Canon("Flexizone Single"),
+        14 => AfAreaMode::Canon("Large Zone AF"),
+        16 => AfAreaMode::Canon("Large Zone (V)"),
+        17 => AfAreaMode::Canon("Large Zone (H)"),
         19 | 20 | 21 => AfAreaMode::Canon("Flexible Zone"),
+        22 => AfAreaMode::Canon("Whole Area AF"),
         _ => AfAreaMode::Single,
     });
 
     summary.af_regions.clear();
+    summary.af_box = None;
+    if area_mode_raw == 0 || summary.focus_mode == FocusMode::Manual {
+        return;
+    }
+    if area_mode_raw == 5 && summary.af_tracking.is_none() {
+        summary.af_tracking = Some("Face Detect");
+    } else if area_mode_raw == 6 && summary.af_tracking.is_none() {
+        summary.af_tracking = Some("Face+Tracking");
+    }
+
     let mut first_box: Option<AfBox> = None;
     let mut first_primary_box: Option<AfBox> = None;
 
@@ -336,7 +354,7 @@ mod tests {
     fn canon_af_info_parses_area_modes_and_selected_vs_in_focus_points() {
         let mut words: Vec<u16> = vec![
             0,  // AFInfo bytes/header
-            5,  // area_mode_raw = Zone AF
+            7,  // area_mode_raw = Zone AF
             2,  // NumAFPoints
             2,  // ValidAFPoints
             0, 0, // ImageWidth/Height (fallback)
@@ -354,30 +372,98 @@ mod tests {
             // Selected bitmask: points 0 and 1 selected
             0b11,
         ];
-        let mut bytes = Vec::with_capacity(words.len() * 2);
-        for w in &words {
-            bytes.extend_from_slice(&w.to_le_bytes());
-        }
+        let to_bytes = |w: &[u16]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(w.len() * 2);
+            for item in w {
+                out.extend_from_slice(&item.to_le_bytes());
+            }
+            out
+        };
+
         let mut summary = NikonExifSummary::default();
-        parse_canon_af_info(&bytes, crate::meta::tiff::Endian::Little, &mut summary);
+        parse_canon_af_info(
+            &to_bytes(&words),
+            crate::meta::tiff::Endian::Little,
+            &mut summary,
+        );
         assert_eq!(summary.af_area_mode, Some(AfAreaMode::Canon("Zone AF")));
         assert_eq!(summary.af_tracking, None);
         assert_eq!(summary.af_regions.len(), 2);
         assert_eq!(summary.af_regions[0].role, AfRegionRole::Primary);
         assert_eq!(summary.af_regions[1].role, AfRegionRole::Selected);
 
-        // Mode 18 sets Face+Tracking
-        words[1] = 18;
-        bytes.clear();
-        for w in &words {
-            bytes.extend_from_slice(&w.to_le_bytes());
-        }
+        // Mode 6 sets Face+Tracking
+        words[1] = 6;
         let mut trk_summary = NikonExifSummary::default();
-        parse_canon_af_info(&bytes, crate::meta::tiff::Endian::Little, &mut trk_summary);
+        parse_canon_af_info(
+            &to_bytes(&words),
+            crate::meta::tiff::Endian::Little,
+            &mut trk_summary,
+        );
         assert_eq!(
             trk_summary.af_area_mode,
             Some(AfAreaMode::Canon("Face+Tracking"))
         );
         assert_eq!(trk_summary.af_tracking, Some("Face+Tracking"));
+
+        // Mode 8 => Expand AF (4pt), Mode 9 => Spot AF, Mode 5 => Face Detect
+        for (code, expected_mode, expected_trk) in [
+            (8u16, AfAreaMode::Canon("Expand AF (4pt)"), None),
+            (9u16, AfAreaMode::Canon("Spot AF"), None),
+            (5u16, AfAreaMode::Canon("Face Detect"), Some("Face Detect")),
+        ] {
+            words[1] = code;
+            let mut s = NikonExifSummary::default();
+            parse_canon_af_info(&to_bytes(&words), crate::meta::tiff::Endian::Little, &mut s);
+            assert_eq!(s.af_area_mode, Some(expected_mode));
+            assert_eq!(s.af_tracking, expected_trk);
+        }
+
+        // Mode 0 => returns early without populating regions or af_box
+        words[1] = 0;
+        let mut off_summary = NikonExifSummary::default();
+        parse_canon_af_info(
+            &to_bytes(&words),
+            crate::meta::tiff::Endian::Little,
+            &mut off_summary,
+        );
+        assert_eq!(off_summary.af_area_mode, Some(AfAreaMode::Single));
+        assert!(off_summary.af_regions.is_empty());
+        assert_eq!(off_summary.af_box, None);
+
+        // Manual focus guard (both before AFInfo and when CameraSettings appears after AFInfo)
+        words[1] = 7;
+        let af_bytes = to_bytes(&words);
+        let mut tiff = b"II\x2A\x00\x00\x00\x00\x00".to_vec();
+        let mut cs_words = vec![0u16; 8];
+        cs_words[7] = 3; // Manual
+        let cs_bytes = to_bytes(&cs_words);
+        let mn_off = build_ifd(
+            &mut tiff,
+            &[
+                RawIfdEntry {
+                    tag: TAG_CANON_AF_INFO_3,
+                    field_type: 3,
+                    count: words.len() as u32,
+                    inline_or_data: af_bytes,
+                },
+                RawIfdEntry {
+                    tag: TAG_CANON_CAMERA_SETTINGS,
+                    field_type: 3,
+                    count: cs_words.len() as u32,
+                    inline_or_data: cs_bytes,
+                },
+            ],
+            0,
+            true,
+            0,
+        );
+        tiff[4..8].copy_from_slice(&mn_off.to_le_bytes());
+        let reader = TiffReader::parse(&tiff).expect("valid tiff");
+        let mut mf_summary = NikonExifSummary::default();
+        parse_canon_makernote(&reader, mn_off, &mut mf_summary);
+        assert_eq!(mf_summary.focus_mode, FocusMode::Manual);
+        assert!(mf_summary.af_regions.is_empty());
+        assert_eq!(mf_summary.af_box, None);
     }
 }
