@@ -6499,8 +6499,6 @@ impl RawPickerApp {
                     };
                 let mag_sub = if wet_active && mag_opt.is_some() {
                     Some(self.wet_lens.label())
-                } else if !wet_active && is_est_mag && mag_opt.is_some() {
-                    Some("\u{00B1}10\u{2013}15% est.")
                 } else {
                     None
                 };
