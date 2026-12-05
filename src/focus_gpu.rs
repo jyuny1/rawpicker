@@ -15,6 +15,7 @@ const KERNEL_BUF_CAP_FLOATS: usize = 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct RawDevelopParams {
     pub cam_to_xyz_norm: [[f32; 4]; 3],
+    pub xyz_to_cam: [[f32; 3]; 3],
     pub wb_coeffs: [f32; 4],
     pub black_bayer: [f64; 4],
     pub white_bayer: [f64; 4],
@@ -1766,6 +1767,7 @@ impl FocusGpuEngine {
         self.develop_resident_raw_with_tone(
             exposure_ev,
             ToneAdjustments::default(),
+            None,
             dst_color_space,
             show_clip,
             color_mode,
@@ -1776,6 +1778,7 @@ impl FocusGpuEngine {
         &mut self,
         exposure_ev: f32,
         tone: ToneAdjustments,
+        wb_temp_kelvin: Option<f32>,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -1843,19 +1846,24 @@ impl FocusGpuEngine {
         let inv_range_g = 1.0 / (white_g - black_g).max(1.0);
         let inv_range_b = 1.0 / (white_b - black_b).max(1.0);
 
-        let wb_g_norm = if dev_params.wb_coeffs[1].is_finite() && dev_params.wb_coeffs[1] > 0.0 {
-            dev_params.wb_coeffs[1]
+        let effective_wb = crate::wb::wb_coeffs_for_kelvin(
+            dev_params.wb_coeffs,
+            dev_params.xyz_to_cam,
+            wb_temp_kelvin,
+        );
+        let wb_g_norm = if effective_wb[1].is_finite() && effective_wb[1] > 0.0 {
+            effective_wb[1]
         } else {
             1.0
         };
-        let wb_r = if dev_params.wb_coeffs[0].is_finite() && dev_params.wb_coeffs[0] > 0.0 {
-            dev_params.wb_coeffs[0] / wb_g_norm
+        let wb_r = if effective_wb[0].is_finite() && effective_wb[0] > 0.0 {
+            effective_wb[0] / wb_g_norm
         } else {
             1.0
         };
         let wb_g = 1.0f32;
-        let wb_b = if dev_params.wb_coeffs[2].is_finite() && dev_params.wb_coeffs[2] > 0.0 {
-            dev_params.wb_coeffs[2] / wb_g_norm
+        let wb_b = if effective_wb[2].is_finite() && effective_wb[2] > 0.0 {
+            effective_wb[2] / wb_g_norm
         } else {
             1.0
         };
@@ -1953,7 +1961,7 @@ impl FocusGpuEngine {
                 [s2d[2][0], s2d[2][1], s2d[2][2], 0.0],
             )
         } else if let Some(dcp) = dcp_opt {
-            let resolved = dcp.compute_dcp_matrices(dev_params.wb_coeffs, dst_color_space);
+            let resolved = dcp.compute_dcp_matrices(effective_wb, dst_color_space);
             let offset_ev = if dcp.baseline_exposure_offset.is_finite() {
                 dcp.baseline_exposure_offset
             } else {
