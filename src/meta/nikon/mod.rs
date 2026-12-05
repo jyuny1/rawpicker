@@ -370,7 +370,12 @@ pub(crate) fn parse_nikon_makernote(
                     if vals.len() >= 4 {
                         let w = u32::from(vals[2]);
                         let h = u32::from(vals[3]);
-                        if w > 0 && h > 0 && summary.image_dims_exif.is_none() {
+                        if w > 0
+                            && h > 0
+                            && summary
+                                .image_dims_exif
+                                .is_none_or(|(ew, eh)| ew <= 640 || eh <= 640 || w > ew)
+                        {
                             summary.image_dims_exif = Some((w, h));
                         }
                     }
@@ -988,6 +993,94 @@ mod tests {
         // Non-numeric serial must NOT fall back to 0x60
         assert_eq!(summary.focus_distance_m, None);
         assert!(!summary.is_infinity);
+    }
+
+    #[test]
+    fn nikon_crop_area_overrides_ifd0_thumbnail_dims_via_parse_nikon_metadata() {
+        use crate::meta::exif::{TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MAKE};
+
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"Nikon\0");
+        mn.extend_from_slice(&[0x02, 0x10, 0x00, 0x00]);
+        let offset_base = mn.len();
+        mn.extend_from_slice(b"II");
+        mn.extend_from_slice(&u16_bytes(0x002A, true));
+        mn.extend_from_slice(&u32_bytes(8, true));
+
+        let mut crop_bytes = Vec::new();
+        for v in [12u16, 8, 8256, 5504] {
+            crop_bytes.extend_from_slice(&u16_bytes(v, true));
+        }
+        build_ifd(
+            &mut mn,
+            &[RawIfdEntry {
+                tag: TAG_MN_CROP_AREA,
+                field_type: 3,
+                count: 4,
+                inline_or_data: crop_bytes,
+            }],
+            0,
+            true,
+            offset_base,
+        );
+
+        let mut nef = Vec::new();
+        nef.extend_from_slice(b"II");
+        nef.extend_from_slice(&u16_bytes(0x002A, true));
+        let ifd0_ptr = nef.len();
+        nef.extend_from_slice(&[0u8; 4]);
+
+        // ExifIFD has MakerNote only (no 0xA002/0xA003)
+        let exif_off = build_ifd(
+            &mut nef,
+            &[RawIfdEntry {
+                tag: TAG_MAKER_NOTE,
+                field_type: 7,
+                count: mn.len() as u32,
+                inline_or_data: mn,
+            }],
+            0,
+            true,
+            0,
+        );
+        // IFD0 has 160x120 thumbnail dimensions + Nikon Make + ExifIFD pointer
+        let make = b"NIKON CORPORATION\0";
+        let ifd0_off = build_ifd(
+            &mut nef,
+            &[
+                RawIfdEntry {
+                    tag: TAG_IMAGE_WIDTH,
+                    field_type: 4,
+                    count: 1,
+                    inline_or_data: u32_bytes(160, true),
+                },
+                RawIfdEntry {
+                    tag: TAG_IMAGE_LENGTH,
+                    field_type: 4,
+                    count: 1,
+                    inline_or_data: u32_bytes(120, true),
+                },
+                RawIfdEntry {
+                    tag: TAG_MAKE,
+                    field_type: 2,
+                    count: make.len() as u32,
+                    inline_or_data: make.to_vec(),
+                },
+                RawIfdEntry {
+                    tag: TAG_EXIF_IFD,
+                    field_type: 4,
+                    count: 1,
+                    inline_or_data: u32_bytes(exif_off, true),
+                },
+            ],
+            0,
+            true,
+            0,
+        );
+        nef[ifd0_ptr..ifd0_ptr + 4].copy_from_slice(&u32_bytes(ifd0_off, true));
+
+        let meta = parse_nikon_metadata(&nef).expect("synthetic NEF with IFD0 160x120");
+        assert_eq!(meta.image_dims_exif, Some((8256, 5504)));
     }
 
     #[test]
