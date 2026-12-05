@@ -171,11 +171,13 @@ fn parse_nikon_lens_data_focus_distance(
                 return (None, false);
             }
 
-            let pad_all_zero = dec
-                .get(0x15..0x2F.min(dec.len()))
-                .is_some_and(|s| !s.is_empty() && s.iter().all(|&b| b == 0));
+            // FTZ-adapted F-mount lenses populate 0x04..0x15 (and auxiliary F-mount data in
+            // 0x15..0x2F), while leaving the Z-mount NewLensData header block (0x30..0x40) zeroed.
+            let new_all_zero = dec
+                .get(0x30..0x40)
+                .is_some_and(|s| s.iter().all(|&b| b == 0));
             let mount_is_f = dec.get(0x5F).is_none_or(|&b| (b & 0x01) == 1);
-            if lens_id == 0 && !old_all_zero && pad_all_zero && mount_is_f {
+            if lens_id == 0 && !old_all_zero && new_all_zero && mount_is_f {
                 let raw_u8 = dec[0x0B];
                 if raw_u8 == 0 {
                     return (None, true);
@@ -905,7 +907,7 @@ mod tests {
             parse_nikon_lens_data_focus_distance(&enc_fw2, Some(serial + 1), Some(count), false);
         assert_eq!((dist_bad, inf_bad), (None, false));
 
-        // 4. FTZ F-mount: lens_id == 0, old_all_zero == false, pad_all_zero == true, dec[0x5F] = 1
+        // 4. FTZ F-mount: lens_id == 0, old_all_zero == false, new_all_zero (0x30..0x40) == true, dec[0x5F] = 1
         let mut ftz = vec![0u8; 0x60];
         ftz[0..4].copy_from_slice(b"0802");
         ftz[0x04] = 0x55; // non-zero old lens block
@@ -916,6 +918,26 @@ mod tests {
             parse_nikon_lens_data_focus_distance(&enc_ftz, Some(serial), Some(count), false);
         assert!(!inf_ftz);
         assert!((dist_ftz.expect("ftz dist") - 1.0).abs() < 1e-4);
+
+        // 5. Realistic Z8 + FTZ F-mount (e.g. AF-S 8-15mm f/3.5-4.5E): 0x15..0x2F has non-zero
+        // auxiliary F-mount bytes while 0x30..0x40 is all zero and dec[0x5F] has bit 0 set (0x23).
+        let mut ftz_real = vec![0u8; 0x6C];
+        ftz_real[0..4].copy_from_slice(b"0802");
+        ftz_real[0x04..0x15].copy_from_slice(&[
+            0x18, 0x35, 0x08, 0x00, 0x9D, 0x11, 0x40, 0x39, 0x26, 0xA7, 0x40, 0x11, 0x26, 0x2C,
+            0x34, 0xD2, 0x34,
+        ]);
+        ftz_real[0x15..0x2C].copy_from_slice(&[
+            0x13, 0x62, 0x1D, 0x64, 0x07, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x30, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x26,
+        ]);
+        ftz_real[0x5F] = 0x23;
+        let enc_ftz_real = decrypt_nikon_data(&ftz_real, 4, serial, count);
+        let (dist_real, inf_real) =
+            parse_nikon_lens_data_focus_distance(&enc_ftz_real, Some(serial), Some(count), false);
+        assert!(!inf_real);
+        // dec[0x0B] = 0x39 = 57 => 0.01 * 10^(57/40) ≈ 0.2661 m
+        assert!((dist_real.expect("ftz real dist") - 0.2661).abs() < 0.002);
     }
 
     #[test]

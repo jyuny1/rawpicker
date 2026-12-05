@@ -1407,6 +1407,7 @@ mod tests {
         }
         let cases = [
             "_BWD1286.NEF",
+            "_UMA1196.NEF",
             "PB090191.ORF",
             "DSC09047.ARW",
             "DSC01381.ARW",
@@ -1414,6 +1415,9 @@ mod tests {
         ];
         for name in cases {
             let p = base.join(name);
+            if !p.exists() {
+                continue;
+            }
             let bytes = std::fs::read(&p).expect(name);
             let exif = crate::meta::parse_nikon_metadata(&bytes).expect(name);
             let raw = rawler::decode_file(&p).expect(name);
@@ -1424,7 +1428,7 @@ mod tests {
             let report = analyze_optics_from_exif(&exif, img_w, Medium::Underwater)
                 .expect(name);
             println!(
-                "{name}: vendor={:?} model={:?} raw={}x{} pitch={:?} n_eff={:.2} ({:?}) m={:?} dist={:?} af_regions={} focus_mode={:?}",
+                "{name}: vendor={:?} model={:?} raw={}x{} pitch={:?} n_eff={:.2} ({:?}) m={:?} dist={:?} std_dof={:?} af_regions={} focus_mode={:?}",
                 exif.vendor,
                 exif.camera_model,
                 raw.width,
@@ -1434,6 +1438,7 @@ mod tests {
                 report.effective_source,
                 report.magnification,
                 report.focus_distance_m,
+                report.standard_dof,
                 exif.af_regions.len(),
                 exif.focus_mode,
             );
@@ -1484,6 +1489,27 @@ mod tests {
                         report.magnification_source,
                         Some(MagnificationSource::EstimatedFromFocusDistance)
                     );
+                }
+                "_UMA1196.NEF" => {
+                    assert_eq!(exif.vendor, Vendor::Nikon);
+                    let dist = report.focus_distance_m.expect("Z8 FTZ dist");
+                    assert!((dist - 0.266).abs() < 0.01, "Z8 FTZ dist={dist}");
+                    let m = report.magnification.expect("Z8 FTZ mag");
+                    assert!((0.05..=0.08).contains(&m), "Z8 FTZ m={m}");
+                    let report_air = analyze_optics_from_exif(&exif, img_w, Medium::Air)
+                        .expect("_UMA1196.NEF air");
+                    match (report.standard_dof, report_air.standard_dof) {
+                        (
+                            Some(StandardDofResult::FiniteMm(uw_mm)),
+                            Some(StandardDofResult::FiniteMm(air_mm)),
+                        ) => {
+                            assert!(
+                                ((uw_mm / air_mm) - WATER_REFRACTIVE_INDEX).abs() < 1e-6,
+                                "uw_mm={uw_mm} air_mm={air_mm}"
+                            );
+                        }
+                        other => panic!("expected finite underwater/air std_dof, got {other:?}"),
+                    }
                 }
                 "DSC09047.ARW" | "DSC01381.ARW" => {
                     assert_eq!(exif.vendor, Vendor::Sony);
