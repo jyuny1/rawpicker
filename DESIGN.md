@@ -199,11 +199,10 @@ Single non-wrapping horizontal bar divided into three zones (`px: 16px`), with a
 
 ### 5.1 Grid View (4-Vendor Grid)
 - **Sub-toolbar (`bg: #1a1c1f`, `border-b: 1px #3c4a42`, `px: 16px`, `py: 8px`):**
-  - Left: Triage filter tabs — `All (N)`, `Picked (N)` (green dot), `Rejected (N)` (coral dot), `Unmarked (N)`.
-  - Right: `Analyze All` (`auto_awesome`), `Sort: Capture Time ▾`, `Sharpness ≥ 80%` quick filter pill, and Thumbnail Size slider (`4`, `5`, `6` columns).
+  - Left: Triage filter tabs — `All (N)`, `Picked (N)` (green dot), `Rejected (N)` (coral dot), `Unmarked (N)`, plus conditional `BL Issue (N)` when present.
+  - Right: `Sort: Capture Time ▾` (`Capture Time` / `Filename`) and conditional `Export Fixed NEF (N)` button when BL issues are present.
 - **Photo Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 8px`):**
-  - **Thumbnail:** `3:2` aspect ratio (`object-cover` / cropped fill) on `#0c0e11` with optional vendor-styled AF box overlay.
-  - **Top-right Sharpness Pill:** Floating dark translucent pill (`rgba(12,14,17,0.82)`): `≥80%` emerald dot + `#4edea3`, `55–79%` amber dot + `#f59e0b`, `0–54%` solid red/tertiary `OOF` pill.
+  - **Thumbnail:** `3:2` aspect ratio (`object-cover` / cropped fill) on `#0c0e11` with optional `Picked`/`Rejected` triage badge, `BL Issue` / `✓ BL Fixed` / `MF` pills (focus sharpness is intentionally hidden on Grid cards).
   - **Hover Triage Actions:** Pick (`check`) and Reject (`close`) circular/rounded icon buttons revealed on card hover.
   - **Footer:** Monospace filename (`on-surface`) + compact EXIF line (`f/11 · 1/250s · ISO 64`, `on-surface-variant`). Active/selected card uses `2px` `#4edea3` border.
 
@@ -213,7 +212,7 @@ Single non-wrapping horizontal bar divided into three zones (`px: 16px`), with a
 - **Bottom Filmstrip (`h: 96px`, `bg: #1a1c1f`, `border-t: 1px #3c4a42`, `px: 12px`, `py: 8px`, `gap: 10px`):**
   - Horizontal scroll of `112px`-wide (`w-28`) full-height cards (`rounded: 4px`, `object-cover`).
   - Active card: `2px solid #4edea3`; inactive: `1px solid #3c4a42` (hover `#86948a`).
-  - Bottom overlay gradient (`rgba(0,0,0,0.85)` → transparent) carrying `10px` mono filename (left) and sharpness `%` + status dot (right).
+  - Bottom overlay gradient (`rgba(0,0,0,0.85)` → transparent) carrying full-width `10px` mono filename (left) and top-left triage dot when marked (focus sharpness `%` is not shown on Filmstrip cards).
 
 ### 5.3 Right Inspector Panel (`bg: #1e2023`, `p: 16px`, `gap: 12px`)
 Cards use `bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`, `p: 12px`, `gap: 8px`.
@@ -234,11 +233,12 @@ Cards use `bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`, `p: 12px`, `gap
    - Detail row: `Black level fix: applied (<N> px, thresholds [...])`.
    - Full-width centered amber button: `↓ Export Fixed NEF` (no trailing ellipsis).
 5. **Card 2 — Tone:**
-   - Header: `Tone` + `Reset` ghost button.
-   - 6 horizontal rows (`gap: 16px`), each with `64px` label + custom studio slider + `40px` right-aligned tabular mono value:
-     - `Exposure`: `-5.00 .. +5.00` (step `0.05`, default `+0.00`)
+   - Header: `Tone` + `Reset` ghost button (enabled when Exposure, Tone, or per-photo `Temp` override differs from default/As-Shot; clicking resets all Tone values and restores exact As-Shot WB).
+   - 7 horizontal rows (`gap: 6px`), each with `64px` label + custom studio slider + `58×20px` right-aligned editable tabular mono numeric input (`bg: #0c0e11`, `1px #3c4a42` idle / `#4edea3` focused; commits on `Enter` or blur, cancels on `Escape`, clamps out-of-range values, and preserves exact As-Shot when blurred unedited):
+     - `Temp`: `2000K .. 50000K` perceptual log-Kelvin slider (`50K` drag step, cool-to-warm track `#4ea8de → #8a939e → #e8a848`, subtle As-Shot tick, per-photo state defaulting to exact As-Shot WB; double-click slider or `Reset` restores exact As-Shot WB; preserves As-Shot CIE 1960 `Duv` tint; displays `—` and disables when As-Shot Kelvin is unavailable)
+     - `Exposure`: `-5.00 .. +5.00` (step `0.05`, default `+0.00`, accepts optional `EV` suffix)
      - `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`: `-100 .. +100` (step `1`, default `0`)
-   - *Note:* The Right Inspector does not render a Focus Sharpness card (background 14-bit RAW focus sharpness analysis still feeds Grid/Filmstrip badges, `Sharpness ≥ 80%` filter, and Heatmap overlay). No separate Triage card at the bottom of the Inspector; triage is driven by keyboard shortcuts (`P`/`X`/`U`) and reflected in the Status Bar.
+   - *Note:* The Right Inspector, Grid cards, and Filmstrip cards do not render Focus Sharpness badges or `Sharpness ≥ 80%` filters; single-photo 14-bit RAW focus analysis feeds the Detail view `Heatmap [H]` overlay. No separate Triage card at the bottom of the Inspector; triage is driven by keyboard shortcuts (`P`/`X`/`U`) and reflected in the Status Bar.
 
 ### 5.4 Modals (`Export JPG` & `Export Fixed NEF`)
 Centered `480px` dialog (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`) over a full-viewport `rgba(0, 0, 0, 0.60)` dimmed scrim.
@@ -275,14 +275,13 @@ Anchored `280px` floating popover (`bg: #1e2023`, `border: 1px #3c4a42`, `rounde
 Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, System States, Feedback & Overlays) and **Screen 14** (`9d33c5c941d54db48db83b97673745f5`, Metrics, Thresholds & Badge States).
 
 - **Mutually Exclusive Viewport Overlays:** `RAW Clip [C]` (highlight red / shadow blue), `MF` amber badge, multi-point AF grid, and `200% · Pan Active` zoom HUD.
-- **Loading, Progress & Error States:** Viewport bottom-left GPU develop spinner (`Developing 14-bit RAW on GPU...`), TopNavBar `Thumbs: i/N`, Grid `Analyze All` inline progress bar, global dark Toast (`#fc7c78` error / `#4edea3` success), Drive OAuth warning banners (`OAuth client JSON not imported` / `Re-authentication required`), and Grid Filtered Empty State with `Reset Filters` button.
+- **Loading, Progress & Error States:** Viewport bottom-left GPU develop spinner (`Developing 14-bit RAW on GPU...`), TopNavBar `Thumbs: i/N`, global dark Toast (`#fc7c78` error / `#4edea3` success), Drive OAuth warning banners (`OAuth client JSON not imported` / `Re-authentication required`), and Grid Filtered Empty State with `Reset Filters` button.
 - **Optics `EffectiveApertureSource` & 6-Tier `SharpnessBand` (`src/optics.rs`):**
   - `EffectiveApertureSource` short tags: `NikonExif` / `SonyFNumber2` → `cam` (no suffix in header), `EstimatedFromMagnification` / `EstimatedFromBellowsRatio` → `est` (`(est)`), `NominalOnly` → `nom` (`(nom)`).
   - 6-tier `SharpnessBand`: `Clear`, `Slight softening`, `Starting to soften`, `Soft`, `Obviously soft`, `Severe`.
-- **Focus Sharpness, `RegionState`, Signal Warnings & EXIF `FocusResult` (`src/focus.rs`, Grid/Filmstrip/Heatmap):**
-  - Sharpness grade thresholds: `80–100%` **Sharp** (`#4edea3`), `55–79%` **Soft** (`#f59e0b`), `0–54%` **OOF** (`#fc7c78`).
+- **Focus Sharpness & EXIF `FocusResult` (`src/focus.rs`, Detail Heatmap):**
+  - Heatmap spectrum & thresholds: 6-tier focus sharpness spectrum (`90+` Sky Blue → `0–29` Red) rendered exclusively in the Detail view `Heatmap [H]` overlay.
   - `RegionState`: `NoTexture` (`no texture`, neutral muted pill), `NotDetected` (`not detected`, dashed neutral pill), `Detected` (numeric value).
-  - Signal warnings: `af_clipped_warn` (`clipped_frac > 0.02` → amber/orange `CLIP` pill) and `low_snr` (`z_low > 0.0 && z_{k+1} < z_low`, e.g. calibrated `z_low = 505.19` → amber `LOW SNR` pill).
   - EXIF `FocusResult` pills: `Focus` (`#4edea3`), `OutOfFocus` (`OOF`, `#fc7c78`), `NotRecorded` (`n/a`, amber), `Unknown` (`?`, amber).
 - **RAW Pipeline `raw_state_badge` & DCP Errors:**
   - Status pills: `RAW Ready` (`#4edea3`), `developing...` (amber spinner), `RAW fallback` (amber outline — showing embedded JPEG), `RAW unavailable` (`#fc7c78` outline).
@@ -291,7 +290,7 @@ Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, S
   - Inspector card (Nikon Z8/Z9 lossless NEF writer): hidden when `off`, `pending`, or `not needed`; displayed only when BL fix is triggered (`applied (<N> px, thresholds [...])`, amber `#f59e0b`).
   - Grid thumbnail badges: amber `BL Issue` / teal `✓ BL Fixed` / violet `BL` pill (when applied without issue flag) with double-border highlight when selected.
 - **Tone Card — JPEG Mode Disabled State:**
-  - When `JPEG` view is active, the 6-slider Tone card renders dimmed/disabled with the inline prompt `Switch to RAW [R] for live Tone adjustments`.
+  - When `JPEG` view is active, the 7-row Tone card (`Temp` + 6 tone sliders and numeric inputs) renders dimmed/disabled with the inline prompt `Switch to RAW [R] for live Tone adjustments`.
 
 ## 6. 4-Vendor AF Box Format Spec (`af_spec.html`)
 
@@ -317,5 +316,6 @@ Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, S
 ### 7.3 Required Custom-Painted Widgets (`src/ui/widgets.rs`)
 1. `studio_segmented_control`: Recessed `#0c0e11` container with `#282a2d` active pill and `#4edea3` text.
 2. `studio_slider`: `2px` `#3c4a42` track, `10px` `#e2e2e6` circular thumb with `2px` `#0c0e11` stroke (hover `#4edea3`), double-click to reset to default.
-3. `optics_gauge`: Body-diffraction-centered log-scale bar (`[0.25..4.00] × onset_n_eff`), 3-zone diffraction overlays (`Clear` / `Softening` / `Soft`), `1px × 3px` boundary ticks, `7.0px`-inset `12px` dot marker, and `Clear / f/{onset} / f/{soft} / Soft` tick row (omitted when `body_thresholds` is `None`).
-4. `af_reticle_overlay`: Painter implementation of all 12 geometries in Section 6.
+3. `studio_kelvin_slider`: Perceptual log-Kelvin white-balance slider (`2000K..=50000K`, `50K` drag step), `2px` cool-to-warm gradient track (`#4ea8de → #8a939e → #e8a848`), subtle As-Shot tick, `10px` `#e2e2e6` circular thumb with `2px` `#0c0e11` stroke (hover `#4edea3`), double-click to reset to As-Shot Kelvin.
+4. `optics_gauge`: Body-diffraction-centered log-scale bar (`[0.25..4.00] × onset_n_eff`), 3-zone diffraction overlays (`Clear` / `Softening` / `Soft`), `1px × 3px` boundary ticks, `7.0px`-inset `12px` dot marker, and `Clear / f/{onset} / f/{soft} / Soft` tick row (omitted when `body_thresholds` is `None`).
+5. `af_reticle_overlay`: Painter implementation of all 12 geometries in Section 6.

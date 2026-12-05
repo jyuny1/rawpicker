@@ -19,3 +19,4 @@ pub mod sharpness;
 pub mod synth;
 pub mod triage;
 pub mod viewer;
+pub mod wb;

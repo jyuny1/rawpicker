@@ -135,7 +135,7 @@ pub fn studio_segmented_control<T: Copy + PartialEq>(
     changed
 }
 
-/// TopNavBar / Sub-toolbar toggle pill (`Heatmap`, `AF Box`, `Sharpness >= 80%`).
+/// TopNavBar / Sub-toolbar toggle pill (`Heatmap`, `AF Box`).
 pub fn studio_toggle_pill(
     ui: &mut Ui,
     label: &str,
@@ -401,6 +401,133 @@ pub fn studio_slider(
             CornerRadius::same(1),
             theme::PRIMARY,
         );
+    }
+
+    // Thumb (10px circle, 2px #0c0e11 stroke)
+    let thumb_x = track_left + t * track_w;
+    let thumb_fill = if !enabled {
+        theme::OUTLINE
+    } else if resp.hovered() || resp.dragged() {
+        theme::PRIMARY
+    } else {
+        theme::ON_SURFACE
+    };
+    ui.painter().circle(
+        pos2(thumb_x, cy),
+        5.0,
+        thumb_fill,
+        Stroke::new(2.0, theme::SURFACE_LOWEST),
+    );
+
+    resp
+}
+
+/// Studio Kelvin white-balance slider (`DESIGN.md §7.3`): log-Kelvin mapping over
+/// `2000 K..=50000 K`, `50 K` drag step, double-click resets to `as_shot_kelvin`,
+/// `2px` cool-to-warm track (`#4ea8de -> #8a939e -> #e8a848`), subtle As-Shot tick,
+/// and `10px` studio circular thumb with `2px` `#0c0e11` stroke.
+pub fn studio_kelvin_slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    as_shot_kelvin: f32,
+    enabled: bool,
+    a11y_label: &str,
+) -> Response {
+    use rawpicker::wb::{WB_TEMP_MAX_K, WB_TEMP_MIN_K, kelvin_to_slider_t, slider_t_to_kelvin};
+
+    let desired_w = ui.available_width().max(60.0);
+    let (rect, mut resp) = ui.allocate_exact_size(
+        vec2(desired_w, 20.0),
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    resp.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(*value), a11y_label));
+
+    let pad_x = 6.0;
+    let track_left = rect.left() + pad_x;
+    let track_right = (rect.right() - pad_x).max(track_left + 1.0);
+    let track_w = track_right - track_left;
+
+    if enabled {
+        if resp.double_clicked() {
+            let target = as_shot_kelvin.clamp(WB_TEMP_MIN_K, WB_TEMP_MAX_K);
+            *value = target;
+            resp.mark_changed();
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+                let raw_k = slider_t_to_kelvin(t);
+                let next = ((raw_k / 50.0).round() * 50.0).clamp(WB_TEMP_MIN_K, WB_TEMP_MAX_K);
+                if (*value - next).abs() > f32::EPSILON {
+                    *value = next;
+                    resp.mark_changed();
+                }
+            }
+        }
+    }
+
+    let t = kelvin_to_slider_t(*value);
+    let cy = rect.center().y;
+    let top_y = cy - 1.0;
+    let bot_y = cy + 1.0;
+
+    if enabled {
+        // 2px cool-to-warm horizontal gradient track (#4ea8de -> #8a939e -> #e8a848)
+        let cool = Color32::from_rgb(0x4e, 0xa8, 0xde);
+        let neutral = Color32::from_rgb(0x8a, 0x93, 0x9e);
+        let warm = Color32::from_rgb(0xe8, 0xa8, 0x48);
+        let mid_x = 0.5 * (track_left + track_right);
+        let mut mesh = Mesh::default();
+        mesh.vertices.push(Vertex {
+            pos: pos2(track_left, top_y),
+            uv: Pos2::ZERO,
+            color: cool,
+        });
+        mesh.vertices.push(Vertex {
+            pos: pos2(mid_x, top_y),
+            uv: Pos2::ZERO,
+            color: neutral,
+        });
+        mesh.vertices.push(Vertex {
+            pos: pos2(track_right, top_y),
+            uv: Pos2::ZERO,
+            color: warm,
+        });
+        mesh.vertices.push(Vertex {
+            pos: pos2(track_left, bot_y),
+            uv: Pos2::ZERO,
+            color: cool,
+        });
+        mesh.vertices.push(Vertex {
+            pos: pos2(mid_x, bot_y),
+            uv: Pos2::ZERO,
+            color: neutral,
+        });
+        mesh.vertices.push(Vertex {
+            pos: pos2(track_right, bot_y),
+            uv: Pos2::ZERO,
+            color: warm,
+        });
+        mesh.indices
+            .extend_from_slice(&[0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4]);
+        ui.painter().add(Shape::mesh(mesh));
+
+        // Subtle tick at As-Shot Kelvin position
+        if as_shot_kelvin.is_finite() {
+            let as_shot_t = kelvin_to_slider_t(as_shot_kelvin);
+            let tick_x = track_left + as_shot_t * track_w;
+            ui.painter().line_segment(
+                [pos2(tick_x, cy - 3.5), pos2(tick_x, cy + 3.5)],
+                Stroke::new(1.0, theme::ON_SURFACE_VARIANT.gamma_multiply(0.7)),
+            );
+        }
+    } else {
+        let track_rect = Rect::from_min_max(pos2(track_left, top_y), pos2(track_right, bot_y));
+        ui.painter()
+            .rect_filled(track_rect, CornerRadius::same(1), theme::SURFACE_HIGHEST);
     }
 
     // Thumb (10px circle, 2px #0c0e11 stroke)

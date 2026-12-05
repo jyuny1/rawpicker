@@ -42,6 +42,7 @@ use rawpicker::triage::{
     load_folder_triage, save_folder_triage, FolderTriageState, TriageMark,
 };
 use rawpicker::viewer;
+use rawpicker::wb;
 use rawpicker::meta::{
     self, caps_for_vendor_model, frame as meta_frame, vendor_from_make, AfAreaMode, AfPrecision,
     AfRegion, CameraCaps, FocusMode, FocusResult, NikonExifSummary, NormRect, Vendor,
@@ -78,7 +79,7 @@ enum ViewMode {
     Grid,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DisplaySource {
     EmbeddedJpeg,
     GpuRaw,
@@ -97,7 +98,6 @@ enum TriageFilter {
 enum SortMode {
     CaptureTime,
     Filename,
-    Sharpness,
 }
 
 impl SortMode {
@@ -105,7 +105,6 @@ impl SortMode {
         match self {
             SortMode::CaptureTime => "Capture Time",
             SortMode::Filename => "Filename",
-            SortMode::Sharpness => "Sharpness",
         }
     }
 }
@@ -120,10 +119,6 @@ struct HeaderRawTags {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PhotoBadge {
-    analyzed: bool,
-    af_ln_r: Option<f64>,
-    af_clipped_warn: bool,
-    low_snr: bool,
     bl_fix_applied: bool,
     is_manual: bool,
 }
@@ -155,6 +150,7 @@ enum WorkerCmd {
         display_source: DisplaySource,
         exposure_ev: f32,
         tone: ToneAdjustments,
+        wb_temp_kelvin: Option<f32>,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -167,6 +163,7 @@ enum WorkerCmd {
         path: PathBuf,
         exposure_ev: f32,
         tone: ToneAdjustments,
+        wb_temp_kelvin: Option<f32>,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -186,6 +183,7 @@ enum WorkerCmd {
         min_level: usize,
         exposure_ev: f32,
         tone: ToneAdjustments,
+        wb_temp_kelvin: Option<f32>,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
@@ -203,17 +201,12 @@ enum WorkerCmd {
         path: PathBuf,
         exposure_ev: f32,
         tone: ToneAdjustments,
+        wb_temp_kelvin: Option<f32>,
         dst_color_space: ColorSpace,
         show_clip: bool,
         color_mode: DevelopColorMode,
         dcp_choices: HashMap<String, Option<PathBuf>>,
         black_level_fix_enabled: bool,
-    },
-    AnalyzeFolderBatch {
-        gen: u64,
-        paths: Vec<PathBuf>,
-        black_level_fix_enabled: bool,
-        cancel: Arc<AtomicBool>,
     },
 }
 
@@ -230,14 +223,18 @@ struct HeatmapCell {
 
 #[derive(Clone)]
 struct AnalysisMetrics {
+    #[allow(dead_code)]
     af_ln_r: Option<f64>,
+    #[allow(dead_code)]
     af_clipped_warn: bool,
+    #[allow(dead_code)]
     low_snr: bool,
     pub used_gpu: bool,
     black_level: u16,
     black_level_fix_enabled: bool,
     black_level_fix: Option<BlackLevelFixResult>,
     black_level_fix_ms: Option<f64>,
+    as_shot_kelvin: Option<f32>,
     crop_rect: (usize, usize, usize, usize),
     cells: Vec<HeatmapCell>,
 }
@@ -254,6 +251,73 @@ struct PyramidBundle {
     min_gpu_level: usize,
     reduced_resolution: bool,
     fallback: Option<([usize; 2], Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum ToneInputField {
+    Temp,
+    Exposure,
+    Contrast,
+    Highlights,
+    Shadows,
+    Whites,
+    Blacks,
+}
+
+fn opt_f32_bits(v: Option<f32>) -> Option<u32> {
+    v.map(f32::to_bits)
+}
+
+fn parse_tone_input(field: ToneInputField, raw: &str) -> Option<f32> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match field {
+        ToneInputField::Temp => {
+            if let Some(stripped) = s.strip_suffix('K').or_else(|| s.strip_suffix('k')) {
+                s = stripped.trim();
+            }
+        }
+        ToneInputField::Exposure => {
+            if let Some(stripped) = s
+                .strip_suffix("EV")
+                .or_else(|| s.strip_suffix("ev"))
+                .or_else(|| s.strip_suffix("Ev"))
+                .or_else(|| s.strip_suffix("eV"))
+            {
+                s = stripped.trim();
+            }
+        }
+        ToneInputField::Contrast
+        | ToneInputField::Highlights
+        | ToneInputField::Shadows
+        | ToneInputField::Whites
+        | ToneInputField::Blacks => {}
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let val: f32 = s.parse().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    let out = match field {
+        ToneInputField::Temp => val.clamp(wb::WB_TEMP_MIN_K, wb::WB_TEMP_MAX_K).round(),
+        ToneInputField::Exposure => {
+            let r = (val.clamp(-5.0, 5.0) * 100.0).round() / 100.0;
+            if r.abs() < 1e-6 { 0.0 } else { r }
+        }
+        ToneInputField::Contrast
+        | ToneInputField::Highlights
+        | ToneInputField::Shadows
+        | ToneInputField::Whites
+        | ToneInputField::Blacks => {
+            let r = val.clamp(-100.0, 100.0).round();
+            if r.abs() < 1e-6 { 0.0 } else { r }
+        }
+    };
+    Some(out)
 }
 
 fn tone_bits(t: ToneAdjustments) -> [u32; 5] {
@@ -276,7 +340,7 @@ fn tone_from_bits(b: [u32; 5]) -> ToneAdjustments {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExactScaleKey {
     path: PathBuf,
     display_source: DisplaySource,
@@ -285,6 +349,7 @@ struct ExactScaleKey {
     color_space: ColorSpace,
     exposure_ev_bits: u32,
     tone_bits: [u32; 5],
+    wb_temp_kelvin_bits: Option<u32>,
     show_clip: bool,
     color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
@@ -341,6 +406,7 @@ struct RawDirectPayload {
     develop_ms: f64,
     exposure_ev: f32,
     tone: ToneAdjustments,
+    wb_temp_kelvin: Option<f32>,
     color_space: ColorSpace,
     show_clip: bool,
     requested_color_mode: DevelopColorMode,
@@ -367,6 +433,8 @@ enum WorkerEvent {
         develop_ms: f64,
         exposure_ev: f32,
         tone: ToneAdjustments,
+        wb_temp_kelvin: Option<f32>,
+        as_shot_kelvin: Option<f32>,
         color_space: ColorSpace,
         show_clip: bool,
         requested_color_mode: DevelopColorMode,
@@ -384,6 +452,7 @@ enum WorkerEvent {
         color_space: ColorSpace,
         exposure_ev: f32,
         tone: ToneAdjustments,
+        wb_temp_kelvin: Option<f32>,
         show_clip: bool,
         requested_color_mode: DevelopColorMode,
         dcp_override: Option<PathBuf>,
@@ -415,15 +484,6 @@ enum WorkerEvent {
     PrefetchFailed {
         job_id: u64,
         path: PathBuf,
-    },
-    BatchAnalysisProgress {
-        gen: u64,
-        path: PathBuf,
-        badge: Option<PhotoBadge>,
-        exif: Option<NikonExifSummary>,
-    },
-    BatchAnalysisFinished {
-        gen: u64,
     },
 }
 
@@ -639,6 +699,7 @@ struct RawPreview {
     develop_ms: f64,
     exposure_ev: f32,
     tone: ToneAdjustments,
+    wb_temp_kelvin: Option<f32>,
     color_space: ColorSpace,
     show_clip: bool,
     requested_color_mode: DevelopColorMode,
@@ -660,6 +721,7 @@ struct CachedPhoto {
     orig_h: usize,
     oriented_w: usize,
     oriented_h: usize,
+    as_shot_kelvin: Option<f32>,
     analysis: Option<AnalysisMetrics>,
     analysis_error: Option<String>,
 }
@@ -715,7 +777,6 @@ struct RawPickerApp {
     triage_state: FolderTriageState,
     triage_filter: TriageFilter,
     sort_mode: SortMode,
-    min_sharpness_80: bool,
     grid_visible_indices: Vec<usize>,
     grid_cache_dirty: bool,
     grid_counts: (usize, usize, usize, usize),
@@ -725,13 +786,6 @@ struct RawPickerApp {
     file_capture_raw: Vec<Option<String>>,
     auto_advance: bool,
 
-    batch_analyze_gen: u64,
-    batch_analyze_running: bool,
-    batch_analyze_done: usize,
-    batch_analyze_total: usize,
-    batch_analyze_cancel: Arc<AtomicBool>,
-
-
     loading_preview: bool,
     loading_analysis: bool,
     status_error: Option<String>,
@@ -739,6 +793,8 @@ struct RawPickerApp {
     display_source: DisplaySource,
     raw_exposure_ev: f32,
     raw_tone: ToneAdjustments,
+    raw_wb_temp_by_path: HashMap<PathBuf, f32>,
+    tone_input_edit: Option<(ToneInputField, String, String)>,
     raw_show_clip: bool,
     raw_use_dcp: bool,
     raw_use_cube_lut: bool,
@@ -959,7 +1015,6 @@ impl RawPickerApp {
             triage_state: FolderTriageState::default(),
             triage_filter: TriageFilter::All,
             sort_mode: SortMode::CaptureTime,
-            min_sharpness_80: false,
             grid_visible_indices: Vec::new(),
             grid_cache_dirty: true,
             grid_counts: (0, 0, 0, 0),
@@ -968,17 +1023,14 @@ impl RawPickerApp {
             bl_fixed_count: 0,
             file_capture_raw: Vec::new(),
             auto_advance: false,
-            batch_analyze_gen: 0,
-            batch_analyze_running: false,
-            batch_analyze_done: 0,
-            batch_analyze_total: 0,
-            batch_analyze_cancel: Arc::new(AtomicBool::new(false)),
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
             display_source: DisplaySource::GpuRaw,
             raw_exposure_ev: 0.0,
             raw_tone: ToneAdjustments::default(),
+            raw_wb_temp_by_path: HashMap::new(),
+            tone_input_edit: None,
             raw_show_clip: false,
             raw_use_dcp: false,
             raw_use_cube_lut: true,
@@ -1023,7 +1075,6 @@ impl RawPickerApp {
         if self.folder.is_some() {
             self.save_current_triage();
         }
-        self.cancel_batch_analysis();
         self.folder_total_bytes = 0;
         match scan_raw_files(&folder) {
             Ok(files) => {
@@ -1036,13 +1087,12 @@ impl RawPickerApp {
                 self.files = files;
                 self.triage_state = restored_triage;
                 self.triage_filter = TriageFilter::All;
-                self.min_sharpness_80 = false;
                 self.grid_cache_dirty = true;
                 self.gdrive.plan = None;
                 self.cache.clear();
                 self.analyzed_badges.clear();
-                self.batch_analyze_done = 0;
-                self.batch_analyze_total = 0;
+                self.raw_wb_temp_by_path.clear();
+                self.tone_input_edit = None;
                 self.viewport = ViewportState::default();
                 self.last_fit_zoom_phys = None;
                 self.level_req_key = None;
@@ -1175,27 +1225,12 @@ impl RawPickerApp {
             .files
             .iter()
             .enumerate()
-            .filter(|(_, path)| {
-                let pass_filter = match self.triage_filter {
-                    TriageFilter::All => true,
-                    TriageFilter::Picked => self.mark_for_path(path) == TriageMark::Picked,
-                    TriageFilter::Rejected => self.mark_for_path(path) == TriageMark::Rejected,
-                    TriageFilter::Unmarked => self.mark_for_path(path) == TriageMark::Unmarked,
-                    TriageFilter::BlIssue => self.has_bl_issue_path(path),
-                };
-                if !pass_filter {
-                    return false;
-                }
-                if self.min_sharpness_80 {
-                    return self
-                        .analyzed_badges
-                        .get(*path)
-                        .and_then(|b| b.af_ln_r)
-                        .is_some_and(|v| {
-                            focus::sharpness_percent_from_ln_r(v as f32) >= 80
-                        });
-                }
-                true
+            .filter(|(_, path)| match self.triage_filter {
+                TriageFilter::All => true,
+                TriageFilter::Picked => self.mark_for_path(path) == TriageMark::Picked,
+                TriageFilter::Rejected => self.mark_for_path(path) == TriageMark::Rejected,
+                TriageFilter::Unmarked => self.mark_for_path(path) == TriageMark::Unmarked,
+                TriageFilter::BlIssue => self.has_bl_issue_path(path),
             })
             .map(|(i, _)| i)
             .collect();
@@ -1220,19 +1255,6 @@ impl RawPickerApp {
                         (None, None) => CmpOrdering::Equal,
                     };
                     by_date.then_with(|| names[a].cmp(&names[b])).then(a.cmp(&b))
-                });
-            }
-            SortMode::Sharpness => {
-                visible.sort_by(|&a, &b| {
-                    let ra = self.analyzed_badges.get(&self.files[a]).and_then(|x| x.af_ln_r);
-                    let rb = self.analyzed_badges.get(&self.files[b]).and_then(|x| x.af_ln_r);
-                    let by_r = match (ra, rb) {
-                        (Some(x), Some(y)) => y.total_cmp(&x),
-                        (Some(_), None) => CmpOrdering::Less,
-                        (None, Some(_)) => CmpOrdering::Greater,
-                        (None, None) => CmpOrdering::Equal,
-                    };
-                    by_r.then_with(|| names[a].cmp(&names[b])).then(a.cmp(&b))
                 });
             }
         }
@@ -1401,48 +1423,8 @@ impl RawPickerApp {
         }
     }
 
-    fn cancel_batch_analysis(&mut self) {
-        self.batch_analyze_cancel.store(true, Ordering::Relaxed);
-        self.batch_analyze_gen = self.batch_analyze_gen.saturating_add(1);
-        self.batch_analyze_running = false;
-    }
-
-    fn start_batch_analysis(&mut self) {
-        if self.batch_analyze_running {
-            self.cancel_batch_analysis();
-            return;
-        }
-        let paths: Vec<PathBuf> = self
-            .files
-            .iter()
-            .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
-            .cloned()
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        self.batch_analyze_cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.batch_analyze_cancel = Arc::clone(&cancel);
-        self.batch_analyze_gen = self.batch_analyze_gen.saturating_add(1);
-        let gen = self.batch_analyze_gen;
-        self.batch_analyze_running = true;
-        self.batch_analyze_done = 0;
-        self.batch_analyze_total = paths.len();
-
-        if self
-            .req_tx
-            .send(WorkerCmd::AnalyzeFolderBatch {
-                gen,
-                paths,
-                black_level_fix_enabled: self.black_level_fix_enabled,
-                cancel,
-            })
-            .is_err()
-        {
-            self.batch_analyze_running = false;
-            self.status_error = Some("Background worker channel disconnected.".to_string());
-        }
+    fn wb_temp_kelvin_for_path(&self, path: &Path) -> Option<f32> {
+        self.raw_wb_temp_by_path.get(path).copied()
     }
 
     fn evict_farthest_if_full(&mut self) {
@@ -1615,6 +1597,7 @@ impl RawPickerApp {
         self.last_nav_at = Instant::now();
         self.scroll_filmstrip_to_selected = true;
         self.status_error = None;
+        self.tone_input_edit = None;
         self.viewport = ViewportState::default();
         self.last_fit_zoom_phys = None;
         self.level_req_key = None;
@@ -1624,6 +1607,7 @@ impl RawPickerApp {
         }
 
         let eager_full_res = self.eager_full_res();
+        let desired_wb_temp = self.wb_temp_kelvin_for_path(&path);
 
         if let Some(pos) = self.cache.iter().position(|c| c.path == path) {
             if let Some(mut item) = self.cache.remove(pos) {
@@ -1650,6 +1634,7 @@ impl RawPickerApp {
                     && !item.raw_preview.as_ref().is_some_and(|rp| {
                         (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
                             && tone_bits(rp.tone) == tone_bits(self.raw_tone)
+                            && opt_f32_bits(rp.wb_temp_kelvin) == opt_f32_bits(desired_wb_temp)
                             && rp.color_space == self.display_color_space
                             && rp.show_clip == self.raw_show_clip
                             && rp.requested_color_mode == desired_color_mode
@@ -1686,6 +1671,7 @@ impl RawPickerApp {
                 display_source: self.display_source,
                 exposure_ev: self.raw_exposure_ev,
                 tone: self.raw_tone,
+                wb_temp_kelvin: desired_wb_temp,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 color_mode: self.effective_color_mode(),
@@ -1719,7 +1705,6 @@ impl RawPickerApp {
     }
 
     fn on_black_level_fix_toggled(&mut self) {
-        self.cancel_batch_analysis();
         self.grid_cache_dirty = true;
         self.active_job_id = self.active_job_id.saturating_add(1);
         let job_id = self.active_job_id;
@@ -1731,10 +1716,6 @@ impl RawPickerApp {
             entry.raw_preview = None;
         }
         for badge in self.analyzed_badges.values_mut() {
-            badge.analyzed = false;
-            badge.af_ln_r = None;
-            badge.af_clipped_warn = false;
-            badge.low_snr = false;
             badge.bl_fix_applied = false;
         }
         self.in_flight_path = None;
@@ -1759,6 +1740,7 @@ impl RawPickerApp {
         self.in_flight_path = Some(path.clone());
         self.loading_preview = !self.has_cached_preview(&path);
         self.loading_analysis = true;
+        let desired_wb_temp = self.wb_temp_kelvin_for_path(&path);
 
         if self
             .req_tx
@@ -1768,6 +1750,7 @@ impl RawPickerApp {
                 display_source: self.display_source,
                 exposure_ev: self.raw_exposure_ev,
                 tone: self.raw_tone,
+                wb_temp_kelvin: desired_wb_temp,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 color_mode: self.effective_color_mode(),
@@ -1795,11 +1778,13 @@ impl RawPickerApp {
         self.exact_state.cached = None;
         self.exact_state.requested_key = None;
         let job_id = self.active_job_id;
+        let wb_temp_kelvin = self.wb_temp_kelvin_for_path(&path);
         let _ = self.req_tx.send(WorkerCmd::ReDevelopRaw {
             job_id,
             path,
             exposure_ev: self.raw_exposure_ev,
-                tone: self.raw_tone,
+            tone: self.raw_tone,
+            wb_temp_kelvin,
             dst_color_space: self.display_color_space,
             show_clip: self.raw_show_clip,
             color_mode: self.effective_color_mode(),
@@ -1842,10 +1827,12 @@ impl RawPickerApp {
                 let needs_redevelop = self.current_photo().is_some_and(|photo| {
                     let desired_dcp_override =
                         self.current_dcp_override_for_model(photo.exif.camera_model.as_deref());
+                    let desired_wb_temp = self.wb_temp_kelvin_for_path(&photo.path);
                     photo.analysis.as_ref().is_some_and(|a| a.used_gpu)
                         && !photo.raw_preview.as_ref().is_some_and(|rp| {
                             (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
                                 && tone_bits(rp.tone) == tone_bits(self.raw_tone)
+                                && opt_f32_bits(rp.wb_temp_kelvin) == opt_f32_bits(desired_wb_temp)
                                 && rp.color_space == self.display_color_space
                                 && rp.show_clip == self.raw_show_clip
                                 && rp.requested_color_mode == desired_color_mode
@@ -2106,6 +2093,7 @@ impl RawPickerApp {
                             orig_h: payload.orig_h,
                             oriented_w: payload.oriented_w,
                             oriented_h: payload.oriented_h,
+                            as_shot_kelvin: None,
                             analysis: None,
                             analysis_error: None,
                         });
@@ -2150,6 +2138,8 @@ impl RawPickerApp {
                     develop_ms,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
+                    as_shot_kelvin,
                     color_space,
                     show_clip,
                     requested_color_mode,
@@ -2187,6 +2177,7 @@ impl RawPickerApp {
                             develop_ms,
                             exposure_ev,
                             tone,
+                            wb_temp_kelvin,
                             color_space,
                             show_clip,
                             requested_color_mode,
@@ -2195,6 +2186,9 @@ impl RawPickerApp {
                             black_level_fix_enabled,
                             reduced_resolution,
                         });
+                        if as_shot_kelvin.is_some() {
+                            entry.as_shot_kelvin = as_shot_kelvin;
+                        }
                         entry.cube_lut_name = cube_lut_name;
                         entry.dcp_profile_name = dcp_profile_name;
                         entry.dcp_error = dcp_error;
@@ -2209,6 +2203,7 @@ impl RawPickerApp {
                     color_space,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     show_clip,
                     requested_color_mode,
                     dcp_override,
@@ -2251,6 +2246,8 @@ impl RawPickerApp {
                                     if let Some(ref mut rp) = entry.raw_preview {
                                         if (rp.exposure_ev - exposure_ev).abs() <= 1e-4
                                             && tone_bits(rp.tone) == tone_bits(tone)
+                                            && opt_f32_bits(rp.wb_temp_kelvin)
+                                                == opt_f32_bits(wb_temp_kelvin)
                                             && rp.color_space == color_space
                                             && rp.show_clip == show_clip
                                             && rp.requested_color_mode == requested_color_mode
@@ -2322,6 +2319,9 @@ impl RawPickerApp {
                     );
                     self.grid_cache_dirty = true;
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
+                        if payload.metrics.as_shot_kelvin.is_some() {
+                            entry.as_shot_kelvin = payload.metrics.as_shot_kelvin;
+                        }
                         entry.analysis = Some(payload.metrics);
                         entry.analysis_error = None;
                     }
@@ -2395,35 +2395,6 @@ impl RawPickerApp {
                         self.prefetch_failed.insert(path);
                     }
                 }
-                WorkerEvent::BatchAnalysisProgress {
-                    gen,
-                    path,
-                    badge,
-                    exif,
-                } => {
-                    if gen != self.batch_analyze_gen {
-                        continue;
-                    }
-                    self.batch_analyze_done =
-                        (self.batch_analyze_done + 1).min(self.batch_analyze_total);
-                    if let Some(badge) = badge {
-                        self.analyzed_badges.insert(path.clone(), badge);
-                        self.grid_cache_dirty = true;
-                    }
-                    if let Some(exif) = exif {
-                        if let Some(idx) = self.files.iter().position(|p| p == &path) {
-                            if idx < self.header_tags.len() && self.header_tags[idx].is_none() {
-                                self.header_tags[idx] = Some(header_tags_from_exif(&exif));
-                            }
-                            self.record_exif_caps(idx, &exif);
-                        }
-                    }
-                }
-                WorkerEvent::BatchAnalysisFinished { gen } => {
-                    if gen == self.batch_analyze_gen {
-                        self.batch_analyze_running = false;
-                    }
-                }
             }
         }
     }
@@ -2464,6 +2435,7 @@ impl RawPickerApp {
             develop_ms: payload.develop_ms,
             exposure_ev: payload.exposure_ev,
             tone: payload.tone,
+            wb_temp_kelvin: payload.wb_temp_kelvin,
             color_space: payload.color_space,
             show_clip: payload.show_clip,
             requested_color_mode: payload.requested_color_mode,
@@ -2494,6 +2466,7 @@ impl RawPickerApp {
             orig_h: payload.orig_h,
             oriented_w: payload.oriented_w,
             oriented_h: payload.oriented_h,
+            as_shot_kelvin: payload.analysis.as_shot_kelvin,
             analysis: Some(payload.analysis),
             analysis_error: None,
         };
@@ -2559,6 +2532,7 @@ impl RawPickerApp {
         self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
         let job_id = self.prefetch_job_id;
 
+        let wb_temp_kelvin = self.wb_temp_kelvin_for_path(&target_path);
         self.prefetch_in_flight = Some(target_path.clone());
         if self
             .req_tx
@@ -2567,6 +2541,7 @@ impl RawPickerApp {
                 path: target_path.clone(),
                 exposure_ev: self.raw_exposure_ev,
                 tone: self.raw_tone,
+                wb_temp_kelvin,
                 dst_color_space: self.display_color_space,
                 show_clip: self.raw_show_clip,
                 color_mode: self.effective_color_mode(),
@@ -3277,6 +3252,7 @@ impl RawPickerApp {
         } else {
             ToneAdjustments::default()
         };
+        let wb_temp_by_path = self.raw_wb_temp_by_path.clone();
         let color_mode = self.effective_color_mode();
         let bl_fix_enabled = self.black_level_fix_enabled;
 
@@ -3350,9 +3326,15 @@ impl RawPickerApp {
                     errors.push(format!("{basename}: GPU upload failed: {e}"));
                     continue;
                 }
+                let wb_temp_kelvin = if options.apply_tone {
+                    wb_temp_by_path.get(&src).copied()
+                } else {
+                    None
+                };
                 let dev_out = match gpu.develop_resident_raw_with_tone(
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     options.color_space,
                     false,
                     color_mode,
@@ -4154,7 +4136,6 @@ impl RawPickerApp {
 
 impl eframe::App for RawPickerApp {
     fn on_exit(&mut self) {
-        self.cancel_batch_analysis();
         self.save_current_triage();
     }
 
@@ -5333,9 +5314,8 @@ impl RawPickerApp {
                         let path = &self.files[idx];
                         let is_sel = selected_idx == Some(idx);
                         let thumb = self.thumbs.get(idx).and_then(|t| t.as_ref());
-                        let badge = self.analyzed_badges.get(path);
                         let mark = self.mark_for_path(path);
-                        let resp = draw_filmstrip_card(ui, idx, path, thumb, badge, mark, is_sel);
+                        let resp = draw_filmstrip_card(ui, idx, path, thumb, mark, is_sel);
                         if is_sel && scroll_to_sel {
                             resp.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -5519,134 +5499,19 @@ impl RawPickerApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // Sharpness >= 80% quick filter pill (Sky Blue accent when active)
-                            let sharp_active = self.min_sharpness_80;
-                            let sharp_fg = if sharp_active {
-                                ui::theme::SHARP_PEAK
-                            } else {
-                                ui::theme::ON_SURFACE_VARIANT
-                            };
-                            let sharp_label = "Sharpness \u{2265} 80%";
-                            let sharp_galley = ui.painter().layout_no_wrap(
-                                sharp_label.to_owned(),
-                                if sharp_active {
-                                    ui::theme::font_inter_semibold(11.5)
-                                } else {
-                                    ui::theme::font_inter_medium(11.5)
-                                },
-                                sharp_fg,
-                            );
-                            let sharp_w = 10.0 + 18.0 + sharp_galley.size().x + 10.0;
-                            let (sharp_r, sharp_resp) = ui.allocate_exact_size(
-                                egui::vec2(sharp_w, 26.0),
-                                egui::Sense::click(),
-                            );
-                            sharp_resp.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::Button,
-                                    true,
-                                    sharp_active,
-                                    sharp_label,
-                                )
-                            });
-                            let (sharp_bg, sharp_border) = if sharp_active {
-                                (
-                                    ui::theme::SHARP_PEAK_TINT_BG,
-                                    ui::theme::SHARP_PEAK_TINT_BORDER,
-                                )
-                            } else if sharp_resp.hovered() {
-                                (ui::theme::SURFACE_HIGH, ui::theme::OUTLINE_VARIANT)
-                            } else {
-                                (ui::theme::SURFACE_LOWEST, ui::theme::OUTLINE_VARIANT)
-                            };
-                            ui.painter().rect(
-                                sharp_r,
-                                egui::CornerRadius::same(6),
-                                sharp_bg,
-                                egui::Stroke::new(1.0, sharp_border),
-                                egui::StrokeKind::Inside,
-                            );
-                            ui::icons::paint_icon(
-                                ui.painter(),
-                                egui::Rect::from_center_size(
-                                    egui::pos2(sharp_r.left() + 16.0, sharp_r.center().y),
-                                    egui::vec2(14.0, 14.0),
-                                ),
-                                ui::icons::Icon::Focus,
-                                sharp_fg,
-                            );
-                            ui.painter().galley(
-                                egui::pos2(
-                                    sharp_r.left() + 28.0,
-                                    sharp_r.center().y - sharp_galley.size().y * 0.5,
-                                ),
-                                sharp_galley,
-                                sharp_fg,
-                            );
-                            if sharp_resp
-                                .on_hover_text("Show only analyzed photos with sharpness >= 80%")
-                                .clicked()
-                            {
-                                self.min_sharpness_80 = !self.min_sharpness_80;
-                                self.grid_cache_dirty = true;
-                            }
-
                             // Sort dropdown
                             let prev_sort = self.sort_mode;
                             egui::ComboBox::from_id_salt("grid_sort_combo")
                                 .width(136.0)
                                 .selected_text(format!("Sort: {}", self.sort_mode.label()))
                                 .show_ui(ui, |ui| {
-                                    for mode in [
-                                        SortMode::CaptureTime,
-                                        SortMode::Filename,
-                                        SortMode::Sharpness,
-                                    ] {
+                                    for mode in [SortMode::CaptureTime, SortMode::Filename] {
                                         ui.selectable_value(&mut self.sort_mode, mode, mode.label());
                                     }
                                 });
                             if self.sort_mode != prev_sort {
                                 self.grid_cache_dirty = true;
                                 self.scroll_grid_to_selected = true;
-                            }
-
-                            // Analyze All button
-                            let unanalyzed_count = self
-                                .files
-                                .iter()
-                                .filter(|p| !self.analyzed_badges.get(*p).is_some_and(|b| b.analyzed))
-                                .count();
-                            if self.batch_analyze_running {
-                                let stop_label = format!(
-                                    "Stop ({}/{})",
-                                    self.batch_analyze_done, self.batch_analyze_total
-                                );
-                                if ui::widgets::studio_toggle_pill(ui, &stop_label, None, true, true)
-                                    .clicked()
-                                {
-                                    self.cancel_batch_analysis();
-                                }
-                                ui.spinner();
-                            } else {
-                                let btn_label = if unanalyzed_count == 0 {
-                                    "Analyzed"
-                                } else {
-                                    "Analyze All"
-                                };
-                                if ui::widgets::studio_toggle_pill(
-                                    ui,
-                                    btn_label,
-                                    Some(ui::icons::Icon::Sparkle),
-                                    false,
-                                    unanalyzed_count > 0,
-                                )
-                                .on_hover_text(
-                                    "Run background GPU v1.2 focus scan on unanalyzed photos",
-                                )
-                                .clicked()
-                                {
-                                    self.start_batch_analysis();
-                                }
                             }
 
                             if self.bl_issue_count > 0 {
@@ -5695,7 +5560,6 @@ impl RawPickerApp {
                     if ui::widgets::studio_toggle_pill(ui, "Reset Filters", None, true, true)
                         .clicked()
                     {
-                        self.min_sharpness_80 = false;
                         self.set_triage_filter(TriageFilter::All);
                     }
                 });
@@ -6678,12 +6542,27 @@ impl RawPickerApp {
             });
         }
 
-        // ── 5. Card 2 — Tone (6 custom studio sliders) ──
+        // ── 5. Card 2 — Tone (7 rows: Temp + 6 studio sliders with inline numeric inputs) ──
         ui.add_space(8.0);
         let mut tone_changed = false;
+        let mut reset_all_tone = false;
         let mut ev_edit = self.raw_exposure_ev;
         let mut tone_edit = self.raw_tone;
         let raw_active = self.display_source == DisplaySource::GpuRaw;
+        let current_path = self.selected_idx.and_then(|i| self.files.get(i)).cloned();
+        let as_shot_kelvin = self.current_photo().and_then(|p| p.as_shot_kelvin);
+        let current_wb_override = current_path
+            .as_ref()
+            .and_then(|p| self.raw_wb_temp_by_path.get(p).copied());
+        let mut next_wb_override = current_wb_override;
+        if !raw_active {
+            self.tone_input_edit = None;
+        }
+        let prev_edit = self.tone_input_edit.clone();
+        let mut next_edit = self.tone_input_edit.clone();
+        let mut commit_input: Option<(ToneInputField, String, String)> = None;
+        let mut slider_changed_field: Option<ToneInputField> = None;
+
         ui::widgets::studio_card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -6693,7 +6572,9 @@ impl RawPickerApp {
                         .color(ui::theme::ON_SURFACE),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let is_default = ev_edit.abs() <= 1e-4 && tone_edit.is_identity();
+                    let is_default = ev_edit.abs() <= 1e-4
+                        && tone_edit.is_identity()
+                        && current_wb_override.is_none();
                     let reset_resp = ui.add_enabled(
                         !is_default,
                         egui::Button::new(
@@ -6708,23 +6589,90 @@ impl RawPickerApp {
                         .frame(false),
                     );
                     if reset_resp.clicked() {
-                        ev_edit = 0.0;
-                        tone_edit = ToneAdjustments::default();
-                        tone_changed = true;
+                        reset_all_tone = true;
                     }
                 });
             });
             ui.add_space(10.0);
 
+            // Row 0: Temp (Kelvin white balance, log-mapped 2000K..=50000K)
+            {
+                let temp_enabled = raw_active && as_shot_kelvin.is_some();
+                let as_shot_k = as_shot_kelvin.unwrap_or(5500.0);
+                let mut temp_val = next_wb_override.unwrap_or(as_shot_k);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let lbl_resp = ui.add_sized(
+                        egui::vec2(64.0, 20.0),
+                        egui::Label::new(
+                            egui::RichText::new("Temp")
+                                .font(egui::FontId::proportional(12.0))
+                                .color(if temp_enabled {
+                                    ui::theme::ON_SURFACE_VARIANT
+                                } else {
+                                    ui::theme::OUTLINE
+                                }),
+                        ),
+                    );
+                    if let Some(k) = as_shot_kelvin {
+                        lbl_resp.on_hover_text(format!(
+                            "White Balance Temperature (As Shot: {}K \u{00B7} Double-click slider to reset)",
+                            k.round() as i32
+                        ));
+                    }
+                    let slider_w = (ui.available_width() - 58.0 - 8.0).max(60.0);
+                    ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
+                        let sresp = ui::widgets::studio_kelvin_slider(
+                            ui,
+                            &mut temp_val,
+                            as_shot_k,
+                            temp_enabled,
+                            "Temp",
+                        );
+                        if temp_enabled {
+                            if sresp.double_clicked() {
+                                if next_wb_override.is_some() {
+                                    next_wb_override = None;
+                                    tone_changed = true;
+                                }
+                                slider_changed_field = Some(ToneInputField::Temp);
+                                next_edit = None;
+                            } else if sresp.changed() {
+                                next_wb_override = Some(temp_val);
+                                tone_changed = true;
+                                slider_changed_field = Some(ToneInputField::Temp);
+                                next_edit = None;
+                            }
+                        }
+                    });
+                    let formatted = if as_shot_kelvin.is_some() {
+                        format!("{}K", temp_val.round() as i32)
+                    } else {
+                        "\u{2014}".to_string()
+                    };
+                    draw_tone_numeric_box(
+                        ui,
+                        ToneInputField::Temp,
+                        formatted,
+                        temp_enabled,
+                        &prev_edit,
+                        &mut next_edit,
+                        &mut commit_input,
+                    );
+                });
+                ui.add_space(6.0);
+            }
+
             let mut draw_tone_row =
                 |ui: &mut egui::Ui,
+                 field: ToneInputField,
                  label: &str,
                  val: &mut f32,
                  range: std::ops::RangeInclusive<f32>,
                  step: f32,
                  is_ev: bool| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.add_sized(
                             egui::vec2(64.0, 20.0),
                             egui::Label::new(
@@ -6737,7 +6685,7 @@ impl RawPickerApp {
                                     }),
                             ),
                         );
-                        let slider_w = (ui.available_width() - 52.0).max(60.0);
+                        let slider_w = (ui.available_width() - 58.0 - 8.0).max(60.0);
                         ui.allocate_ui(egui::vec2(slider_w, 20.0), |ui| {
                             if ui::widgets::studio_slider(
                                 ui,
@@ -6751,31 +6699,42 @@ impl RawPickerApp {
                             .changed()
                             {
                                 tone_changed = true;
+                                slider_changed_field = Some(field);
+                                next_edit = None;
                             }
                         });
                         let val_str = if is_ev {
-                            format!("{val:+.2}")
+                            let v = if val.abs() < 1e-4 { 0.0 } else { *val };
+                            format!("{v:+.2}")
                         } else {
-                            format!("{:.0}", *val)
+                            let v = if val.abs() < 0.5 { 0.0 } else { *val };
+                            format!("{v:.0}")
                         };
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(val_str)
-                                    .font(ui::theme::font_mono(11.5))
-                                    .color(if raw_active {
-                                        ui::theme::ON_SURFACE
-                                    } else {
-                                        ui::theme::OUTLINE
-                                    }),
-                            );
-                        });
+                        draw_tone_numeric_box(
+                            ui,
+                            field,
+                            val_str,
+                            raw_active,
+                            &prev_edit,
+                            &mut next_edit,
+                            &mut commit_input,
+                        );
                     });
                     ui.add_space(6.0);
                 };
 
-            draw_tone_row(ui, "Exposure", &mut ev_edit, -5.0..=5.0, 0.05, true);
             draw_tone_row(
                 ui,
+                ToneInputField::Exposure,
+                "Exposure",
+                &mut ev_edit,
+                -5.0..=5.0,
+                0.05,
+                true,
+            );
+            draw_tone_row(
+                ui,
+                ToneInputField::Contrast,
                 "Contrast",
                 &mut tone_edit.contrast,
                 -100.0..=100.0,
@@ -6784,6 +6743,7 @@ impl RawPickerApp {
             );
             draw_tone_row(
                 ui,
+                ToneInputField::Highlights,
                 "Highlights",
                 &mut tone_edit.highlights,
                 -100.0..=100.0,
@@ -6792,6 +6752,7 @@ impl RawPickerApp {
             );
             draw_tone_row(
                 ui,
+                ToneInputField::Shadows,
                 "Shadows",
                 &mut tone_edit.shadows,
                 -100.0..=100.0,
@@ -6800,6 +6761,7 @@ impl RawPickerApp {
             );
             draw_tone_row(
                 ui,
+                ToneInputField::Whites,
                 "Whites",
                 &mut tone_edit.whites,
                 -100.0..=100.0,
@@ -6808,6 +6770,7 @@ impl RawPickerApp {
             );
             draw_tone_row(
                 ui,
+                ToneInputField::Blacks,
                 "Blacks",
                 &mut tone_edit.blacks,
                 -100.0..=100.0,
@@ -6825,14 +6788,94 @@ impl RawPickerApp {
             }
         });
 
+        self.tone_input_edit = next_edit;
+
+        if reset_all_tone {
+            self.tone_input_edit = None;
+            ev_edit = 0.0;
+            tone_edit = ToneAdjustments::default();
+            next_wb_override = None;
+            tone_changed = true;
+        } else if let Some((field, buf, initial)) = commit_input {
+            if slider_changed_field != Some(field) && buf.trim() != initial.trim() {
+                if let Some(parsed) = parse_tone_input(field, &buf) {
+                    match field {
+                        ToneInputField::Temp => {
+                            if let Some(as_shot) = as_shot_kelvin {
+                                if (parsed - as_shot.round()).abs() <= 0.5 {
+                                    if next_wb_override.is_some() {
+                                        next_wb_override = None;
+                                        tone_changed = true;
+                                    }
+                                } else if next_wb_override
+                                    .is_none_or(|cur| (cur - parsed).abs() > 0.5)
+                                {
+                                    next_wb_override = Some(parsed);
+                                    tone_changed = true;
+                                }
+                            }
+                        }
+                        ToneInputField::Exposure => {
+                            if (ev_edit - parsed).abs() > 1e-4 {
+                                ev_edit = parsed;
+                                tone_changed = true;
+                            }
+                        }
+                        ToneInputField::Contrast => {
+                            if (tone_edit.contrast - parsed).abs() > 1e-4 {
+                                tone_edit.contrast = parsed;
+                                tone_changed = true;
+                            }
+                        }
+                        ToneInputField::Highlights => {
+                            if (tone_edit.highlights - parsed).abs() > 1e-4 {
+                                tone_edit.highlights = parsed;
+                                tone_changed = true;
+                            }
+                        }
+                        ToneInputField::Shadows => {
+                            if (tone_edit.shadows - parsed).abs() > 1e-4 {
+                                tone_edit.shadows = parsed;
+                                tone_changed = true;
+                            }
+                        }
+                        ToneInputField::Whites => {
+                            if (tone_edit.whites - parsed).abs() > 1e-4 {
+                                tone_edit.whites = parsed;
+                                tone_changed = true;
+                            }
+                        }
+                        ToneInputField::Blacks => {
+                            if (tone_edit.blacks - parsed).abs() > 1e-4 {
+                                tone_edit.blacks = parsed;
+                                tone_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if wet_lens_edit != self.wet_lens {
             self.wet_lens = wet_lens_edit;
         }
 
-        if tone_changed && raw_active {
+        if tone_changed && (raw_active || reset_all_tone) {
             self.raw_exposure_ev = ev_edit;
             self.raw_tone = tone_edit;
-            self.request_redevelop_raw();
+            if let Some(ref p) = current_path {
+                match next_wb_override {
+                    Some(k) => {
+                        self.raw_wb_temp_by_path.insert(p.clone(), k);
+                    }
+                    None => {
+                        self.raw_wb_temp_by_path.remove(p);
+                    }
+                }
+            }
+            if raw_active {
+                self.request_redevelop_raw();
+            }
         }
 
         if export_clicked {
@@ -7080,8 +7123,10 @@ impl RawPickerApp {
             }
             DisplaySource::GpuRaw => {
                 if let Some(ref rp) = photo.raw_preview {
+                    let desired_wb_temp = self.wb_temp_kelvin_for_path(&photo_path);
                     let rp_matches = (rp.exposure_ev - self.raw_exposure_ev).abs() <= 1e-4
                         && tone_bits(rp.tone) == tone_bits(self.raw_tone)
+                        && opt_f32_bits(rp.wb_temp_kelvin) == opt_f32_bits(desired_wb_temp)
                         && rp.color_space == self.display_color_space
                         && rp.show_clip == self.raw_show_clip
                         && rp.requested_color_mode == desired_color_mode
@@ -7114,6 +7159,8 @@ impl RawPickerApp {
             }
         };
 
+        let desired_wb_temp = self.wb_temp_kelvin_for_path(&photo_path);
+
         if let Some((src, req_min_level)) = missing_level_to_request {
             let req_key = (self.active_job_id, photo_path.clone(), src, req_min_level);
             if self.level_req_key.as_ref() != Some(&req_key) {
@@ -7124,7 +7171,8 @@ impl RawPickerApp {
                     display_source: src,
                     min_level: req_min_level,
                     exposure_ev: self.raw_exposure_ev,
-                tone: self.raw_tone,
+                    tone: self.raw_tone,
+                    wb_temp_kelvin: desired_wb_temp,
                     dst_color_space: self.display_color_space,
                     show_clip: self.raw_show_clip,
                     color_mode: desired_color_mode,
@@ -7150,6 +7198,7 @@ impl RawPickerApp {
                         color_space: self.display_color_space,
                         exposure_ev_bits: 0,
                         tone_bits: tone_bits(ToneAdjustments::default()),
+                        wb_temp_kelvin_bits: None,
                         show_clip: false,
                         color_mode: DevelopColorMode::Linear,
                         dcp_override: None,
@@ -7163,6 +7212,7 @@ impl RawPickerApp {
                         color_space: self.display_color_space,
                         exposure_ev_bits: self.raw_exposure_ev.to_bits(),
                         tone_bits: tone_bits(self.raw_tone),
+                        wb_temp_kelvin_bits: opt_f32_bits(desired_wb_temp),
                         show_clip: self.raw_show_clip,
                         color_mode: desired_color_mode,
                         dcp_override: desired_dcp_override,
@@ -8512,12 +8562,102 @@ fn header_tags_from_exif(exif: &NikonExifSummary) -> HeaderRawTags {
     }
 }
 
+fn draw_tone_numeric_box(
+    ui: &mut egui::Ui,
+    field: ToneInputField,
+    formatted_val: String,
+    enabled: bool,
+    prev_edit: &Option<(ToneInputField, String, String)>,
+    next_edit: &mut Option<(ToneInputField, String, String)>,
+    commit_input: &mut Option<(ToneInputField, String, String)>,
+) {
+    let is_editing = enabled && prev_edit.as_ref().is_some_and(|(f, _, _)| *f == field);
+    let mut buf = if is_editing {
+        prev_edit
+            .as_ref()
+            .map(|(_, b, _)| b.clone())
+            .unwrap_or_else(|| formatted_val.clone())
+    } else {
+        formatted_val.clone()
+    };
+
+    let resp = ui
+        .scope(|ui| {
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(4);
+            visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
+            visuals.widgets.active.corner_radius = egui::CornerRadius::same(4);
+            visuals.widgets.inactive.bg_stroke =
+                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT);
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(
+                1.0,
+                if enabled {
+                    ui::theme::OUTLINE
+                } else {
+                    ui::theme::OUTLINE_VARIANT
+                },
+            );
+            visuals.selection.stroke = egui::Stroke::new(1.0, ui::theme::PRIMARY);
+            ui.add(
+                egui::TextEdit::singleline(&mut buf)
+                    .id_salt(("tone_num_input", field))
+                    .font(ui::theme::font_mono(11.5))
+                    .horizontal_align(egui::Align::Max)
+                    .vertical_align(egui::Align::Center)
+                    .desired_width(48.0)
+                    .min_size(egui::vec2(58.0, 20.0))
+                    .margin(egui::Margin::symmetric(5, 2))
+                    .background_color(ui::theme::SURFACE_LOWEST)
+                    .text_color(if enabled {
+                        ui::theme::ON_SURFACE
+                    } else {
+                        ui::theme::OUTLINE
+                    })
+                    .interactive(enabled)
+                    .frame(true),
+            )
+        })
+        .inner;
+
+    if enabled {
+        let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let initial = prev_edit
+            .as_ref()
+            .filter(|(f, _, _)| *f == field)
+            .map(|(_, _, init)| init.clone())
+            .unwrap_or_else(|| formatted_val.clone());
+
+        if resp.gained_focus() {
+            *next_edit = Some((field, buf, formatted_val));
+        } else if resp.has_focus() {
+            if escape_pressed {
+                resp.surrender_focus();
+                if next_edit.as_ref().is_some_and(|(f, _, _)| *f == field) {
+                    *next_edit = None;
+                }
+            } else if enter_pressed {
+                resp.surrender_focus();
+                *commit_input = Some((field, buf, initial));
+                if next_edit.as_ref().is_some_and(|(f, _, _)| *f == field) {
+                    *next_edit = None;
+                }
+            } else {
+                *next_edit = Some((field, buf, initial));
+            }
+        } else if resp.lost_focus() {
+            if next_edit.as_ref().is_some_and(|(f, _, _)| *f == field) {
+                *next_edit = None;
+            }
+            if !escape_pressed {
+                *commit_input = Some((field, buf, initial));
+            }
+        }
+    }
+}
+
 fn badge_from_metrics(metrics: &AnalysisMetrics, is_manual: bool) -> PhotoBadge {
     PhotoBadge {
-        analyzed: true,
-        af_ln_r: metrics.af_ln_r,
-        af_clipped_warn: metrics.af_clipped_warn,
-        low_snr: metrics.low_snr,
         bl_fix_applied: metrics.black_level_fix.as_ref().is_some_and(|b| b.applied),
         is_manual,
     }
@@ -8563,7 +8703,6 @@ fn draw_filmstrip_card(
     idx: usize,
     path: &Path,
     thumb: Option<&egui::TextureHandle>,
-    badge: Option<&PhotoBadge>,
     mark: TriageMark,
     is_sel: bool,
 ) -> egui::Response {
@@ -8618,10 +8757,9 @@ fn draw_filmstrip_card(
         TriageMark::Unmarked => {}
     }
 
-    // Bottom overlay: 10px mono filename (left) + dot & sharpness % (right)
+    // Bottom overlay: 10px mono filename across full card width
     let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("RAW");
-    let has_pct = badge.is_some_and(|b| b.analyzed && b.af_ln_r.is_some());
-    let short = truncate_label(filename, if has_pct { 9 } else { 14 });
+    let short = truncate_label(filename, 14);
     let text_y = rect.bottom() - 8.5;
     painter.text(
         egui::pos2(rect.left() + 6.0, text_y),
@@ -8634,24 +8772,6 @@ fn draw_filmstrip_card(
             ui::theme::ON_SURFACE
         },
     );
-
-    if let Some(b) = badge {
-        if b.analyzed {
-            if let Some(v) = b.af_ln_r {
-                let pct = focus::sharpness_percent_from_ln_r(v as f32);
-                let col = ui::theme::sharpness_tier_color(pct);
-                let pct_str = format!("{pct}%");
-                let galley = painter.layout_no_wrap(pct_str, ui::theme::font_mono(9.5), col);
-                let text_x = rect.right() - 5.0 - galley.size().x;
-                painter.circle_filled(egui::pos2(text_x - 5.0, text_y), 2.5, col);
-                painter.galley(
-                    egui::pos2(text_x, text_y - galley.size().y * 0.5),
-                    galley,
-                    col,
-                );
-            }
-        }
-    }
 
     let border = if is_sel {
         egui::Stroke::new(2.0, ui::theme::PRIMARY)
@@ -8759,7 +8879,7 @@ fn draw_grid_card(
         egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT_SUBTLE),
     );
 
-    // Top-left pills: Triage badge + BL status + MF / CLIP / LOW SNR
+    // Top-left pills: Triage badge + BL status + MF
     let mut px = img_box.left() + 8.0;
     let py = img_box.top() + 8.0;
     match mark {
@@ -8871,7 +8991,7 @@ fn draw_grid_card(
         .or_else(|| badge.map(|b| b.is_manual))
         .unwrap_or(false);
     if is_manual {
-        let r = draw_card_pill(
+        let _ = draw_card_pill(
             &painter,
             egui::pos2(px, py),
             egui::Align2::LEFT_TOP,
@@ -8883,82 +9003,6 @@ fn draw_grid_card(
             ui::theme::AMBER,
             1.0,
         );
-        px = r.right() + 5.0;
-    }
-    if let Some(b) = badge {
-        if b.analyzed {
-            if b.af_clipped_warn {
-                let r = draw_card_pill(
-                    &painter,
-                    egui::pos2(px, py),
-                    egui::Align2::LEFT_TOP,
-                    "CLIP",
-                    9.5,
-                    5.0,
-                    2.0,
-                    ui::theme::AMBER_DARK_BG,
-                    ui::theme::AMBER,
-                    1.0,
-                );
-                px = r.right() + 5.0;
-            }
-            if b.low_snr {
-                let _ = draw_card_pill(
-                    &painter,
-                    egui::pos2(px, py),
-                    egui::Align2::LEFT_TOP,
-                    "LOW SNR",
-                    9.5,
-                    5.0,
-                    2.0,
-                    ui::theme::AMBER_DARK_BG,
-                    ui::theme::AMBER,
-                    1.0,
-                );
-            }
-        }
-    }
-
-    // Top-right floating Sharpness Pill (Section C/D: dark scrim + 1px semantic border, no dot)
-    if let Some(b) = badge {
-        if b.analyzed {
-            if let Some(v) = b.af_ln_r {
-                let ln_r = v as f32;
-                let pct = focus::sharpness_percent_from_ln_r(ln_r);
-                let tier_col = ui::theme::sharpness_tier_color(pct);
-                let pill_text = if pct < 45 {
-                    format!("{pct}% OOF")
-                } else {
-                    format!("{pct}%")
-                };
-                let galley =
-                    painter.layout_no_wrap(pill_text, ui::theme::font_mono_medium(11.0), tier_col);
-                let pw = 8.0 + galley.size().x + 8.0;
-                let ph = 20.0;
-                let pr = egui::Rect::from_min_size(
-                    egui::pos2(img_box.right() - 8.0 - pw, img_box.top() + 8.0),
-                    egui::vec2(pw, ph),
-                );
-                painter.rect(
-                    pr,
-                    egui::CornerRadius::same(4),
-                    ui::theme::BADGE_SCRIM,
-                    egui::Stroke::new(1.0, tier_col.linear_multiply(0.55)),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(
-                    egui::pos2(pr.left() + 8.0, pr.center().y - galley.size().y * 0.5),
-                    galley,
-                    tier_col,
-                );
-                ui.interact(
-                    pr,
-                    ui.id().with(("grid_sharp_pill", idx)),
-                    egui::Sense::hover(),
-                )
-                .on_hover_text(format!("lnR = {ln_r:+.2}"));
-            }
-        }
     }
 
     // Bottom-right quick-triage buttons overlaid inside img_box (hover or selected)
@@ -9331,6 +9375,7 @@ struct ResidentPyramid {
     color_space: ColorSpace,
     exposure_ev: f32,
     tone: ToneAdjustments,
+    wb_temp_kelvin: Option<f32>,
     show_clip: bool,
     requested_color_mode: DevelopColorMode,
     dcp_override: Option<PathBuf>,
@@ -9514,6 +9559,7 @@ fn decode_and_send_embedded_jpeg(
         color_space: exif.color_space,
         exposure_ev: 0.0,
         tone: ToneAdjustments::default(),
+        wb_temp_kelvin: None,
         show_clip: false,
         requested_color_mode: DevelopColorMode::Linear,
         dcp_override: None,
@@ -9535,29 +9581,15 @@ fn decode_and_send_embedded_jpeg(
     true
 }
 
-fn cmd_job_id(cmd: &WorkerCmd) -> Option<u64> {
+fn cmd_job_id(cmd: &WorkerCmd) -> u64 {
     match cmd {
         WorkerCmd::LoadPhoto { job_id, .. }
         | WorkerCmd::ReDevelopRaw { job_id, .. }
         | WorkerCmd::LoadEmbeddedJpeg { job_id, .. }
         | WorkerCmd::RequestPyramidLevels { job_id, .. }
         | WorkerCmd::BuildExactScale { job_id, .. }
-        | WorkerCmd::PrefetchRaw { job_id, .. } => Some(*job_id),
-        WorkerCmd::AnalyzeFolderBatch { .. } => None,
+        | WorkerCmd::PrefetchRaw { job_id, .. } => *job_id,
     }
-}
-
-fn take_latest_batch(pending: &mut VecDeque<WorkerCmd>) -> Option<WorkerCmd> {
-    let mut latest: Option<WorkerCmd> = None;
-    let mut i = 0;
-    while i < pending.len() {
-        if matches!(pending[i], WorkerCmd::AnalyzeFolderBatch { .. }) {
-            latest = pending.remove(i);
-        } else {
-            i += 1;
-        }
-    }
-    latest
 }
 
 fn abort_pending_prefetches(
@@ -9586,19 +9618,16 @@ fn enqueue_worker_cmd(
 ) {
     match newer {
         WorkerCmd::LoadPhoto { .. } => {
-            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.clear();
             pending.push_back(newer);
-            if let Some(b) = batch {
-                pending.push_back(b);
-            }
         }
         WorkerCmd::ReDevelopRaw {
             job_id: new_id,
             ref path,
             exposure_ev: new_ev,
             tone: new_tone,
+            wb_temp_kelvin: new_wb_temp,
             dst_color_space: new_cs,
             show_clip: new_clip,
             color_mode: new_mode,
@@ -9606,7 +9635,6 @@ fn enqueue_worker_cmd(
             black_level_fix_enabled: new_bl_fix,
             eager_full_res: new_eager,
         } => {
-            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
                 matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
@@ -9615,6 +9643,7 @@ fn enqueue_worker_cmd(
                 display_source: cur_src,
                 exposure_ev: cur_ev,
                 tone: cur_tone,
+                wb_temp_kelvin: cur_wb_temp,
                 dst_color_space: cur_cs,
                 show_clip: cur_clip,
                 color_mode: cur_mode,
@@ -9627,28 +9656,22 @@ fn enqueue_worker_cmd(
                 *cur_src = DisplaySource::GpuRaw;
                 *cur_ev = new_ev;
                 *cur_tone = new_tone;
+                *cur_wb_temp = new_wb_temp;
                 *cur_cs = new_cs;
                 *cur_clip = new_clip;
                 *cur_mode = new_mode;
                 *cur_choices = dcp_choices.clone();
                 *cur_bl_fix = new_bl_fix;
                 *cur_eager = new_eager;
-                if let Some(b) = batch {
-                    pending.push_back(b);
-                }
                 return;
             }
             pending.push_back(newer);
-            if let Some(b) = batch {
-                pending.push_back(b);
-            }
         }
         WorkerCmd::LoadEmbeddedJpeg {
             job_id: new_id,
             ref path,
             eager_full_res: new_eager,
         } => {
-            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
                 matches!(c, WorkerCmd::LoadPhoto { job_id, path: p, .. } if *job_id == new_id && p == path)
@@ -9661,26 +9684,16 @@ fn enqueue_worker_cmd(
             {
                 *cur_src = DisplaySource::EmbeddedJpeg;
                 *cur_eager = new_eager;
-                if let Some(b) = batch {
-                    pending.push_back(b);
-                }
                 return;
             }
             pending.push_back(newer);
-            if let Some(b) = batch {
-                pending.push_back(b);
-            }
         }
         WorkerCmd::BuildExactScale { job_id: new_id, .. } => {
-            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
             pending.retain(|c| {
-                cmd_job_id(c) == Some(new_id) && !matches!(c, WorkerCmd::BuildExactScale { .. })
+                cmd_job_id(c) == new_id && !matches!(c, WorkerCmd::BuildExactScale { .. })
             });
             pending.push_back(newer);
-            if let Some(b) = batch {
-                pending.push_back(b);
-            }
         }
         WorkerCmd::RequestPyramidLevels {
             job_id: new_id,
@@ -9689,15 +9702,15 @@ fn enqueue_worker_cmd(
             min_level: new_min,
             exposure_ev: new_ev,
             tone: new_tone,
+            wb_temp_kelvin: new_wb_temp,
             dst_color_space: new_cs,
             show_clip: new_clip,
             color_mode: new_mode,
             ref dcp_choices,
             black_level_fix_enabled: new_bl_fix,
         } => {
-            let batch = take_latest_batch(pending);
             abort_pending_prefetches(pending, evt_tx, egui_ctx);
-            pending.retain(|c| cmd_job_id(c) == Some(new_id));
+            pending.retain(|c| cmd_job_id(c) == new_id);
             let mut merged = false;
             for c in pending.iter_mut() {
                 if let WorkerCmd::RequestPyramidLevels {
@@ -9707,6 +9720,7 @@ fn enqueue_worker_cmd(
                     min_level,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -9718,6 +9732,7 @@ fn enqueue_worker_cmd(
                         *min_level = (*min_level).min(new_min);
                         *exposure_ev = new_ev;
                         *tone = new_tone;
+                        *wb_temp_kelvin = new_wb_temp;
                         *dst_color_space = new_cs;
                         *show_clip = new_clip;
                         *color_mode = new_mode;
@@ -9731,51 +9746,40 @@ fn enqueue_worker_cmd(
             if !merged {
                 pending.push_back(newer);
             }
-            if let Some(b) = batch {
-                pending.push_back(b);
-            }
         }
         WorkerCmd::PrefetchRaw {
             job_id,
             path,
             exposure_ev,
             tone,
+            wb_temp_kelvin,
             dst_color_space,
             show_clip,
             color_mode,
             dcp_choices,
             black_level_fix_enabled,
         } => {
-            if pending.iter().any(|c| {
-                !matches!(
-                    c,
-                    WorkerCmd::PrefetchRaw { .. } | WorkerCmd::AnalyzeFolderBatch { .. }
-                )
-            }) {
+            if pending
+                .iter()
+                .any(|c| !matches!(c, WorkerCmd::PrefetchRaw { .. }))
+            {
                 let _ = evt_tx.send(WorkerEvent::PrefetchAborted { job_id, path });
                 egui_ctx.request_repaint();
             } else {
-                let batch = take_latest_batch(pending);
                 abort_pending_prefetches(pending, evt_tx, egui_ctx);
                 pending.push_back(WorkerCmd::PrefetchRaw {
                     job_id,
                     path,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     dst_color_space,
                     show_clip,
                     color_mode,
                     dcp_choices,
                     black_level_fix_enabled,
                 });
-                if let Some(b) = batch {
-                    pending.push_back(b);
-                }
             }
-        }
-        WorkerCmd::AnalyzeFolderBatch { .. } => {
-            let _ = take_latest_batch(pending);
-            pending.push_back(newer);
         }
     }
 }
@@ -9792,20 +9796,19 @@ fn should_abort_prefetch(
         enqueue_worker_cmd(pending, newer, evt_tx, egui_ctx);
     }
     latest_job_id.load(Ordering::Relaxed) != baseline_job_id
-        || pending.iter().any(|c| {
-            !matches!(
-                c,
-                WorkerCmd::PrefetchRaw { .. } | WorkerCmd::AnalyzeFolderBatch { .. }
-            )
-        })
+        || pending
+            .iter()
+            .any(|c| !matches!(c, WorkerCmd::PrefetchRaw { .. }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resident_pyramid_matches_request(
     rp: &ResidentPyramid,
     path: &Path,
     display_source: DisplaySource,
     exposure_ev_bits: u32,
     tone: ToneAdjustments,
+    wb_temp_kelvin_bits: Option<u32>,
     color_space: ColorSpace,
     show_clip: bool,
     color_mode: DevelopColorMode,
@@ -9820,6 +9823,7 @@ fn resident_pyramid_matches_request(
         DisplaySource::GpuRaw => {
             rp.exposure_ev.to_bits() == exposure_ev_bits
                 && tone_bits(rp.tone) == tone_bits(tone)
+                && opt_f32_bits(rp.wb_temp_kelvin) == wb_temp_kelvin_bits
                 && rp.color_space == color_space
                 && rp.show_clip == show_clip
                 && rp.requested_color_mode == color_mode
@@ -9846,7 +9850,7 @@ fn worker_loop(
     let mut gpu_engine = FocusGpuEngine::new().ok();
     let mut cube_cache: HashMap<PathBuf, CubeLut> = HashMap::new();
     let mut dcp_cache: HashMap<PathBuf, DcpProfile> = HashMap::new();
-    let mut resident_photo: Option<(PathBuf, NikonExifSummary, bool)> = None;
+    let mut resident_photo: Option<(PathBuf, NikonExifSummary, bool, Option<f32>)> = None;
     let mut resident_pyramid: Option<ResidentPyramid> = None;
 
     while let Ok(first_cmd) = req_rx.recv() {
@@ -9864,6 +9868,7 @@ fn worker_loop(
                     display_source,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -9956,6 +9961,7 @@ fn worker_loop(
                                         path.clone(),
                                         exif.clone(),
                                         black_level_fix_enabled,
+                                        metrics.as_shot_kelvin,
                                     ));
                                 } else {
                                     resident_photo = None;
@@ -9968,6 +9974,7 @@ fn worker_loop(
                                         if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                                             exposure_ev,
                                             tone,
+                                            wb_temp_kelvin,
                                             dst_color_space,
                                             show_clip,
                                             color_mode,
@@ -9993,6 +10000,7 @@ fn worker_loop(
                                                     color_space: dst_color_space,
                                                     exposure_ev,
                                                     tone,
+                                                    wb_temp_kelvin,
                                                     show_clip,
                                                     requested_color_mode: color_mode,
                                                     dcp_override: resolved_dcp.dcp_override.clone(),
@@ -10008,6 +10016,7 @@ fn worker_loop(
                                                         develop_ms: dev_out.develop_ms,
                                                         exposure_ev,
                                                         tone,
+                                                        wb_temp_kelvin,
                                                         color_space: dst_color_space,
                                                         show_clip,
                                                         requested_color_mode: color_mode,
@@ -10141,8 +10150,12 @@ fn worker_loop(
                         Ok(metrics) => {
                             let used_gpu = metrics.used_gpu;
                             if used_gpu {
-                                resident_photo =
-                                    Some((path.clone(), exif.clone(), black_level_fix_enabled));
+                                resident_photo = Some((
+                                    path.clone(),
+                                    exif.clone(),
+                                    black_level_fix_enabled,
+                                    metrics.as_shot_kelvin,
+                                ));
                             } else {
                                 resident_photo = None;
                             }
@@ -10223,6 +10236,7 @@ fn worker_loop(
                     path,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -10237,21 +10251,25 @@ fn worker_loop(
                         continue;
                     };
 
-                    let resident_exif = match resident_photo {
-                        Some((ref p, ref ex, bl_fix))
+                    let resident_meta = match resident_photo {
+                        Some((ref p, ref ex, bl_fix, as_shot_k))
                             if p == &path && bl_fix == black_level_fix_enabled =>
                         {
-                            Some(ex.clone())
+                            Some((ex.clone(), as_shot_k))
                         }
                         _ => match upload_path_to_gpu_for_develop(
                             &path,
                             engine,
                             black_level_fix_enabled,
                         ) {
-                            Ok(ex) => {
-                                resident_photo =
-                                    Some((path.clone(), ex.clone(), black_level_fix_enabled));
-                                Some(ex)
+                            Ok((ex, as_shot_k)) => {
+                                resident_photo = Some((
+                                    path.clone(),
+                                    ex.clone(),
+                                    black_level_fix_enabled,
+                                    as_shot_k,
+                                ));
+                                Some((ex, as_shot_k))
                             }
                             Err(_) => {
                                 resident_photo = None;
@@ -10260,7 +10278,7 @@ fn worker_loop(
                         },
                     };
 
-                    let Some(exif) = resident_exif else {
+                    let Some((exif, as_shot_kelvin)) = resident_meta else {
                         continue;
                     };
 
@@ -10279,6 +10297,7 @@ fn worker_loop(
                     if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                         exposure_ev,
                         tone,
+                        wb_temp_kelvin,
                         dst_color_space,
                         show_clip,
                         color_mode,
@@ -10298,6 +10317,7 @@ fn worker_loop(
                                 color_space: dst_color_space,
                                 exposure_ev,
                                 tone,
+                                wb_temp_kelvin,
                                 show_clip,
                                 requested_color_mode: color_mode,
                                 dcp_override: resolved_dcp.dcp_override.clone(),
@@ -10311,6 +10331,8 @@ fn worker_loop(
                                 develop_ms: dev_out.develop_ms,
                                 exposure_ev,
                                 tone,
+                                wb_temp_kelvin,
+                                as_shot_kelvin,
                                 color_space: dst_color_space,
                                 show_clip,
                                 requested_color_mode: color_mode,
@@ -10332,6 +10354,7 @@ fn worker_loop(
                     min_level,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -10354,6 +10377,7 @@ fn worker_loop(
                             display_source,
                             exposure_ev.to_bits(),
                             tone,
+                            opt_f32_bits(wb_temp_kelvin),
                             dst_color_space,
                             show_clip,
                             color_mode,
@@ -10375,6 +10399,7 @@ fn worker_loop(
                                         exif,
                                         exposure_ev: 0.0,
                                         tone: ToneAdjustments::default(),
+                                        wb_temp_kelvin: None,
                                         show_clip: false,
                                         requested_color_mode: DevelopColorMode::Linear,
                                         dcp_override: None,
@@ -10386,7 +10411,7 @@ fn worker_loop(
                             DisplaySource::GpuRaw => {
                                 if let Some(ref mut engine) = gpu_engine {
                                     let resident_exif = match resident_photo {
-                                        Some((ref p, ref ex, bl_fix))
+                                        Some((ref p, ref ex, bl_fix, _))
                                             if p == &path && bl_fix == black_level_fix_enabled =>
                                         {
                                             Some(ex.clone())
@@ -10396,11 +10421,12 @@ fn worker_loop(
                                             engine,
                                             black_level_fix_enabled,
                                         ) {
-                                            Ok(ex) => {
+                                            Ok((ex, as_shot_k)) => {
                                                 resident_photo = Some((
                                                     path.clone(),
                                                     ex.clone(),
                                                     black_level_fix_enabled,
+                                                    as_shot_k,
                                                 ));
                                                 Some(ex)
                                             }
@@ -10421,6 +10447,7 @@ fn worker_loop(
                                         if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                                             exposure_ev,
                                             tone,
+                                            wb_temp_kelvin,
                                             dst_color_space,
                                             show_clip,
                                             color_mode,
@@ -10436,6 +10463,7 @@ fn worker_loop(
                                                 color_space: dst_color_space,
                                                 exposure_ev,
                                                 tone,
+                                                wb_temp_kelvin,
                                                 show_clip,
                                                 requested_color_mode: color_mode,
                                                 dcp_override: resolved_dcp.dcp_override,
@@ -10464,6 +10492,7 @@ fn worker_loop(
                             display_source,
                             exposure_ev.to_bits(),
                             tone,
+                            opt_f32_bits(wb_temp_kelvin),
                             dst_color_space,
                             show_clip,
                             color_mode,
@@ -10490,6 +10519,7 @@ fn worker_loop(
                                         color_space: rp.color_space,
                                         exposure_ev: rp.exposure_ev,
                                         tone: rp.tone,
+                                        wb_temp_kelvin: rp.wb_temp_kelvin,
                                         show_clip: rp.show_clip,
                                         requested_color_mode: rp.requested_color_mode,
                                         dcp_override: rp.dcp_override.clone(),
@@ -10518,6 +10548,7 @@ fn worker_loop(
                             key.display_source,
                             key.exposure_ev_bits,
                             tone_from_bits(key.tone_bits),
+                            key.wb_temp_kelvin_bits,
                             key.color_space,
                             key.show_clip,
                             key.color_mode,
@@ -10539,6 +10570,7 @@ fn worker_loop(
                                         exif,
                                         exposure_ev: 0.0,
                                         tone: ToneAdjustments::default(),
+                                        wb_temp_kelvin: None,
                                         show_clip: false,
                                         requested_color_mode: DevelopColorMode::Linear,
                                         dcp_override: None,
@@ -10551,7 +10583,7 @@ fn worker_loop(
                                 if let Some(ref mut engine) = gpu_engine {
                                     let bl_fix = key.black_level_fix_enabled;
                                     let resident_exif = match resident_photo {
-                                        Some((ref p, ref ex, bf))
+                                        Some((ref p, ref ex, bf, _))
                                             if p == &key.path && bf == bl_fix =>
                                         {
                                             Some(ex.clone())
@@ -10561,9 +10593,13 @@ fn worker_loop(
                                             engine,
                                             bl_fix,
                                         ) {
-                                            Ok(ex) => {
-                                                resident_photo =
-                                                    Some((key.path.clone(), ex.clone(), bl_fix));
+                                            Ok((ex, as_shot_k)) => {
+                                                resident_photo = Some((
+                                                    key.path.clone(),
+                                                    ex.clone(),
+                                                    bl_fix,
+                                                    as_shot_k,
+                                                ));
                                                 Some(ex)
                                             }
                                             Err(_) => None,
@@ -10581,9 +10617,12 @@ fn worker_loop(
                                         engine.set_cube_lut(active_cube);
                                         engine.set_dcp_profile(resolved_dcp.profile);
                                         let ev = f32::from_bits(key.exposure_ev_bits);
+                                        let wb_temp_kelvin =
+                                            key.wb_temp_kelvin_bits.map(f32::from_bits);
                                         if let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                                             ev,
                                             tone_from_bits(key.tone_bits),
+                                            wb_temp_kelvin,
                                             key.color_space,
                                             key.show_clip,
                                             key.color_mode,
@@ -10599,6 +10638,7 @@ fn worker_loop(
                                                 color_space: key.color_space,
                                                 exposure_ev: ev,
                                                 tone: tone_from_bits(key.tone_bits),
+                                                wb_temp_kelvin,
                                                 show_clip: key.show_clip,
                                                 requested_color_mode: key.color_mode,
                                                 dcp_override: resolved_dcp.dcp_override,
@@ -10622,6 +10662,7 @@ fn worker_loop(
                             key.display_source,
                             key.exposure_ev_bits,
                             tone_from_bits(key.tone_bits),
+                            key.wb_temp_kelvin_bits,
                             key.color_space,
                             key.show_clip,
                             key.color_mode,
@@ -10664,6 +10705,7 @@ fn worker_loop(
                     path,
                     exposure_ev,
                     tone,
+                    wb_temp_kelvin,
                     dst_color_space,
                     show_clip,
                     color_mode,
@@ -10761,8 +10803,12 @@ fn worker_loop(
                     };
 
                     if metrics.used_gpu {
-                        resident_photo =
-                            Some((path.clone(), exif.clone(), black_level_fix_enabled));
+                        resident_photo = Some((
+                            path.clone(),
+                            exif.clone(),
+                            black_level_fix_enabled,
+                            metrics.as_shot_kelvin,
+                        ));
                     } else {
                         resident_photo = None;
                         let _ = evt_tx.send(WorkerEvent::PrefetchFailed { job_id, path });
@@ -10791,6 +10837,7 @@ fn worker_loop(
                     let Ok(dev_out) = engine.develop_resident_raw_with_tone(
                         exposure_ev,
                         tone,
+                        wb_temp_kelvin,
                         dst_color_space,
                         show_clip,
                         color_mode,
@@ -10828,6 +10875,7 @@ fn worker_loop(
                         develop_ms: dev_out.develop_ms,
                         exposure_ev,
                         tone,
+                        wb_temp_kelvin,
                         color_space: dst_color_space,
                         show_clip,
                         requested_color_mode: color_mode,
@@ -10844,108 +10892,6 @@ fn worker_loop(
                         analysis: metrics,
                     })));
                     egui_ctx.request_repaint();
-                }
-                WorkerCmd::AnalyzeFolderBatch {
-                    gen,
-                    paths,
-                    black_level_fix_enabled,
-                    cancel,
-                } => {
-                    let mut finished_or_canceled = true;
-                    for idx in 0..paths.len() {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        while let Ok(newer) = req_rx.try_recv() {
-                            enqueue_worker_cmd(&mut pending, newer, &evt_tx, &egui_ctx);
-                        }
-                        if pending.iter().any(|c| {
-                            matches!(c, WorkerCmd::AnalyzeFolderBatch { gen: g, .. } if *g != gen)
-                        }) {
-                            break;
-                        }
-                        if pending.iter().any(|c| {
-                            !matches!(
-                                c,
-                                WorkerCmd::PrefetchRaw { .. } | WorkerCmd::AnalyzeFolderBatch { .. }
-                            )
-                        }) {
-                            let remaining = paths[idx..].to_vec();
-                            pending.push_back(WorkerCmd::AnalyzeFolderBatch {
-                                gen,
-                                paths: remaining,
-                                black_level_fix_enabled,
-                                cancel: Arc::clone(&cancel),
-                            });
-                            finished_or_canceled = false;
-                            break;
-                        }
-
-                        let path = &paths[idx];
-                        let mut analyzed_result: Option<(PhotoBadge, NikonExifSummary)> = None;
-                        let mut parsed_exif: Option<NikonExifSummary> = None;
-
-                        if let Ok(bytes) = fs::read(path) {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            if let Ok(exif) = meta::parse_nikon_metadata(&bytes) {
-                                parsed_exif = Some(exif.clone());
-                                if let Ok(ref ref_stats) = ref_stats_res {
-                                    if let Ok(decoded) =
-                                        decode_raw_for_analysis(&bytes, black_level_fix_enabled)
-                                    {
-                                        if cancel.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        if let Ok(metrics) = analyze_decoded_raw(
-                                            decoded,
-                                            &exif,
-                                            ref_stats,
-                                            &focus_params,
-                                            gpu_engine.as_mut(),
-                                            black_level_fix_enabled,
-                                        ) {
-                                            if metrics.used_gpu {
-                                                resident_photo = Some((
-                                                    path.clone(),
-                                                    exif.clone(),
-                                                    black_level_fix_enabled,
-                                                ));
-                                            } else {
-                                                resident_photo = None;
-                                            }
-                                            let is_manual = exif.focus_mode == FocusMode::Manual;
-                                            let badge = badge_from_metrics(&metrics, is_manual);
-                                            analyzed_result = Some((badge, exif));
-                                        } else {
-                                            resident_photo = None;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let (badge, exif) = match analyzed_result {
-                            Some((b, e)) => (Some(b), Some(e)),
-                            None => (None, parsed_exif),
-                        };
-                        let _ = evt_tx.send(WorkerEvent::BatchAnalysisProgress {
-                            gen,
-                            path: path.clone(),
-                            badge,
-                            exif,
-                        });
-                        egui_ctx.request_repaint();
-                    }
-
-                    if finished_or_canceled {
-                        let _ = evt_tx.send(WorkerEvent::BatchAnalysisFinished { gen });
-                        egui_ctx.request_repaint();
-                    }
                 }
             }
         }
@@ -11201,11 +11147,46 @@ fn build_color_image_from_rgba(
     }
 }
 
+fn flat_matrix_to_3x3(flat: &[f32]) -> Option<[[f32; 3]; 3]> {
+    if flat.len() < 9 || !flat[..9].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some([
+        [flat[0], flat[1], flat[2]],
+        [flat[3], flat[4], flat[5]],
+        [flat[6], flat[7], flat[8]],
+    ])
+}
+
+fn extract_xyz_to_cam(raw: &rawler::RawImage) -> [[f32; 3]; 3] {
+    use rawler::imgop::xyz::Illuminant;
+    if let Some((_, mat)) = raw.color_matrix_find_first([
+        Illuminant::D65,
+        Illuminant::D55,
+        Illuminant::D50,
+        Illuminant::Daylight,
+        Illuminant::FineWeather,
+        Illuminant::A,
+    ]) {
+        if let Some(m) = flat_matrix_to_3x3(&mat) {
+            return m;
+        }
+    }
+    if let Some(m) = raw
+        .color_matrix
+        .values()
+        .find_map(|mat| flat_matrix_to_3x3(mat))
+    {
+        return m;
+    }
+    [raw.xyz_to_cam[0], raw.xyz_to_cam[1], raw.xyz_to_cam[2]]
+}
+
 fn upload_path_to_gpu_for_develop(
     path: &Path,
     engine: &mut FocusGpuEngine,
     black_level_fix_enabled: bool,
-) -> Result<NikonExifSummary, String> {
+) -> Result<(NikonExifSummary, Option<f32>), String> {
     let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
     let exif = meta::parse_nikon_metadata(&bytes)?;
     let rawfile = RawSource::new_from_slice(&bytes);
@@ -11215,6 +11196,7 @@ fn upload_path_to_gpu_for_develop(
         .raw_image(&rawfile, &RawDecodeParams::default(), false)
         .map_err(|e| format!("RAW decode failed: {e}"))?;
     let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
+    let xyz_to_cam = extract_xyz_to_cam(&raw);
     let wb_coeffs = raw.wb_coeffs;
     let width = raw.width;
     let height = raw.height;
@@ -11258,8 +11240,10 @@ fn upload_path_to_gpu_for_develop(
         white_f32[2] as f64,
         white_f32[3] as f64,
     ];
+    let as_shot_kelvin = wb::as_shot_kelvin(wb_coeffs, xyz_to_cam);
     let dev_params = RawDevelopParams {
         cam_to_xyz_norm,
+        xyz_to_cam,
         wb_coeffs,
         black_bayer: black,
         white_bayer: white,
@@ -11267,7 +11251,7 @@ fn upload_path_to_gpu_for_develop(
         layout,
     };
     engine.upload_raw_for_develop(&data, width, height, dev_params)?;
-    Ok(exif)
+    Ok((exif, as_shot_kelvin))
 }
 
 fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
@@ -11335,6 +11319,7 @@ fn decode_raw_for_analysis(
         .map_err(|e| format!("RAW decode failed: {e}"))?;
 
     let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
+    let xyz_to_cam = extract_xyz_to_cam(&raw);
     let wb_coeffs = raw.wb_coeffs;
     let width = raw.width;
     let height = raw.height;
@@ -11389,6 +11374,7 @@ fn decode_raw_for_analysis(
     ];
     let dev_params = RawDevelopParams {
         cam_to_xyz_norm,
+        xyz_to_cam,
         wb_coeffs,
         black_bayer: black,
         white_bayer: white,
@@ -11427,6 +11413,7 @@ fn analyze_decoded_raw(
     let black = dev_params.black_bayer;
     let white = dev_params.white_bayer;
     let layout = dev_params.layout;
+    let as_shot_kelvin = wb::as_shot_kelvin(dev_params.wb_coeffs, dev_params.xyz_to_cam);
     let crop_rect = crop_area.unwrap_or((0, 0, width, height));
 
     // Never pass an AF box when FocusMode::Manual
@@ -11571,6 +11558,7 @@ fn analyze_decoded_raw(
         black_level_fix_enabled,
         black_level_fix,
         black_level_fix_ms,
+        as_shot_kelvin,
         crop_rect,
         cells,
     })
@@ -12117,5 +12105,107 @@ mod tests {
             format_optics_dof_tooltip(&macro_opt, true).expect("macro est dof tooltip");
         assert!(macro_dof_est_tip.contains("Flat-port UW (n=1.333)"));
         assert!(macro_dof_est_tip.contains("uncertainty"));
+    }
+
+    #[test]
+    fn parse_tone_input_handles_units_clamping_and_invalid_strings() {
+        // Temp (Kelvin)
+        assert_eq!(parse_tone_input(ToneInputField::Temp, "5600"), Some(5600.0));
+        assert_eq!(parse_tone_input(ToneInputField::Temp, "5600K"), Some(5600.0));
+        assert_eq!(parse_tone_input(ToneInputField::Temp, " 5600 k "), Some(5600.0));
+        assert_eq!(parse_tone_input(ToneInputField::Temp, "5500.6"), Some(5501.0));
+        assert_eq!(parse_tone_input(ToneInputField::Temp, "500"), Some(wb::WB_TEMP_MIN_K));
+        assert_eq!(parse_tone_input(ToneInputField::Temp, "99999K"), Some(wb::WB_TEMP_MAX_K));
+
+        // Exposure (EV)
+        assert_eq!(parse_tone_input(ToneInputField::Exposure, "+0.35"), Some(0.35));
+        assert_eq!(parse_tone_input(ToneInputField::Exposure, "-1.25 EV"), Some(-1.25));
+        assert_eq!(parse_tone_input(ToneInputField::Exposure, "0.333ev"), Some(0.33));
+        assert_eq!(parse_tone_input(ToneInputField::Exposure, "-0.00"), Some(0.0));
+        assert_eq!(parse_tone_input(ToneInputField::Exposure, "9.0"), Some(5.0));
+        assert_eq!(parse_tone_input(ToneInputField::Exposure, "-9.0"), Some(-5.0));
+
+        // Tone -100..=100 sliders
+        for field in [
+            ToneInputField::Contrast,
+            ToneInputField::Highlights,
+            ToneInputField::Shadows,
+            ToneInputField::Whites,
+            ToneInputField::Blacks,
+        ] {
+            assert_eq!(parse_tone_input(field, "-42"), Some(-42.0));
+            assert_eq!(parse_tone_input(field, "150"), Some(100.0));
+            assert_eq!(parse_tone_input(field, "-150"), Some(-100.0));
+            assert_eq!(parse_tone_input(field, "-0"), Some(0.0));
+        }
+
+        // Invalid strings (including multi-byte UTF-8)
+        for bad in ["", "   ", "K", "EV", "abc", "NaN", "inf", "-inf", "5000\u{2103}"] {
+            assert_eq!(parse_tone_input(ToneInputField::Temp, bad), None, "bad={bad}");
+            assert_eq!(parse_tone_input(ToneInputField::Exposure, bad), None, "bad={bad}");
+            assert_eq!(parse_tone_input(ToneInputField::Contrast, bad), None, "bad={bad}");
+        }
+    }
+
+    #[test]
+    fn exact_scale_key_distinguishes_wb_temp_kelvin() {
+        let base = ExactScaleKey {
+            path: PathBuf::from("DSC_0001.NEF"),
+            display_source: DisplaySource::GpuRaw,
+            target_w: 1920,
+            target_h: 1280,
+            color_space: ColorSpace::Srgb,
+            exposure_ev_bits: 0.0f32.to_bits(),
+            tone_bits: tone_bits(ToneAdjustments::default()),
+            wb_temp_kelvin_bits: None,
+            show_clip: false,
+            color_mode: DevelopColorMode::Auto,
+            dcp_override: None,
+            black_level_fix_enabled: true,
+        };
+        let k5500 = ExactScaleKey {
+            wb_temp_kelvin_bits: opt_f32_bits(Some(5500.0)),
+            ..base.clone()
+        };
+        let k6500 = ExactScaleKey {
+            wb_temp_kelvin_bits: opt_f32_bits(Some(6500.0)),
+            ..base.clone()
+        };
+        assert_ne!(base, k5500);
+        assert_ne!(k5500, k6500);
+    }
+
+    #[test]
+    fn flat_matrix_to_3x3_reshapes_and_rejects_invalid() {
+        let flat = [
+            0.8691f32, -0.2738, -0.0725, -0.4535, 1.2421, 0.2367, -0.0882, 0.1725, 0.6540,
+        ];
+        assert_eq!(
+            flat_matrix_to_3x3(&flat),
+            Some([
+                [0.8691, -0.2738, -0.0725],
+                [-0.4535, 1.2421, 0.2367],
+                [-0.0882, 0.1725, 0.6540],
+            ])
+        );
+
+        // 4-channel (12-element) matrix takes first 9 row-major entries cleanly
+        let flat12 = [
+            1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ];
+        assert_eq!(
+            flat_matrix_to_3x3(&flat12),
+            Some([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
+        );
+
+        // Reject short slices and non-finite entries
+        assert_eq!(flat_matrix_to_3x3(&flat[..8]), None);
+        assert_eq!(flat_matrix_to_3x3(&[]), None);
+        let mut with_nan = flat;
+        with_nan[4] = f32::NAN;
+        assert_eq!(flat_matrix_to_3x3(&with_nan), None);
+        let mut with_inf = flat;
+        with_inf[8] = f32::INFINITY;
+        assert_eq!(flat_matrix_to_3x3(&with_inf), None);
     }
 }
