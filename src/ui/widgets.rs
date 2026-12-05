@@ -8,8 +8,32 @@ use egui::{
 use super::icons::{Icon, paint_icon};
 use super::theme::{self, font_inter_medium, font_inter_semibold, font_mono};
 
-/// Recessed `#0c0e11` segmented pill container with `#282a2d` active segment
-/// and `#4edea3` text.
+/// Exact pixel width of a [`studio_segmented_control`] for layout centering.
+pub fn studio_segmented_control_width<T: Copy + PartialEq>(
+    ui: &Ui,
+    items: &[(T, Option<Icon>, &str)],
+) -> f32 {
+    if items.is_empty() {
+        return 0.0;
+    }
+    let inner_w: f32 = items
+        .iter()
+        .map(|&(_, icon, label)| {
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(label.to_owned(), font_inter_semibold(12.0), theme::ON_SURFACE)
+                .size()
+                .x;
+            let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
+            10.0 + icon_w + text_w + 10.0
+        })
+        .sum();
+    let gaps = 2.0 * (items.len().saturating_sub(1) as f32);
+    2.0 + inner_w + gaps + 2.0
+}
+
+/// Recessed `#0c0e11` segmented pill container (`28px` exact outer height) with
+/// `#282a2d` active segment and `#4edea3` text.
 pub fn studio_segmented_control<T: Copy + PartialEq>(
     ui: &mut Ui,
     current: &mut T,
@@ -17,84 +41,96 @@ pub fn studio_segmented_control<T: Copy + PartialEq>(
     enabled: bool,
 ) -> bool {
     let mut changed = false;
-    let frame = egui::Frame::new()
-        .fill(theme::SURFACE_LOWEST)
-        .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(egui::Margin::same(2));
+    let total_w = studio_segmented_control_width(ui, items);
+    let (outer_rect, _) = ui.allocate_exact_size(vec2(total_w, 28.0), Sense::hover());
 
-    frame.show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            for &(val, icon, label) in items {
-                let active = *current == val;
-                let text_galley = ui.painter().layout_no_wrap(
-                    label.to_owned(),
-                    if active {
-                        font_inter_semibold(12.0)
-                    } else {
-                        font_inter_medium(12.0)
-                    },
-                    if !enabled {
-                        theme::OUTLINE
-                    } else if active {
-                        theme::PRIMARY
-                    } else {
-                        theme::ON_SURFACE_VARIANT
-                    },
-                );
-                let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
-                let w = 10.0 + icon_w + text_galley.size().x + 10.0;
-                let h = 24.0;
-                let sense = if enabled {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                };
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
-                resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, label)
-                });
-                let hovered = enabled && resp.hovered();
+    ui.painter().rect(
+        outer_rect,
+        CornerRadius::same(7),
+        theme::SURFACE_LOWEST,
+        Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        StrokeKind::Inside,
+    );
 
-                if active {
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(5), theme::SURFACE_HIGH);
-                } else if hovered {
-                    ui.painter().rect_filled(
-                        rect,
-                        CornerRadius::same(5),
-                        Color32::from_rgba_unmultiplied(40, 42, 45, 140),
-                    );
-                }
+    let mut cur_x = outer_rect.left() + 2.0;
+    let seg_top = outer_rect.top() + 2.0;
+    let seg_h = 24.0;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
 
-                let mut x = rect.left() + 10.0;
-                let fg = if !enabled {
-                    theme::OUTLINE
-                } else if active {
-                    theme::PRIMARY
-                } else if hovered {
-                    theme::ON_SURFACE
-                } else {
-                    theme::ON_SURFACE_VARIANT
-                };
-
-                if let Some(ic) = icon {
-                    let ir = Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
-                    paint_icon(ui.painter(), ir, ic, fg);
-                    x += icon_w;
-                }
-
-                let text_pos = pos2(x, rect.center().y - text_galley.size().y * 0.5);
-                ui.painter().galley(text_pos, text_galley, fg);
-
-                if enabled && resp.clicked() && !active {
-                    *current = val;
-                    changed = true;
-                }
-            }
+    for (idx, &(val, icon, label)) in items.iter().enumerate() {
+        let active = *current == val;
+        let measured_w = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font_inter_semibold(12.0), theme::ON_SURFACE)
+            .size()
+            .x;
+        let text_galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            if active {
+                font_inter_semibold(12.0)
+            } else {
+                font_inter_medium(12.0)
+            },
+            if !enabled {
+                theme::OUTLINE
+            } else if active {
+                theme::PRIMARY
+            } else {
+                theme::ON_SURFACE_VARIANT
+            },
+        );
+        let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
+        let w = 10.0 + icon_w + measured_w + 10.0;
+        let rect = Rect::from_min_size(pos2(cur_x, seg_top), vec2(w, seg_h));
+        let resp = ui.interact(rect, ui.id().with(("seg_item", idx, label)), sense);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, label)
         });
-    });
+        let hovered = enabled && resp.hovered();
+
+        if active {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), theme::SURFACE_HIGH);
+        } else if hovered {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(5),
+                Color32::from_rgba_unmultiplied(40, 42, 45, 140),
+            );
+        }
+
+        let content_w = icon_w + text_galley.size().x;
+        let mut x = rect.center().x - content_w * 0.5;
+        let fg = if !enabled {
+            theme::OUTLINE
+        } else if active {
+            theme::PRIMARY
+        } else if hovered {
+            theme::ON_SURFACE
+        } else {
+            theme::ON_SURFACE_VARIANT
+        };
+
+        if let Some(ic) = icon {
+            let ir = Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
+            paint_icon(ui.painter(), ir, ic, fg);
+            x += icon_w;
+        }
+
+        let text_pos = pos2(x, rect.center().y - text_galley.size().y * 0.5);
+        ui.painter().galley(text_pos, text_galley, fg);
+
+        if enabled && resp.clicked() && !active {
+            *current = val;
+            changed = true;
+        }
+
+        cur_x += w + 2.0;
+    }
 
     changed
 }

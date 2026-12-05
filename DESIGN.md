@@ -186,10 +186,10 @@ spacing:
 Desktop-first (`min 1280×720`, scales to 4K/5K). Three-band vertical shell:
 
 ### 4.1 TopNavBar (`h: 44px`, `bg: #1e2023`, `border-b: 1px #3c4a42`)
-Single non-wrapping horizontal bar divided into three zones (`px: 16px`):
+Single non-wrapping horizontal bar divided into three zones (`px: 16px`), with all interactive controls (buttons, segmented pill, toggles, and combo boxes) unified to exact `28px` outer height and vertically centered (`y: 8px..36px`):
 1. **Left:** Brand `rawpicker` (`16px` semibold) + divider + standalone `Open` button (`folder_open` icon + `Open`; solid `#10b981` CTA when no folder is loaded, `studio_toggle_pill` when loaded; opens the native RAW file picker to load the selected file's parent folder) + folder status (`No folder loaded`, or `folder name` (`mono-md`, full path tooltip) + `N RAWs` readout + `Thumbs: i/N`).
-2. **Center:** Two recessed segmented pills (`bg: #0c0e11`, `border: 1px #3c4a42`, `rounded: 8px`, `p: 2px`): `Grid | Single` and `RAW | JPEG`. Active segment uses `bg: #282a2d`, `text: #4edea3`, semibold.
-3. **Right:** `Color: sRGB ▾`, `Profile: Auto ▾`, `Heatmap` toggle, `AF Box` toggle (active: `border: #10b981` or `#4edea3/40`, `bg: #4edea3/10`, `text: #4edea3`), Zoom (`Fit` in Grid / `100%` in Single), `Export JPG` button (icon `download`, primary accent), and `more_horiz` overflow button.
+2. **Center:** Horizontally centered recessed segmented pill (`bg: #0c0e11`, `border: 1px #3c4a42`, `rounded: 7px`, `h: 28px`, clamped with `12px` clearance between Left and Right zones): `Grid | Detail`. Active segment uses `bg: #282a2d`, `text: #4edea3`, semibold.
+3. **Right:** `Color: sRGB ▾`, `Profile: Auto ▾`, `Heatmap` toggle, `AF Box` toggle (active: `border: #10b981` or `#4edea3/40`, `bg: #4edea3/10`, `text: #4edea3`), Zoom (`Fit` / `Fit (13%)` / `100%`), `Export JPG` button (icon `download`, primary accent), and `more_horiz` overflow button (`RAW | JPEG` and pipeline toggles live in the overflow popover).
 
 ### 4.2 Bottom Status Bar (`h: 36px`, `bg: #111317`, `border-t: 1px #262930`, `px: 20px`)
 - **Left (`12px`):** `24 RAW files loaded (1.42 GB) · 6 Picked · 3 Rejected · 15 Unmarked · 2 Z8 BL Fixed` (Picked in `#4edea3`, Rejected in `#fc7c78`, BL Fixed in `#f59e0b` when present).

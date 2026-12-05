@@ -4303,124 +4303,123 @@ impl RawPickerApp {
             )
             .show(ctx, |ui| {
                 // Bottom 1px hairline (#3c4a42)
-                let panel_rect = ui.max_rect().expand2(egui::vec2(16.0, 6.0));
+                let bar_rect = ui.max_rect();
+                let panel_rect = bar_rect.expand2(egui::vec2(16.0, 6.0));
                 ui.painter().line_segment(
                     [panel_rect.left_bottom(), panel_rect.right_bottom()],
                     egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
                 );
 
+                // Unify TopNavBar control height (ComboBoxes + custom pills/buttons) to 28px.
+                ui.spacing_mut().interact_size.y = 28.0;
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-                ui.horizontal_centered(|ui| {
-                    // ── Left Zone: Brand + Folder + RAW count ──────────────────
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                    ui::icons::paint_icon(
-                        ui.painter(),
-                        logo_rect,
-                        ui::icons::Icon::BrandAperture,
-                        ui::theme::PRIMARY,
-                    );
-                    ui.label(
-                        egui::RichText::new("rawpicker")
-                            .font(ui::theme::font_inter_semibold(15.5))
-                            .color(ui::theme::ON_SURFACE),
-                    );
 
-                    // Vertical hairline divider
-                    let (div_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        div_rect,
-                        egui::CornerRadius::ZERO,
-                        ui::theme::OUTLINE_VARIANT,
-                    );
-
-                    let open_clicked = if self.folder.is_some() {
-                        ui::widgets::studio_toggle_pill(
-                            ui,
-                            "Open",
-                            Some(ui::icons::Icon::Folder),
-                            false,
-                            true,
-                        )
-                        .on_hover_text("Open a RAW file to load its folder")
-                        .clicked()
-                    } else {
-                        ui::widgets::studio_cta_button(
-                            ui,
-                            "Open",
-                            Some(ui::icons::Icon::Folder),
-                            true,
-                            false,
-                        )
-                        .on_hover_text("Open a RAW file to load its folder")
-                        .clicked()
-                    };
-
-                    if let Some(ref folder) = self.folder {
-                        let folder_name = folder
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Folder")
-                            .to_owned();
+                // ── Left Zone: Brand + Open + Folder + RAW count ──────────────────
+                let left_zone = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(bar_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        ui::icons::paint_icon(
+                            ui.painter(),
+                            logo_rect,
+                            ui::icons::Icon::BrandAperture,
+                            ui::theme::PRIMARY,
+                        );
                         ui.label(
-                            egui::RichText::new(truncate_label(&folder_name, 22))
-                                .font(ui::theme::font_mono_medium(12.0))
+                            egui::RichText::new("rawpicker")
+                                .font(ui::theme::font_inter_semibold(15.5))
                                 .color(ui::theme::ON_SURFACE),
-                        )
-                        .on_hover_text(folder.display().to_string());
-
-                        // Subtle N RAWs readout
-                        ui.label(
-                            egui::RichText::new(format!("{} RAWs", self.files.len()))
-                                .font(ui::theme::font_mono(11.0))
-                                .color(ui::theme::OUTLINE),
                         );
 
-                        if self.thumbs_done < self.files.len() {
-                            ui.spinner();
+                        // Vertical hairline divider
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            div_rect,
+                            egui::CornerRadius::ZERO,
+                            ui::theme::OUTLINE_VARIANT,
+                        );
+
+                        let open_clicked = if self.folder.is_some() {
+                            ui::widgets::studio_toggle_pill(
+                                ui,
+                                "Open",
+                                Some(ui::icons::Icon::Folder),
+                                false,
+                                true,
+                            )
+                            .on_hover_text("Open a RAW file to load its folder")
+                            .clicked()
+                        } else {
+                            ui::widgets::studio_cta_button(
+                                ui,
+                                "Open",
+                                Some(ui::icons::Icon::Folder),
+                                true,
+                                false,
+                            )
+                            .on_hover_text("Open a RAW file to load its folder")
+                            .clicked()
+                        };
+
+                        if let Some(ref folder) = self.folder {
+                            let folder_name = folder
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Folder")
+                                .to_owned();
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Thumbs: {}/{}",
-                                    self.thumbs_done,
-                                    self.files.len()
-                                ))
-                                .font(ui::theme::font_mono(11.0))
-                                .color(ui::theme::ON_SURFACE_VARIANT),
+                                egui::RichText::new(truncate_label(&folder_name, 22))
+                                    .font(ui::theme::font_mono_medium(12.0))
+                                    .color(ui::theme::ON_SURFACE),
+                            )
+                            .on_hover_text(folder.display().to_string());
+
+                            // Subtle N RAWs readout
+                            ui.label(
+                                egui::RichText::new(format!("{} RAWs", self.files.len()))
+                                    .font(ui::theme::font_mono(11.0))
+                                    .color(ui::theme::OUTLINE),
+                            );
+
+                            if self.thumbs_done < self.files.len() {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Thumbs: {}/{}",
+                                        self.thumbs_done,
+                                        self.files.len()
+                                    ))
+                                    .font(ui::theme::font_mono(11.0))
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("No folder loaded")
+                                    .font(ui::theme::font_inter_medium(12.0))
+                                    .color(ui::theme::OUTLINE),
                             );
                         }
-                    } else {
-                        ui.label(
-                            egui::RichText::new("No folder loaded")
-                                .font(ui::theme::font_inter_medium(12.0))
-                                .color(ui::theme::OUTLINE),
-                        );
-                    }
 
-                    if open_clicked {
-                        self.open_folder_dialog();
-                    }
-
-                    ui.add_space(10.0);
-
-                    // ── Center Zone: Segmented Pill (Grid | Detail) ──
-                    let mut next_view = self.view_mode;
-                    if ui::widgets::studio_segmented_control(
-                        ui,
-                        &mut next_view,
-                        &[
-                            (ViewMode::Grid, Some(ui::icons::Icon::Grid), "Grid"),
-                            (ViewMode::Single, Some(ui::icons::Icon::Single), "Detail"),
-                        ],
-                        has_files,
-                    ) {
-                        if next_view != self.view_mode {
-                            self.toggle_view_mode();
+                        if open_clicked {
+                            self.open_folder_dialog();
                         }
-                    }
 
-                    // ── Right Zone: Color, Profile, Heatmap, AF Box, Zoom, Export, Overflow ──
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.min_rect().right()
+                    },
+                );
+                let left_end_x = left_zone.inner;
+
+                // ── Right Zone: Color, Profile, Heatmap, AF Box, Zoom, Export, Overflow ──
+                let right_zone = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(bar_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
                         // Overflow button (···)
@@ -4611,8 +4610,43 @@ impl RawPickerApp {
                         if self.display_color_space != prev_cs {
                             self.on_display_color_space_changed(ctx);
                         }
-                    });
-                });
+
+                        ui.min_rect().left()
+                    },
+                );
+                let right_start_x = right_zone.inner;
+
+                // ── Center Zone: Segmented Pill (Grid | Detail) ──────────────────
+                let seg_items = [
+                    (ViewMode::Grid, Some(ui::icons::Icon::Grid), "Grid"),
+                    (ViewMode::Single, Some(ui::icons::Icon::Single), "Detail"),
+                ];
+                let seg_w = ui::widgets::studio_segmented_control_width(ui, &seg_items);
+                let min_left = left_end_x + 12.0;
+                let max_left = (right_start_x - 12.0 - seg_w).max(min_left);
+                let center_left = (bar_rect.center().x - seg_w * 0.5).clamp(min_left, max_left);
+                let center_rect = egui::Rect::from_min_size(
+                    egui::pos2(center_left, bar_rect.center().y - 14.0),
+                    egui::vec2(seg_w, 28.0),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(center_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        let mut next_view = self.view_mode;
+                        if ui::widgets::studio_segmented_control(
+                            ui,
+                            &mut next_view,
+                            &seg_items,
+                            has_files,
+                        ) {
+                            if next_view != self.view_mode {
+                                self.toggle_view_mode();
+                            }
+                        }
+                    },
+                );
             });
     }
 
