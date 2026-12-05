@@ -9,6 +9,7 @@
 //!   (`b"0400"`, legacy `0100`/`0101`, etc.) rather than by camera model.
 //! - [`quirks`]: Per-model camera behavior flags.
 
+pub mod af_policy;
 pub mod canon;
 pub mod cr3;
 pub mod exif;
@@ -21,6 +22,7 @@ pub mod quirks;
 pub mod sony;
 pub mod tiff;
 
+pub use af_policy::{resolve_af_overlay_plan, AfOverlayPlan};
 pub use exif::parse_nikon_metadata;
 pub use frame::{af_box_to_norm, norm_to_pixels};
 pub use model::{AfPrecision, AfRegion, AfRegionRole, NormRect};
@@ -28,7 +30,9 @@ pub use nikon::af_grids::{grid_for_model, point51_label, point51_rect, AfGridId}
 pub use nikon::afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 pub use nikon::{AfBox, FocusMode, FocusResult, NikonExifSummary};
 pub type RawExifSummary = NikonExifSummary;
-pub use quirks::{caps_for, caps_for_vendor_model, vendor_from_make, CameraCaps, Vendor};
+pub use quirks::{
+    caps_for, caps_for_vendor_model, vendor_from_make, AfHardwareClass, CameraCaps, Vendor,
+};
 pub use preview::{
     extract_largest_jpeg, extract_thumbnail_and_metadata_from_file,
     extract_thumbnail_jpeg_from_bytes, extract_thumbnail_jpeg_from_file,
@@ -152,6 +156,7 @@ pub(crate) mod test_util {
         let mut buf = vec![0u8; 0x4B];
         buf[0..4].copy_from_slice(b"0400");
         buf[0x05] = area_mode;
+        buf[0x07] = if w > 0 && h > 0 { 1 } else { 0 };
         buf[0x3E..0x40].copy_from_slice(&u16_bytes(img_w, le));
         buf[0x40..0x42].copy_from_slice(&u16_bytes(img_h, le));
         buf[0x42..0x44].copy_from_slice(&u16_bytes(x, le));

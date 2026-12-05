@@ -27,6 +27,15 @@ pub fn vendor_from_make(make: &str) -> Vendor {
     }
 }
 
+/// Autofocus hardware architecture class inferred from camera vendor and model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfHardwareClass {
+    DslrOvfGrid,
+    MirrorlessHybrid,
+    #[default]
+    Unknown,
+}
+
 /// Per-camera capability flags resolved from make and model strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CameraCaps {
@@ -41,6 +50,90 @@ pub struct CameraCaps {
     pub has_camera_focus_result: bool,
     /// Supports vendor AF box / grid region decoding.
     pub af_regions: bool,
+    /// Autofocus hardware class (DSLR OVF grid vs mirrorless hybrid PDAF).
+    pub af_hardware_class: AfHardwareClass,
+}
+
+fn af_hardware_class_for_vendor_model(vendor: Vendor, model: &str) -> AfHardwareClass {
+    let upper = model.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return AfHardwareClass::Unknown;
+    }
+    match vendor {
+        Vendor::Nikon => {
+            let norm = upper.strip_prefix("NIKON ").unwrap_or(&upper).trim();
+            if norm.starts_with("Z ")
+                || norm.starts_with("Z_")
+                || norm.starts_with("ZR")
+                || norm.starts_with("ZF")
+                || (norm.starts_with('Z') && norm.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()))
+            {
+                AfHardwareClass::MirrorlessHybrid
+            } else if norm == "DF"
+                || (norm.starts_with('D')
+                    && norm.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()))
+            {
+                AfHardwareClass::DslrOvfGrid
+            } else {
+                AfHardwareClass::Unknown
+            }
+        }
+        Vendor::Canon => {
+            let norm = upper.strip_prefix("CANON ").unwrap_or(&upper).trim();
+            let is_eos_r = norm.find("EOS R").is_some_and(|idx| {
+                let after = &norm[idx + 5..];
+                after.is_empty()
+                    || after.starts_with(' ')
+                    || after.starts_with('P')
+                    || after.starts_with('A')
+                    || after.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+            });
+            let is_eos_m = norm.find("EOS M").is_some_and(|idx| {
+                let after = &norm[idx + 5..];
+                after.is_empty()
+                    || after.starts_with(' ')
+                    || after.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+            });
+            if is_eos_r || is_eos_m {
+                AfHardwareClass::MirrorlessHybrid
+            } else if norm.contains("EOS ") || norm.contains("EOS-") {
+                AfHardwareClass::DslrOvfGrid
+            } else {
+                AfHardwareClass::Unknown
+            }
+        }
+        Vendor::Sony => {
+            if upper.contains("ILCE-")
+                || upper.contains("ZV-")
+                || upper.contains("ILME-")
+                || upper.contains("NEX-")
+            {
+                AfHardwareClass::MirrorlessHybrid
+            } else if upper.contains("SLT-") || upper.contains("DSLR-") {
+                AfHardwareClass::DslrOvfGrid
+            } else {
+                AfHardwareClass::Unknown
+            }
+        }
+        Vendor::Olympus => {
+            if upper.contains("OM-")
+                || upper.contains("E-M")
+                || upper.contains("E-P")
+                || upper.contains("PEN")
+            {
+                AfHardwareClass::MirrorlessHybrid
+            } else if let Some(idx) = upper.find("E-") {
+                if upper.as_bytes().get(idx + 2).is_some_and(|b| b.is_ascii_digit()) {
+                    AfHardwareClass::DslrOvfGrid
+                } else {
+                    AfHardwareClass::Unknown
+                }
+            } else {
+                AfHardwareClass::Unknown
+            }
+        }
+        Vendor::Other => AfHardwareClass::Unknown,
+    }
 }
 
 /// Returns [`CameraCaps`] for the resolved [`Vendor`] and camera `model` (case-insensitive).
@@ -56,6 +149,7 @@ pub fn caps_for_vendor_model(vendor: Vendor, model: &str) -> CameraCaps {
             vendor,
             Vendor::Nikon | Vendor::Sony | Vendor::Canon | Vendor::Olympus
         ),
+        af_hardware_class: af_hardware_class_for_vendor_model(vendor, model),
     }
 }
 
@@ -168,6 +262,7 @@ mod tests {
                 picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
+                af_hardware_class: AfHardwareClass::MirrorlessHybrid,
             }
         );
 
@@ -184,6 +279,7 @@ mod tests {
                 picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
+                af_hardware_class: AfHardwareClass::DslrOvfGrid,
             }
         );
 
@@ -197,6 +293,7 @@ mod tests {
                 picture_control_lut: false,
                 has_camera_focus_result: false,
                 af_regions: true,
+                af_hardware_class: AfHardwareClass::MirrorlessHybrid,
             }
         );
 
@@ -213,6 +310,7 @@ mod tests {
                 picture_control_lut: false,
                 has_camera_focus_result: false,
                 af_regions: true,
+                af_hardware_class: AfHardwareClass::MirrorlessHybrid,
             }
         );
 
@@ -226,6 +324,7 @@ mod tests {
                 picture_control_lut: false,
                 has_camera_focus_result: false,
                 af_regions: true,
+                af_hardware_class: AfHardwareClass::MirrorlessHybrid,
             }
         );
     }
@@ -241,6 +340,7 @@ mod tests {
                 picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
+                af_hardware_class: AfHardwareClass::MirrorlessHybrid,
             }
         );
 
@@ -253,12 +353,96 @@ mod tests {
                 picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
+                af_hardware_class: AfHardwareClass::DslrOvfGrid,
             }
         );
 
         assert_eq!(
             caps_for_vendor_model(Vendor::Other, "NIKON Z 8"),
             CameraCaps::default()
+        );
+    }
+
+    #[test]
+    fn af_hardware_class_classification_covers_all_vendors() {
+        // Nikon
+        for m in ["NIKON Z 8", "Z 6_2", "Zf", "Zfc", "Z30", "Z50", "Z9", "ZR"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Nikon, m).af_hardware_class,
+                AfHardwareClass::MirrorlessHybrid,
+                "Nikon mirrorless {m}"
+            );
+        }
+        for m in ["D850", "D500", "NIKON D300S", "D750", "Df"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Nikon, m).af_hardware_class,
+                AfHardwareClass::DslrOvfGrid,
+                "Nikon DSLR {m}"
+            );
+        }
+        assert_eq!(
+            caps_for_vendor_model(Vendor::Nikon, "COOLPIX P1000").af_hardware_class,
+            AfHardwareClass::Unknown
+        );
+
+        // Canon
+        for m in ["Canon EOS R5", "EOS R6m2", "EOS RP", "EOS R", "EOS M50"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Canon, m).af_hardware_class,
+                AfHardwareClass::MirrorlessHybrid,
+                "Canon mirrorless {m}"
+            );
+        }
+        for m in ["Canon EOS 5D Mark IV", "EOS-1D X Mark III", "EOS 80D", "EOS Rebel T7"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Canon, m).af_hardware_class,
+                AfHardwareClass::DslrOvfGrid,
+                "Canon DSLR {m}"
+            );
+        }
+        assert_eq!(
+            caps_for_vendor_model(Vendor::Canon, "PowerShot G7 X").af_hardware_class,
+            AfHardwareClass::Unknown
+        );
+
+        // Sony
+        for m in ["ILCE-7RM5", "ZV-E10", "ILME-FX3", "NEX-7"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Sony, m).af_hardware_class,
+                AfHardwareClass::MirrorlessHybrid,
+                "Sony mirrorless {m}"
+            );
+        }
+        for m in ["SLT-A99V", "DSLR-A700"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Sony, m).af_hardware_class,
+                AfHardwareClass::DslrOvfGrid,
+                "Sony DSLR/SLT {m}"
+            );
+        }
+        assert_eq!(
+            caps_for_vendor_model(Vendor::Sony, "DSC-RX100M7").af_hardware_class,
+            AfHardwareClass::Unknown
+        );
+
+        // Olympus / OM SYSTEM
+        for m in ["OM-1", "OM-5", "E-M1MarkIII", "E-P7", "PEN-F"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Olympus, m).af_hardware_class,
+                AfHardwareClass::MirrorlessHybrid,
+                "Olympus mirrorless {m}"
+            );
+        }
+        for m in ["E-1", "E-3", "E-5", "E-30", "E-300"] {
+            assert_eq!(
+                caps_for_vendor_model(Vendor::Olympus, m).af_hardware_class,
+                AfHardwareClass::DslrOvfGrid,
+                "Olympus DSLR {m}"
+            );
+        }
+        assert_eq!(
+            caps_for_vendor_model(Vendor::Olympus, "TG-6").af_hardware_class,
+            AfHardwareClass::Unknown
         );
     }
 }

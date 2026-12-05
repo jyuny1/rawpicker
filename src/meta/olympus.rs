@@ -23,8 +23,11 @@ const TAG_CS_PREVIEW_IMAGE_VALID: u16 = 0x0100;
 const TAG_CS_PREVIEW_IMAGE_START: u16 = 0x0101;
 const TAG_CS_PREVIEW_IMAGE_LENGTH: u16 = 0x0102;
 const TAG_CS_FOCUS_MODE: u16 = 0x0301;
+const TAG_CS_FOCUS_PROCESS: u16 = 0x0302;
 const TAG_CS_AF_POINT_SELECTED: u16 = 0x0305;
+const TAG_CS_AI_SUBJECT_TRACKING: u16 = 0x0309;
 const TAG_CS_AF_TARGET_INFO: u16 = 0x030A;
+const TAG_CS_SUBJECT_DETECT_INFO: u16 = 0x030B;
 const TAG_CS_COLOR_SPACE: u16 = 0x0507;
 const TAG_CS_PICTURE_MODE: u16 = 0x0520;
 
@@ -264,6 +267,14 @@ fn olympus_picture_mode_name(code: u16) -> Option<&'static str> {
     }
 }
 
+fn read_first_uint(reader: &TiffReader<'_>, entry: &crate::meta::tiff::IfdEntry<'_>) -> Option<u32> {
+    reader
+        .entry_u16_list(entry, 4)
+        .and_then(|v| v.first().copied())
+        .map(u32::from)
+        .or_else(|| reader.entry_u32(entry))
+}
+
 fn parse_camera_settings_ifd(
     reader: &TiffReader<'_>,
     offset: u32,
@@ -275,6 +286,11 @@ fn parse_camera_settings_ifd(
 
     let mut af_point_selected_entry = None;
     let mut color_space: Option<ColorSpace> = None;
+    let mut af_used = true;
+    let mut face_detect_on = false;
+    let mut subject_detect_on = false;
+    let mut target_info_vals: Option<Vec<u16>> = None;
+    let mut subject_detect_vals: Option<Vec<u16>> = None;
 
     for entry in &entries {
         match entry.tag {
@@ -292,69 +308,28 @@ fn parse_camera_settings_ifd(
                             other => FocusMode::Unknown(format!("Mode {other}")),
                         };
                     }
-                }
-            }
-            TAG_CS_AF_TARGET_INFO => {
-                if let Some(vals) = reader.entry_u16_list(entry, 16) {
-                    if vals.len() >= 10 {
-                        let fw = u32::from(vals[0]);
-                        let fh = u32::from(vals[1]);
-                        let fx = u32::from(vals[2]);
-                        let fy = u32::from(vals[3]);
-                        let f_w = u32::from(vals[4]);
-                        let f_h = u32::from(vals[5]);
-                        if fw > 0 && fh > 0 && f_w > 0 && f_h > 0 {
-                            summary.focus_frame_dims = Some((fw, fh));
-                            let cx = fx + f_w / 2;
-                            let cy = fy + f_h / 2;
-                            let ab = AfBox {
-                                x: cx,
-                                y: cy,
-                                w: f_w,
-                                h: f_h,
-                                af_image_w: fw,
-                                af_image_h: fh,
-                            };
-                            summary.af_box = Some(ab);
-                            summary.af_regions.clear();
-
-                            let sx = u32::from(vals[6]);
-                            let sy = u32::from(vals[7]);
-                            let s_w = u32::from(vals[8]);
-                            let s_h = u32::from(vals[9]);
-                            if s_w > 0 && s_h > 0 && (sx, sy, s_w, s_h) != (fx, fy, f_w, f_h) {
-                                let s_ab = AfBox {
-                                    x: sx + s_w / 2,
-                                    y: sy + s_h / 2,
-                                    w: s_w,
-                                    h: s_h,
-                                    af_image_w: fw,
-                                    af_image_h: fh,
-                                };
-                                if let Some(s_rect) = af_box_to_norm(&s_ab) {
-                                    summary.af_regions.push(AfRegion {
-                                        rect: s_rect,
-                                        role: AfRegionRole::Selected,
-                                        precision: AfPrecision::Exact,
-                                        label: Some("Target Area".to_string()),
-                                    });
-                                }
-                            }
-
-                            if let Some(rect) = af_box_to_norm(&ab) {
-                                summary.af_regions.push(AfRegion {
-                                    rect,
-                                    role: AfRegionRole::Primary,
-                                    precision: AfPrecision::Exact,
-                                    label: None,
-                                });
-                            }
-                            if summary.af_area_mode.is_none() {
-                                summary.af_area_mode = Some(AfAreaMode::Single);
-                            }
+                    if let Some(&mask) = vals.get(1) {
+                        if (mask & 0x0020) != 0 {
+                            face_detect_on = true;
                         }
                     }
                 }
+            }
+            TAG_CS_FOCUS_PROCESS => {
+                if read_first_uint(reader, entry) == Some(0) {
+                    af_used = false;
+                }
+            }
+            TAG_CS_AI_SUBJECT_TRACKING => {
+                if read_first_uint(reader, entry).is_some_and(|v| v != 0) {
+                    subject_detect_on = true;
+                }
+            }
+            TAG_CS_AF_TARGET_INFO => {
+                target_info_vals = reader.entry_u16_list(entry, 16);
+            }
+            TAG_CS_SUBJECT_DETECT_INFO => {
+                subject_detect_vals = reader.entry_u16_list(entry, 16);
             }
             TAG_CS_AF_POINT_SELECTED => {
                 af_point_selected_entry = Some(entry);
@@ -378,6 +353,139 @@ fn parse_camera_settings_ifd(
             _ => {}
         }
     }
+
+    if subject_detect_on && summary.af_tracking.is_none() {
+        summary.af_tracking = Some("Subject Detect");
+    }
+
+    if summary.focus_mode == FocusMode::Manual || !af_used {
+        summary.af_regions.clear();
+        summary.af_box = None;
+        return color_space;
+    }
+
+    summary.af_regions.clear();
+    summary.af_box = None;
+    let mut subject_detect_faces: Vec<AfRegion> = Vec::new();
+    if let Some(vals) = subject_detect_vals.as_deref() {
+        if vals.len() >= 10 {
+            let fw = u32::from(vals[0]);
+            let fh = u32::from(vals[1]);
+            if fw > 0 && fh > 0 {
+                let push_face = |x: u16, y: u16, w: u16, h: u16, label: &str, out: &mut Vec<AfRegion>| {
+                    let xu = u32::from(x);
+                    let yu = u32::from(y);
+                    let wu = u32::from(w);
+                    let hu = u32::from(h);
+                    if wu > 0 && hu > 0 && xu + wu <= fw && yu + hu <= fh {
+                        let rect = NormRect {
+                            x0: xu as f32 / fw as f32,
+                            y0: yu as f32 / fh as f32,
+                            x1: (xu + wu) as f32 / fw as f32,
+                            y1: (yu + hu) as f32 / fh as f32,
+                        };
+                        out.push(AfRegion {
+                            rect,
+                            role: AfRegionRole::Face,
+                            precision: AfPrecision::Exact,
+                            label: Some(label.to_string()),
+                        });
+                    }
+                };
+                push_face(vals[2], vals[3], vals[4], vals[5], "Subject", &mut subject_detect_faces);
+                push_face(
+                    vals[6],
+                    vals[7],
+                    vals[8],
+                    vals[9],
+                    "Subject Detail",
+                    &mut subject_detect_faces,
+                );
+            }
+        }
+    }
+    let has_subject_detect_faces = !subject_detect_faces.is_empty();
+
+    if let Some(vals) = target_info_vals.as_deref() {
+        if vals.len() >= 10 {
+            let fw = u32::from(vals[0]);
+            let fh = u32::from(vals[1]);
+            let fx = u32::from(vals[2]);
+            let fy = u32::from(vals[3]);
+            let f_w = u32::from(vals[4]);
+            let f_h = u32::from(vals[5]);
+            if fw > 0 && fh > 0 && f_w > 0 && f_h > 0 {
+                summary.focus_frame_dims = Some((fw, fh));
+                let cx = fx + f_w / 2;
+                let cy = fy + f_h / 2;
+                let ab = AfBox {
+                    x: cx,
+                    y: cy,
+                    w: f_w,
+                    h: f_h,
+                    af_image_w: fw,
+                    af_image_h: fh,
+                };
+                summary.af_box = Some(ab);
+
+                let sx = u32::from(vals[6]);
+                let sy = u32::from(vals[7]);
+                let s_w = u32::from(vals[8]);
+                let s_h = u32::from(vals[9]);
+                let has_distinct_target =
+                    s_w > 0 && s_h > 0 && (sx, sy, s_w, s_h) != (fx, fy, f_w, f_h);
+                if has_distinct_target {
+                    let s_ab = AfBox {
+                        x: sx + s_w / 2,
+                        y: sy + s_h / 2,
+                        w: s_w,
+                        h: s_h,
+                        af_image_w: fw,
+                        af_image_h: fh,
+                    };
+                    if let Some(s_rect) = af_box_to_norm(&s_ab) {
+                        if subject_detect_on || face_detect_on {
+                            if !has_subject_detect_faces {
+                                summary.af_regions.push(AfRegion {
+                                    rect: s_rect,
+                                    role: AfRegionRole::Face,
+                                    precision: AfPrecision::Exact,
+                                    label: Some("Subject".to_string()),
+                                });
+                            }
+                        } else {
+                            summary.af_regions.push(AfRegion {
+                                rect: s_rect,
+                                role: AfRegionRole::Selected,
+                                precision: AfPrecision::Exact,
+                                label: Some("Target Area".to_string()),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(rect) = af_box_to_norm(&ab) {
+                    summary.af_regions.push(AfRegion {
+                        rect,
+                        role: AfRegionRole::Primary,
+                        precision: AfPrecision::Exact,
+                        label: None,
+                    });
+                }
+                if summary.af_area_mode.is_none() {
+                    summary.af_area_mode = Some(
+                        if has_distinct_target && !(subject_detect_on || face_detect_on) {
+                            AfAreaMode::WideArea
+                        } else {
+                            AfAreaMode::Single
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    summary.af_regions.extend(subject_detect_faces);
 
     if summary.af_regions.is_empty() {
         if let Some(entry) = af_point_selected_entry {
@@ -570,5 +678,179 @@ mod tests {
         assert_eq!(summary.af_regions.len(), 2);
         assert_eq!(summary.af_regions[0].role, AfRegionRole::Selected);
         assert_eq!(summary.af_regions[1].role, AfRegionRole::Primary);
+        assert_eq!(summary.af_area_mode, Some(AfAreaMode::WideArea));
+    }
+
+    #[test]
+    fn olympus_af_not_used_and_subject_detect_info_and_hides_selected_target() {
+        let build_mn_with_cs = |cs_entries: Vec<RawIfdEntry>| -> Vec<u8> {
+            let mut mn = b"OM SYSTEM\0\0\0II\x04\x00".to_vec();
+            let top_ifd_off = 16usize;
+            mn.resize(top_ifd_off + 18, 0);
+            let cs_off = build_ifd(&mut mn, &cs_entries, 0, true, 0);
+            let mut top_buf = Vec::new();
+            let _ = build_ifd(
+                &mut top_buf,
+                &[RawIfdEntry {
+                    tag: TAG_OLY_CAMERA_SETTINGS_IFD,
+                    field_type: 13,
+                    count: 1,
+                    inline_or_data: u32_bytes(cs_off, true),
+                }],
+                0,
+                true,
+                0,
+            );
+            mn[top_ifd_off..top_ifd_off + 18].copy_from_slice(&top_buf[..18]);
+            mn
+        };
+        let to_u16_bytes = |vals: &[u16]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+
+        let target_bytes = to_u16_bytes(&[640, 480, 300, 220, 40, 40, 200, 140, 240, 200]);
+
+        // 1. AF Not Used (0x0302 = 0, including multi-element SHORT array) clears af_regions and af_box
+        let mn_unused = build_mn_with_cs(vec![
+            RawIfdEntry {
+                tag: TAG_CS_FOCUS_MODE,
+                field_type: 3,
+                count: 2,
+                inline_or_data: to_u16_bytes(&[0, 0]), // S-AF
+            },
+            RawIfdEntry {
+                tag: TAG_CS_FOCUS_PROCESS,
+                field_type: 3,
+                count: 2,
+                inline_or_data: to_u16_bytes(&[0, 1]), // AF Not Used in multi-element SHORT[2]
+            },
+            RawIfdEntry {
+                tag: TAG_CS_AF_TARGET_INFO,
+                field_type: 3,
+                count: 10,
+                inline_or_data: target_bytes.clone(),
+            },
+        ]);
+        let outer_unused = TiffReader {
+            data: &mn_unused,
+            endian: Endian::Little,
+            ifd0_offset: 0,
+        };
+        let mut s_unused = NikonExifSummary::default();
+        parse_olympus_makernote(&outer_unused, 0, &mn_unused, &mut s_unused);
+        assert!(s_unused.af_regions.is_empty());
+        assert_eq!(s_unused.af_box, None);
+
+        // 2. SubjectDetectInfo (0x030B) + AISubjectTracking (0x0309) ON hides Selected Target Area
+        let subject_bytes = to_u16_bytes(&[
+            640, 480, // fw, fh
+            100, 80, 120, 160, // subject
+            140, 100, 30, 30, // subject detail (e.g. eye)
+            1,  // status
+        ]);
+        let mn_subj = build_mn_with_cs(vec![
+            RawIfdEntry {
+                tag: TAG_CS_FOCUS_MODE,
+                field_type: 3,
+                count: 2,
+                inline_or_data: to_u16_bytes(&[4, 0x0020]), // C-AF+TR + Face Detect bit
+            },
+            RawIfdEntry {
+                tag: TAG_CS_AI_SUBJECT_TRACKING,
+                field_type: 3,
+                count: 1,
+                inline_or_data: u16_bytes(1, true),
+            },
+            RawIfdEntry {
+                tag: TAG_CS_AF_TARGET_INFO,
+                field_type: 3,
+                count: 10,
+                inline_or_data: target_bytes.clone(),
+            },
+            RawIfdEntry {
+                tag: TAG_CS_SUBJECT_DETECT_INFO,
+                field_type: 3,
+                count: 11,
+                inline_or_data: subject_bytes,
+            },
+        ]);
+        let outer_subj = TiffReader {
+            data: &mn_subj,
+            endian: Endian::Little,
+            ifd0_offset: 0,
+        };
+        let mut s_subj = NikonExifSummary::default();
+        parse_olympus_makernote(&outer_subj, 0, &mn_subj, &mut s_subj);
+        assert_eq!(s_subj.af_tracking, Some("C-AF+TR")); // must not overwrite C-AF+TR
+        assert_eq!(s_subj.af_area_mode, Some(AfAreaMode::Single));
+        assert!(
+            !s_subj
+                .af_regions
+                .iter()
+                .any(|r| r.role == AfRegionRole::Selected),
+            "Selected Target Area must be hidden when Subject Detect is ON"
+        );
+        assert_eq!(
+            s_subj
+                .af_regions
+                .iter()
+                .filter(|r| r.role == AfRegionRole::Primary)
+                .count(),
+            1
+        );
+        assert_eq!(
+            s_subj
+                .af_regions
+                .iter()
+                .filter(|r| r.role == AfRegionRole::Face)
+                .count(),
+            2
+        );
+
+        // 3. Subject ON without 0x030B falls back to AFSelectedArea as Face (never Selected)
+        let mn_no_030b = build_mn_with_cs(vec![
+            RawIfdEntry {
+                tag: TAG_CS_FOCUS_MODE,
+                field_type: 3,
+                count: 2,
+                inline_or_data: to_u16_bytes(&[1, 0]),
+            },
+            RawIfdEntry {
+                tag: TAG_CS_AI_SUBJECT_TRACKING,
+                field_type: 3,
+                count: 1,
+                inline_or_data: u16_bytes(1, true),
+            },
+            RawIfdEntry {
+                tag: TAG_CS_AF_TARGET_INFO,
+                field_type: 3,
+                count: 10,
+                inline_or_data: target_bytes,
+            },
+        ]);
+        let outer_no_030b = TiffReader {
+            data: &mn_no_030b,
+            endian: Endian::Little,
+            ifd0_offset: 0,
+        };
+        let mut s_no_030b = NikonExifSummary::default();
+        parse_olympus_makernote(&outer_no_030b, 0, &mn_no_030b, &mut s_no_030b);
+        assert_eq!(s_no_030b.af_tracking, Some("Subject Detect"));
+        assert!(!s_no_030b
+            .af_regions
+            .iter()
+            .any(|r| r.role == AfRegionRole::Selected));
+        assert_eq!(
+            s_no_030b
+                .af_regions
+                .iter()
+                .filter(|r| r.role == AfRegionRole::Face)
+                .count(),
+            1
+        );
     }
 }

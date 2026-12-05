@@ -312,12 +312,13 @@ pub(crate) fn parse_af_info2_v0400(
     if af_bytes.len() < 0x4B {
         return None;
     }
-    if af_bytes.get(0..4)? != b"0400" {
+    if !matches!(af_bytes.get(0..4), Some(b"0400" | b"0401" | b"0402")) {
         return None;
     }
 
     let area_code = *af_bytes.get(0x05)?;
     let af_area_mode = Some(area_mode_v0400(area_code));
+    let coords_available = *af_bytes.get(0x07)? != 0;
 
     let af_image_w = u32::from(endian.read_u16(af_bytes.get(0x3E..0x40)?)?);
     let af_image_h = u32::from(endian.read_u16(af_bytes.get(0x40..0x42)?)?);
@@ -326,7 +327,7 @@ pub(crate) fn parse_af_info2_v0400(
     let w = u32::from(endian.read_u16(af_bytes.get(0x46..0x48)?)?);
     let h = u32::from(endian.read_u16(af_bytes.get(0x48..0x4A)?)?);
 
-    let af_box = if w > 0 && h > 0 && af_image_w > 0 && af_image_h > 0 {
+    let af_box = if coords_available && w > 0 && h > 0 && af_image_w > 0 && af_image_h > 0 {
         Some(AfBox {
             x,
             y,
@@ -584,5 +585,35 @@ mod tests {
         let z8_dynamic_s = area_mode_v0400(204);
         assert_eq!(z8_dynamic_s, AfAreaMode::DynamicS);
         assert_eq!(z8_dynamic_s.short_label(), z8_dynamic_s.display_label());
+    }
+
+    #[test]
+    fn test_parse_af_info2_v0400_coords_available_and_versions() {
+        for ver in [b"0400", b"0401", b"0402"] {
+            let mut buf = vec![0u8; 0x4B];
+            buf[0..4].copy_from_slice(ver);
+            buf[0x05] = 193; // Single
+            buf[0x07] = 1; // AFCoordinatesAvailable = 1
+            buf[0x3E..0x40].copy_from_slice(&8256u16.to_le_bytes());
+            buf[0x40..0x42].copy_from_slice(&5504u16.to_le_bytes());
+            buf[0x42..0x44].copy_from_slice(&4000u16.to_le_bytes());
+            buf[0x44..0x46].copy_from_slice(&2700u16.to_le_bytes());
+            buf[0x46..0x48].copy_from_slice(&300u16.to_le_bytes());
+            buf[0x48..0x4A].copy_from_slice(&300u16.to_le_bytes());
+            buf[0x4A] = 1;
+
+            let (mode, box_some, res) =
+                parse_af_info2_v0400(&buf, Endian::Little).expect("valid v040x");
+            assert_eq!(mode, Some(AfAreaMode::Single));
+            assert!(box_some.is_some(), "expected box for {:?}", ver);
+            assert_eq!(res, FocusResult::Focus);
+
+            // AFCoordinatesAvailable == 0 must suppress dummy box even if w/h are non-zero
+            buf[0x07] = 0;
+            let (mode_off, box_none, _) =
+                parse_af_info2_v0400(&buf, Endian::Little).expect("valid v040x unavailable");
+            assert_eq!(mode_off, Some(AfAreaMode::Single));
+            assert_eq!(box_none, None);
+        }
     }
 }
