@@ -217,8 +217,10 @@ Single non-wrapping horizontal bar divided into three zones (`px: 16px`):
 
 ### 5.3 Right Inspector Panel (`bg: #1e2023`, `p: 16px`, `gap: 12px`)
 Cards use `bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`, `p: 12px`, `gap: 8px`.
-1. **Identity Header (no card):** Single row with `20px` mono semibold filename (truncated) + right-aligned rounded-full AF/status pill (`AF-C | Dynamic-M · Cam: Focus · BL Fixed` + `info` icon). Pill tint matches vendor AF color when applicable (Canon `#3b82f6`, Olympus `#06b6d4`, neutral/emerald for Sony/Nikon).
-2. **Exposure Readout Row (no card):** Single-line `12px` mono EXIF separated by `·` (`NIKON Z 8 · 4.35 µm · f/11 · 1/250s · ISO 64`) with bottom `1px` `#3c4a42/60` divider.
+1. **Identity Header (no card):** Vertical header stack (`4px` gap between the 3 header lines). Row 1 has `18px` Inter semibold filename (single-line truncated, never colliding with the pill) + right-aligned `22px`-tall rounded-full (`11px` radius) AF/status pill (`11px` Inter medium + `12px` `info` icon). Neutral pill uses `bg-surface-container-high` (`#282a2d`) with `1px` `#3c4a42` border; semantic tints match Manual (amber) or vendor AF color (Canon `#3b82f6`, Olympus `#06b6d4`).
+2. **EXIF Readout Lines (no card):** Two-line `11px` JetBrains Mono (`on-surface-variant`, single-line truncated, `4px` vertical gap) followed by conditional status pills and a bottom `1px` `#3c4a42/60` divider:
+   - **Line 1 (Camera & Lens):** `Camera · Lens` (e.g. `EOS R5 · RF 100mm f/2.8L Macro IS USM`; falls back to focal length when lens model is absent), with hover tooltip showing untruncated camera, lens, and focal length.
+   - **Line 2 (Pitch & Exposure):** `Pixel Pitch (µm) · Aperture · Shutter · ISO` (e.g. `4.39 µm · f/8.0 · 1/200s · ISO 100`).
 3. **Card 1 — Optics Performance:**
    - Header: `Optics Performance` + status pill (`Optimal` / `Sharp` emerald, or `Stopped down +0.8 EV` amber `#451a03` fill / `#f59e0b` text for M4/3 diffraction).
    - Log-scale aperture gauge (`h: 8px`, `rounded-full`, `bg: #333538`) with floating current-aperture label above a `12px` circular dot (`2px` `#0c0e11` stroke) and tick labels below:
