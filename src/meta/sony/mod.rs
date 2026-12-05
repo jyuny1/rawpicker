@@ -146,8 +146,10 @@ pub(crate) fn parse_sony_makernote(
                 }
             }
             TAG_SONY_AF_TRACKING => {
-                if let Some(code) = read_uint(reader, entry) {
-                    summary.af_tracking = sony_af_tracking(code);
+                if let Some(trk) = read_uint(reader, entry).and_then(sony_af_tracking) {
+                    if summary.af_tracking.is_none() {
+                        summary.af_tracking = Some(trk);
+                    }
                 }
             }
             TAG_SONY_FOCUS_LOCATION => {
@@ -196,34 +198,12 @@ pub(crate) fn parse_sony_makernote(
                         let d0 = decipher_byte(bytes[0]);
                         if d0 != 0x05 && d0 != 0xFF {
                             match decipher_byte(bytes[0x17]) {
-                                14 => {
-                                    if summary.af_tracking.is_none() {
-                                        summary.af_tracking = Some("Tracking");
-                                    }
-                                }
-                                15 => {
-                                    if summary.af_tracking.is_none() {
-                                        summary.af_tracking = Some("Face Tracking");
-                                    }
-                                }
-                                20 => {
-                                    if summary.af_tracking.is_none() {
-                                        summary.af_tracking = Some("Animal Eye");
-                                    }
-                                }
-                                21 => {
-                                    if summary.af_tracking.is_none() {
-                                        summary.af_tracking = Some("Human Eye");
-                                    }
-                                }
-                                22 => {
-                                    if summary.af_tracking.is_none() {
-                                        summary.af_tracking = Some("Object Tracking");
-                                    }
-                                }
-                                255 => {
-                                    summary.focus_mode = FocusMode::Manual;
-                                }
+                                14 => summary.af_tracking = Some("Tracking"),
+                                15 => summary.af_tracking = Some("Face Tracking"),
+                                20 => summary.af_tracking = Some("Animal Eye"),
+                                21 => summary.af_tracking = Some("Human Eye"),
+                                22 => summary.af_tracking = Some("Object Tracking"),
+                                255 => summary.focus_mode = FocusMode::Manual,
                                 _ => {}
                             }
                             if bytes.len() > 0x2D {
@@ -909,6 +889,12 @@ mod tests {
                     inline_or_data: vec![13], // Custom AF Area
                 },
                 RawIfdEntry {
+                    tag: TAG_SONY_AF_TRACKING,
+                    field_type: 1,
+                    count: 1,
+                    inline_or_data: vec![1], // generic Face/Eye must be refined by 0x9402[0x17]=21
+                },
+                RawIfdEntry {
                     tag: TAG_SONY_FOCUS_LOCATION,
                     field_type: 3,
                     count: 4,
@@ -934,6 +920,31 @@ mod tests {
         assert_eq!(meta.af_tracking, Some("Human Eye"));
         assert_eq!(meta.af_box, None);
         assert_eq!(meta.af_regions.len(), 2);
+
+        // When 0x9402[0x17] is 0 (no fine-grained match), 0x2021=1 ("Face/Eye") is preserved
+        // and 0x2021=0 must not erase a fine-grained 0x9402[0x17] label even if 0x2021 comes after 0x9402
+        let mut tag_9402_animal = vec![cipher_byte(0); 0x30];
+        tag_9402_animal[0] = cipher_byte(0x26);
+        tag_9402_animal[0x17] = cipher_byte(20); // Animal Eye
+        let arw_order = build_synthetic_arw(
+            vec![
+                RawIfdEntry {
+                    tag: TAG_SONY_TAG_9402,
+                    field_type: 7,
+                    count: tag_9402_animal.len() as u32,
+                    inline_or_data: tag_9402_animal,
+                },
+                RawIfdEntry {
+                    tag: TAG_SONY_AF_TRACKING,
+                    field_type: 1,
+                    count: 1,
+                    inline_or_data: vec![0], // 0 must not overwrite Animal Eye
+                },
+            ],
+            None,
+        );
+        let meta_order = parse_nikon_metadata(&arw_order).expect("valid ARW order");
+        assert_eq!(meta_order.af_tracking, Some("Animal Eye"));
 
         // 0x2027 fallback region
         let fb = &meta.af_regions[0];

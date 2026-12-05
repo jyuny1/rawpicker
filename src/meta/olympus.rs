@@ -28,7 +28,6 @@ const TAG_CS_AF_POINT_SELECTED: u16 = 0x0305;
 const TAG_CS_AI_SUBJECT_TRACKING: u16 = 0x0309;
 const TAG_CS_AF_TARGET_INFO: u16 = 0x030A;
 const TAG_CS_SUBJECT_DETECT_INFO: u16 = 0x030B;
-const TAG_CS_AF_POINT_DETAILS: u16 = 0x031B;
 const TAG_CS_COLOR_SPACE: u16 = 0x0507;
 const TAG_CS_PICTURE_MODE: u16 = 0x0520;
 
@@ -268,6 +267,14 @@ fn olympus_picture_mode_name(code: u16) -> Option<&'static str> {
     }
 }
 
+fn read_first_uint(reader: &TiffReader<'_>, entry: &crate::meta::tiff::IfdEntry<'_>) -> Option<u32> {
+    reader
+        .entry_u16_list(entry, 4)
+        .and_then(|v| v.first().copied())
+        .map(u32::from)
+        .or_else(|| reader.entry_u32(entry))
+}
+
 fn parse_camera_settings_ifd(
     reader: &TiffReader<'_>,
     offset: u32,
@@ -284,7 +291,6 @@ fn parse_camera_settings_ifd(
     let mut subject_detect_on = false;
     let mut target_info_vals: Option<Vec<u16>> = None;
     let mut subject_detect_vals: Option<Vec<u16>> = None;
-    let mut _af_point_details: Option<Vec<u16>> = None;
 
     for entry in &entries {
         match entry.tag {
@@ -310,12 +316,12 @@ fn parse_camera_settings_ifd(
                 }
             }
             TAG_CS_FOCUS_PROCESS => {
-                if reader.entry_u32(entry) == Some(0) {
+                if read_first_uint(reader, entry) == Some(0) {
                     af_used = false;
                 }
             }
             TAG_CS_AI_SUBJECT_TRACKING => {
-                if reader.entry_u32(entry).is_some_and(|v| v != 0) {
+                if read_first_uint(reader, entry).is_some_and(|v| v != 0) {
                     subject_detect_on = true;
                 }
             }
@@ -324,9 +330,6 @@ fn parse_camera_settings_ifd(
             }
             TAG_CS_SUBJECT_DETECT_INFO => {
                 subject_detect_vals = reader.entry_u16_list(entry, 16);
-            }
-            TAG_CS_AF_POINT_DETAILS => {
-                _af_point_details = reader.entry_u16_list(entry, 16).filter(|v| v.len() >= 2);
             }
             TAG_CS_AF_POINT_SELECTED => {
                 af_point_selected_entry = Some(entry);
@@ -362,6 +365,7 @@ fn parse_camera_settings_ifd(
     }
 
     summary.af_regions.clear();
+    summary.af_box = None;
     let mut subject_detect_faces: Vec<AfRegion> = Vec::new();
     if let Some(vals) = subject_detect_vals.as_deref() {
         if vals.len() >= 10 {
@@ -710,7 +714,7 @@ mod tests {
 
         let target_bytes = to_u16_bytes(&[640, 480, 300, 220, 40, 40, 200, 140, 240, 200]);
 
-        // 1. AF Not Used (0x0302 = 0) clears af_regions and af_box
+        // 1. AF Not Used (0x0302 = 0, including multi-element SHORT array) clears af_regions and af_box
         let mn_unused = build_mn_with_cs(vec![
             RawIfdEntry {
                 tag: TAG_CS_FOCUS_MODE,
@@ -720,9 +724,9 @@ mod tests {
             },
             RawIfdEntry {
                 tag: TAG_CS_FOCUS_PROCESS,
-                field_type: 4,
-                count: 1,
-                inline_or_data: u32_bytes(0, true), // AF Not Used
+                field_type: 3,
+                count: 2,
+                inline_or_data: to_u16_bytes(&[0, 1]), // AF Not Used in multi-element SHORT[2]
             },
             RawIfdEntry {
                 tag: TAG_CS_AF_TARGET_INFO,

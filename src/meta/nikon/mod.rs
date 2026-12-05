@@ -387,6 +387,10 @@ pub(crate) fn parse_nikon_makernote(
     if summary.focus_mode == FocusMode::Manual {
         summary.af_box = None;
         summary.af_regions.clear();
+        if let Some(ref mut raw) = af_raw {
+            raw.exact_box = None;
+            raw.phase_detect = 0;
+        }
     }
 
     if let Some(ld) = lens_data_bytes {
@@ -704,6 +708,62 @@ mod tests {
         assert_eq!(mf.af_area_mode, Some(AfAreaMode::Single));
         assert_eq!(mf.af_box, None);
         assert!(mf.af_regions.is_empty());
+    }
+
+    #[test]
+    fn nikon_v0100_manual_guard_clears_points_and_box_but_keeps_focus_result() {
+        use crate::meta::test_util::build_synthetic_nef_with_model;
+
+        let thumb_jpeg = vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9];
+        let full_jpeg = vec![0xFF, 0xD8, 0x33, 0x44, 0x55, 0xFF, 0xD9];
+
+        // 1. Phase-detect v0100 with Manual focus must yield no af_box and no af_regions
+        let dsc_3485: [u8; 30] = [
+            0x30, 0x31, 0x30, 0x30, 0x00, 0x06, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let nef_pd = build_synthetic_nef_with_model(
+            false,
+            false,
+            b"MANUAL",
+            &dsc_3485,
+            &thumb_jpeg,
+            &full_jpeg,
+            Some(b"NIKON D300S\0"),
+        );
+        let meta_pd = parse_nikon_metadata(&nef_pd).expect("valid D300S Manual NEF");
+        assert_eq!(meta_pd.focus_mode, FocusMode::Manual);
+        assert_eq!(meta_pd.af_box, None);
+        assert!(meta_pd.af_regions.is_empty());
+
+        // 2. Contrast-detect v0100 with exact_box in Manual focus clears af_box/af_regions, preserves focus_result
+        let mut cd_box = [0u8; 30];
+        cd_box[0..4].copy_from_slice(b"0100");
+        cd_box[0x04] = 1; // ContrastDetectAF = 1
+        cd_box[0x05] = 1; // Contrast-detect (normal area)
+        cd_box[0x06] = 0;
+        cd_box[0x10..0x12].copy_from_slice(&4288u16.to_be_bytes());
+        cd_box[0x12..0x14].copy_from_slice(&2848u16.to_be_bytes());
+        cd_box[0x14..0x16].copy_from_slice(&2144u16.to_be_bytes());
+        cd_box[0x16..0x18].copy_from_slice(&1424u16.to_be_bytes());
+        cd_box[0x18..0x1A].copy_from_slice(&200u16.to_be_bytes());
+        cd_box[0x1A..0x1C].copy_from_slice(&200u16.to_be_bytes());
+        cd_box[0x1C] = 1; // ContrastDetectAFInFocus = 1
+        let nef_cd = build_synthetic_nef_with_model(
+            false,
+            false,
+            b"MANUAL",
+            &cd_box,
+            &thumb_jpeg,
+            &full_jpeg,
+            Some(b"NIKON D300S\0"),
+        );
+        let meta_cd = parse_nikon_metadata(&nef_cd).expect("valid CD Manual NEF");
+        assert_eq!(meta_cd.focus_mode, FocusMode::Manual);
+        assert_eq!(meta_cd.focus_result, FocusResult::Focus);
+        assert_eq!(meta_cd.af_box, None);
+        assert!(meta_cd.af_regions.is_empty());
     }
 
     #[test]
