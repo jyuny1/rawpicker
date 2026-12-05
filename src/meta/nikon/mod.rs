@@ -17,7 +17,9 @@ pub(crate) const TAG_MN_FOCUS_MODE: u16 = 0x0007;
 pub(crate) const TAG_MN_SERIAL_NUMBER: u16 = 0x001D;
 pub(crate) const TAG_MN_COLOR_SPACE: u16 = 0x001E;
 pub(crate) const TAG_MN_PICTURE_CONTROL_DATA: u16 = 0x0023;
+pub(crate) const TAG_MN_CROP_AREA: u16 = 0x0045;
 pub(crate) const TAG_MN_LENS_DATA: u16 = 0x0098;
+pub(crate) const TAG_MN_SENSOR_PIXEL_SIZE: u16 = 0x009A;
 pub(crate) const TAG_MN_SHUTTER_COUNT: u16 = 0x00A7;
 pub(crate) const TAG_MN_AF_INFO_2: u16 = 0x00B7;
 
@@ -89,57 +91,100 @@ fn parse_nikon_lens_data_focus_distance(
     ld: &[u8],
     serial: Option<u32>,
     count: Option<u32>,
-) -> Option<f32> {
-    let ver = ld.get(0..4)?;
+    is_manual_focus: bool,
+) -> (Option<f32>, bool) {
+    let Some(ver) = ld.get(0..4) else {
+        return (None, false);
+    };
     match ver {
         b"0100" | b"0101" => {
-            let raw_u8 = *ld.get(0x09)?;
-            decode_nikon_distance_u8(raw_u8)
+            let Some(&raw_u8) = ld.get(0x09) else {
+                return (None, false);
+            };
+            if raw_u8 == 0 {
+                (None, true)
+            } else {
+                (decode_nikon_distance_u8(raw_u8), false)
+            }
         }
         b"0201" | b"0202" | b"0203" => {
-            let (serial, count) = (serial?, count?);
+            let (Some(serial), Some(count)) = (serial, count) else {
+                return (None, false);
+            };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
-            let raw_u8 = *dec.get(0x09)?;
-            decode_nikon_distance_u8(raw_u8)
+            let Some(&raw_u8) = dec.get(0x09) else {
+                return (None, false);
+            };
+            if raw_u8 == 0 {
+                (None, true)
+            } else {
+                (decode_nikon_distance_u8(raw_u8), false)
+            }
         }
         b"0204" => {
-            let (serial, count) = (serial?, count?);
+            let (Some(serial), Some(count)) = (serial, count) else {
+                return (None, false);
+            };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
-            let raw_u8 = *dec.get(0x0A)?;
-            decode_nikon_distance_u8(raw_u8)
-        }
-        b"0800" | b"0801" | b"0802" => {
-            if ld.len() < 0x59 {
-                return None;
+            let Some(&raw_u8) = dec.get(0x0A) else {
+                return (None, false);
+            };
+            if raw_u8 == 0 {
+                (None, true)
+            } else {
+                (decode_nikon_distance_u8(raw_u8), false)
             }
-            let (serial, count) = (serial?, count?);
+        }
+        b"0800" | b"0801" | b"0802" | b"0803" => {
+            if ld.len() < 0x15 {
+                return (None, false);
+            }
+            let (Some(serial), Some(count)) = (serial, count) else {
+                return (None, false);
+            };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
-            let has_new_lens_data = dec
-                .get(0x30..0x40)
-                .is_some_and(|s| s.iter().any(|&b| b != 0));
-            if has_new_lens_data && dec.get(0x35) == Some(&1) {
-                if dec.get(0x58) == Some(&0) {
-                    // FocusStepsFromInfinity == 0 => Infinity
-                    return None;
+            let lens_id = dec
+                .get(0x30..0x32)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .unwrap_or(0);
+            let old_all_zero = dec
+                .get(0x04..0x15)
+                .is_some_and(|s| s.iter().all(|&b| b == 0));
+            let mount_is_z = dec.get(0x5F).is_none_or(|&b| (b & 0x01) == 0);
+
+            if dec.len() >= 0x50 && lens_id != 0 && old_all_zero && mount_is_z {
+                if dec.get(0x58) == Some(&0)
+                    || (!is_manual_focus
+                        && (dec.get(0x4C) == Some(&0) || dec.get(0x56) == Some(&2)))
+                {
+                    return (None, true);
                 }
-                let raw_u16 = u16::from_le_bytes([*dec.get(0x4E)?, *dec.get(0x4F)?]);
+                let raw_u16 = u16::from_le_bytes([dec[0x4E], dec[0x4F]]);
+                if raw_u16 == 0 || raw_u16 == 0xFFFF {
+                    return (None, false);
+                }
                 let val = f64::from(raw_u16) / 256.0;
                 let meters = 2.0_f64.powf((val - 80.0) / 12.0);
                 if meters.is_finite() && meters > 0.0 && meters < 1000.0 {
-                    return Some(meters as f32);
+                    return (Some(meters as f32), false);
                 }
-                return None;
+                return (None, false);
             }
-            let has_old_lens_data = dec
-                .get(0x04..0x14)
-                .is_some_and(|s| s.iter().any(|&b| b != 0));
-            if has_old_lens_data {
-                let raw_u8 = *dec.get(0x0B)?;
-                return decode_nikon_distance_u8(raw_u8);
+
+            let pad_all_zero = dec
+                .get(0x15..0x2F.min(dec.len()))
+                .is_some_and(|s| !s.is_empty() && s.iter().all(|&b| b == 0));
+            let mount_is_f = dec.get(0x5F).is_none_or(|&b| (b & 0x01) == 1);
+            if lens_id == 0 && !old_all_zero && pad_all_zero && mount_is_f {
+                let raw_u8 = dec[0x0B];
+                if raw_u8 == 0 {
+                    return (None, true);
+                }
+                return (decode_nikon_distance_u8(raw_u8), false);
             }
-            None
+            (None, false)
         }
-        _ => None,
+        _ => (None, false),
     }
 }
 
@@ -197,8 +242,10 @@ pub struct NikonExifSummary {
     pub sony_focus_position2: Option<u8>,
     pub sony_f_number_2: Option<f32>,
     pub focus_distance_m: Option<f32>,
+    pub is_infinity: bool,
     pub focal_plane_diagonal_mm: Option<f32>,
     pub focal_plane_x_res_ppmm: Option<f64>,
+    pub sensor_pixel_pitch_um: Option<f64>,
     pub olympus_effective_aperture_ratio: Option<f64>,
     pub image_dims_exif: Option<(u32, u32)>,
     pub capture_date: Option<String>,
@@ -234,8 +281,10 @@ impl Default for NikonExifSummary {
             sony_focus_position2: None,
             sony_f_number_2: None,
             focus_distance_m: None,
+            is_infinity: false,
             focal_plane_diagonal_mm: None,
             focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
             image_dims_exif: None,
             capture_date: None,
@@ -313,8 +362,29 @@ pub(crate) fn parse_nikon_makernote(
                     let trimmed = s.trim();
                     if let Ok(n) = trimmed.parse::<u32>() {
                         serial_key = Some(n);
-                    } else if !trimmed.is_empty() {
-                        serial_key = Some(0x60);
+                    }
+                }
+            }
+            TAG_MN_CROP_AREA => {
+                if let Some(vals) = mn_reader.entry_u16_list(entry, 4) {
+                    if vals.len() >= 4 {
+                        let w = u32::from(vals[2]);
+                        let h = u32::from(vals[3]);
+                        if w > 0 && h > 0 && summary.image_dims_exif.is_none() {
+                            summary.image_dims_exif = Some((w, h));
+                        }
+                    }
+                }
+            }
+            TAG_MN_SENSOR_PIXEL_SIZE => {
+                if let Some(vals) = mn_reader.entry_rational_list(entry, 2) {
+                    if let Some(&(num, den)) = vals.first() {
+                        if den > 0 && num > 0 {
+                            let pitch = f64::from(num) / f64::from(den);
+                            if pitch.is_finite() && (1.0..=20.0).contains(&pitch) {
+                                summary.sensor_pixel_pitch_um = Some(pitch);
+                            }
+                        }
                     }
                 }
             }
@@ -394,8 +464,12 @@ pub(crate) fn parse_nikon_makernote(
     }
 
     if let Some(ld) = lens_data_bytes {
-        if let Some(dist_m) = parse_nikon_lens_data_focus_distance(ld, serial_key, shutter_count) {
-            summary.focus_distance_m = Some(dist_m);
+        let is_manual = summary.focus_mode == FocusMode::Manual;
+        let (dist_m, is_inf) =
+            parse_nikon_lens_data_focus_distance(ld, serial_key, shutter_count, is_manual);
+        summary.is_infinity = is_inf;
+        if let Some(d) = dist_m {
+            summary.focus_distance_m = Some(d);
         }
     }
 
@@ -771,7 +845,8 @@ mod tests {
         let mut plain = vec![0u8; 0x60];
         plain[0..4].copy_from_slice(b"0802");
         plain[0x30..0x32].copy_from_slice(&27u16.to_le_bytes()); // Z MC 50mm f/2.8
-        plain[0x35] = 1; // Z-mount
+        plain[0x35] = 1; // firmware 1.x
+        plain[0x4C] = 1; // non-zero AF focus position
         plain[0x58] = 42; // non-zero steps from infinity
         // 0.1944 m => val = 80 + 12 * log2(0.1944) ≈ 51.644 => raw_u16 ≈ 13221
         let raw_dist: u16 = 13221;
@@ -784,9 +859,135 @@ mod tests {
         let dec = decrypt_nikon_data(&enc, 4, serial, count);
         assert_eq!(dec, plain);
 
-        let dist =
-            parse_nikon_lens_data_focus_distance(&enc, Some(serial), Some(count)).expect("dist");
+        let (dist, is_inf) =
+            parse_nikon_lens_data_focus_distance(&enc, Some(serial), Some(count), false);
+        assert!(!is_inf);
+        let dist = dist.expect("dist");
         assert!((dist - 0.1944).abs() < 0.002, "dist={dist}");
+    }
+
+    #[test]
+    fn nikon_lens_data_0802_0803_firmware2_infinity_garbage_and_ftz() {
+        let serial = 2001234u32;
+        let count = 15432u32;
+        let raw_dist: u16 = 13221; // ~0.1944 m
+
+        // 1. Z-mount lens with firmware 2.x (dec[0x35] == 2) on 0803 still decodes 0x4E
+        let mut fw2 = vec![0u8; 0x60];
+        fw2[0..4].copy_from_slice(b"0803");
+        fw2[0x30..0x32].copy_from_slice(&28u16.to_le_bytes()); // Z MC 105mm
+        fw2[0x35] = 2; // firmware 2.x
+        fw2[0x4C] = 5;
+        fw2[0x58] = 18;
+        fw2[0x4E..0x50].copy_from_slice(&raw_dist.to_le_bytes());
+        let enc_fw2 = decrypt_nikon_data(&fw2, 4, serial, count);
+        let (dist_fw2, inf_fw2) =
+            parse_nikon_lens_data_focus_distance(&enc_fw2, Some(serial), Some(count), false);
+        assert!(!inf_fw2);
+        assert!((dist_fw2.expect("fw2 dist") - 0.1944).abs() < 0.002);
+
+        // 2. Z-mount infinity (dec[0x58] == 0) returns (None, true)
+        let mut inf_plain = fw2.clone();
+        inf_plain[0x58] = 0;
+        let enc_inf = decrypt_nikon_data(&inf_plain, 4, serial, count);
+        assert_eq!(
+            parse_nikon_lens_data_focus_distance(&enc_inf, Some(serial), Some(count), false),
+            (None, true)
+        );
+
+        // 3. Garbage decryption (wrong serial) must NOT fall back to 0x0B
+        let (dist_bad, inf_bad) =
+            parse_nikon_lens_data_focus_distance(&enc_fw2, Some(serial + 1), Some(count), false);
+        assert_eq!((dist_bad, inf_bad), (None, false));
+
+        // 4. FTZ F-mount: lens_id == 0, old_all_zero == false, pad_all_zero == true, dec[0x5F] = 1
+        let mut ftz = vec![0u8; 0x60];
+        ftz[0..4].copy_from_slice(b"0802");
+        ftz[0x04] = 0x55; // non-zero old lens block
+        ftz[0x0B] = 80; // 0.01 * 10^(80/40) = 1.00 m
+        ftz[0x5F] = 0x01; // F-mount via FTZ
+        let enc_ftz = decrypt_nikon_data(&ftz, 4, serial, count);
+        let (dist_ftz, inf_ftz) =
+            parse_nikon_lens_data_focus_distance(&enc_ftz, Some(serial), Some(count), false);
+        assert!(!inf_ftz);
+        assert!((dist_ftz.expect("ftz dist") - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn nikon_crop_area_sensor_pixel_size_and_non_numeric_serial() {
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"Nikon\0");
+        mn.extend_from_slice(&[0x02, 0x10, 0x00, 0x00]);
+        let offset_base = mn.len();
+        mn.extend_from_slice(b"II");
+        mn.extend_from_slice(&u16_bytes(0x002A, true));
+        mn.extend_from_slice(&u32_bytes(8, true));
+
+        let mut crop_bytes = Vec::new();
+        for v in [0u16, 0, 8256, 5504] {
+            crop_bytes.extend_from_slice(&u16_bytes(v, true));
+        }
+        let mut pitch_bytes = Vec::new();
+        // 4.35 um = 435 / 100
+        pitch_bytes.extend_from_slice(&u32_bytes(435, true));
+        pitch_bytes.extend_from_slice(&u32_bytes(100, true));
+        pitch_bytes.extend_from_slice(&u32_bytes(435, true));
+        pitch_bytes.extend_from_slice(&u32_bytes(100, true));
+
+        let mut dummy_ld = vec![0u8; 0x60];
+        dummy_ld[0..4].copy_from_slice(b"0802");
+        dummy_ld[0x30..0x32].copy_from_slice(&27u16.to_le_bytes());
+        dummy_ld[0x4C] = 1;
+        dummy_ld[0x58] = 42;
+        dummy_ld[0x4E..0x50].copy_from_slice(&13221u16.to_le_bytes());
+        let enc_ld = decrypt_nikon_data(&dummy_ld, 4, 0x60, 100);
+
+        build_ifd(
+            &mut mn,
+            &[
+                RawIfdEntry {
+                    tag: TAG_MN_SERIAL_NUMBER,
+                    field_type: 2,
+                    count: 6,
+                    inline_or_data: b"NO_SN\0".to_vec(),
+                },
+                RawIfdEntry {
+                    tag: TAG_MN_CROP_AREA,
+                    field_type: 3,
+                    count: 4,
+                    inline_or_data: crop_bytes,
+                },
+                RawIfdEntry {
+                    tag: TAG_MN_SENSOR_PIXEL_SIZE,
+                    field_type: 5,
+                    count: 2,
+                    inline_or_data: pitch_bytes,
+                },
+                RawIfdEntry {
+                    tag: TAG_MN_SHUTTER_COUNT,
+                    field_type: 4,
+                    count: 1,
+                    inline_or_data: u32_bytes(100, true),
+                },
+                RawIfdEntry {
+                    tag: TAG_MN_LENS_DATA,
+                    field_type: 7,
+                    count: enc_ld.len() as u32,
+                    inline_or_data: enc_ld,
+                },
+            ],
+            0,
+            true,
+            offset_base,
+        );
+
+        let mut summary = NikonExifSummary::default();
+        parse_nikon_makernote(&mn, &mut summary);
+        assert_eq!(summary.image_dims_exif, Some((8256, 5504)));
+        assert!((summary.sensor_pixel_pitch_um.expect("pitch") - 4.35).abs() < 1e-6);
+        // Non-numeric serial must NOT fall back to 0x60
+        assert_eq!(summary.focus_distance_m, None);
+        assert!(!summary.is_infinity);
     }
 
     #[test]
@@ -795,7 +996,9 @@ mod tests {
         let mut ld0100 = vec![0u8; 16];
         ld0100[0..4].copy_from_slice(b"0100");
         ld0100[0x09] = 80;
-        let d100 = parse_nikon_lens_data_focus_distance(&ld0100, None, None).expect("0100");
+        let (d100, inf100) = parse_nikon_lens_data_focus_distance(&ld0100, None, None, false);
+        assert!(!inf100);
+        let d100 = d100.expect("0100");
         assert!((d100 - 1.0).abs() < 1e-4, "d100={d100}");
 
         let serial = 5012345u32;
@@ -805,16 +1008,20 @@ mod tests {
         plain201[0..4].copy_from_slice(b"0201");
         plain201[0x09] = 80;
         let enc201 = decrypt_nikon_data(&plain201, 4, serial, count);
-        let d201 =
-            parse_nikon_lens_data_focus_distance(&enc201, Some(serial), Some(count)).expect("0201");
+        let (d201, inf201) =
+            parse_nikon_lens_data_focus_distance(&enc201, Some(serial), Some(count), false);
+        assert!(!inf201);
+        let d201 = d201.expect("0201");
         assert!((d201 - 1.0).abs() < 1e-4, "d201={d201}");
 
         let mut plain204 = vec![0u8; 20];
         plain204[0..4].copy_from_slice(b"0204");
         plain204[0x0A] = 80;
         let enc204 = decrypt_nikon_data(&plain204, 4, serial, count);
-        let d204 =
-            parse_nikon_lens_data_focus_distance(&enc204, Some(serial), Some(count)).expect("0204");
+        let (d204, inf204) =
+            parse_nikon_lens_data_focus_distance(&enc204, Some(serial), Some(count), false);
+        assert!(!inf204);
+        let d204 = d204.expect("0204");
         assert!((d204 - 1.0).abs() < 1e-4, "d204={d204}");
     }
 }

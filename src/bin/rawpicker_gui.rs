@@ -752,6 +752,7 @@ struct RawPickerApp {
     dcp_list_cache: HashMap<(String, String), Vec<PathBuf>>,
     black_level_fix_enabled: bool,
     display_color_space: ColorSpace,
+    wet_lens: optics::WetLensDiopter,
     color_tex_seq: u64,
     show_af_box: bool,
     show_heatmap: bool,
@@ -991,6 +992,7 @@ impl RawPickerApp {
             dcp_list_cache: HashMap::new(),
             black_level_fix_enabled: true,
             display_color_space: ColorSpace::Srgb,
+            wet_lens: optics::WetLensDiopter::None,
             color_tex_seq: 0,
             show_af_box: true,
             show_heatmap: false,
@@ -5691,10 +5693,12 @@ impl RawPickerApp {
             .map(|a| a.crop_rect.2)
             .or_else(|| photo.exif.image_dims_exif.map(|(w, _)| w as usize))
             .unwrap_or(photo.orig_w);
-        let optics_report = optics::analyze_optics_from_exif(
+        let mut wet_lens_edit = self.wet_lens;
+        let optics_report = optics::analyze_optics_from_exif_with_wet_lens(
             &photo.exif,
             sensor_image_w,
             OpticsMedium::Underwater,
+            self.wet_lens,
         );
 
         let filename = photo
@@ -6103,10 +6107,7 @@ impl RawPickerApp {
                 });
                 ui.add_space(6.0);
 
-                let has_macro_dist = !opt.is_infinity
-                    && opt
-                        .magnification
-                        .is_some_and(|m| m >= optics::MACRO_VERDICT_MIN_MAGNIFICATION);
+                let has_macro_dist = opt.verdict.target_range().is_some();
 
                 let source_tag = match opt.effective_source {
                     optics::EffectiveApertureSource::EstimatedFromMagnification
@@ -6115,15 +6116,36 @@ impl RawPickerApp {
                     optics::EffectiveApertureSource::NikonExif
                     | optics::EffectiveApertureSource::SonyFNumber2 => "",
                 };
-                ui.label(
-                    egui::RichText::new(if has_macro_dist {
-                        "Effective Aperture"
-                    } else {
-                        "Aperture vs. Diffraction Limit"
-                    })
-                    .font(egui::FontId::proportional(11.5))
-                    .color(ui::theme::ON_SURFACE_VARIANT),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(if has_macro_dist {
+                            "Effective Aperture"
+                        } else {
+                            "Aperture vs. Diffraction Limit"
+                        })
+                        .font(egui::FontId::proportional(11.5))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("optics_wet_lens")
+                            .width(62.0)
+                            .selected_text(wet_lens_edit.label())
+                            .show_ui(ui, |ui| {
+                                for opt_wl in optics::WetLensDiopter::ALL {
+                                    ui.selectable_value(
+                                        &mut wet_lens_edit,
+                                        opt_wl,
+                                        opt_wl.label(),
+                                    );
+                                }
+                            });
+                        ui.label(
+                            egui::RichText::new("Wet")
+                                .font(egui::FontId::proportional(10.5))
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                        );
+                    });
+                });
                 ui.add_space(2.0);
 
                 // Log-scale aperture range bar with floating current-aperture label & 12px dot
@@ -6142,9 +6164,11 @@ impl RawPickerApp {
                     ui::theme::SURFACE_HIGHEST,
                 );
                 let f_min = 2.0_f64;
-                let f_max = if opt.effective_f_number > 16.0
+                let f_max = if opt.effective_f_number >= 16.0
                     || opt.verdict.target_range().is_some_and(|(_, hi)| hi > 16.0)
-                    || opt.body_thresholds.is_some_and(|t| t.slight_n_eff > 14.0)
+                    || opt
+                        .body_thresholds
+                        .is_some_and(|t| t.slight_n_eff > 14.0 || t.soft_n_eff > 15.0)
                 {
                     32.0_f64
                 } else {
@@ -6324,6 +6348,7 @@ impl RawPickerApp {
                 let is_est_mag = opt.magnification_source
                     == Some(optics::MagnificationSource::EstimatedFromFocusDistance);
                 let est_prefix = if is_est_mag { "~" } else { "" };
+                let wet_active = self.wet_lens != optics::WetLensDiopter::None;
                 let dist_col = if opt.focus_distance_m.is_some() {
                     ui::theme::ON_SURFACE
                 } else {
@@ -6331,8 +6356,19 @@ impl RawPickerApp {
                 };
                 let dist_str = opt
                     .focus_distance_m
-                    .map(|d| format!("{d:.2} m"))
+                    .map(|d| {
+                        if wet_active {
+                            format!("~{d:.2} m")
+                        } else {
+                            format!("{d:.2} m")
+                        }
+                    })
                     .unwrap_or_else(|| "\u{2014}".to_owned());
+                let dist_sub = if wet_active && opt.focus_distance_m.is_some() {
+                    Some(self.wet_lens.label())
+                } else {
+                    None
+                };
                 let mag_opt = opt.magnification.filter(|&m| m > 1e-4);
                 let mag_col = if mag_opt.is_some() {
                     if is_est_mag {
@@ -6352,21 +6388,43 @@ impl RawPickerApp {
                         }
                     })
                     .unwrap_or_else(|| "\u{2014}".to_owned());
-                let dof_str = opt
-                    .shot_balanced_dof_mm
-                    .map(|d| format!("{est_prefix}{d:.2} mm"))
-                    .unwrap_or_else(|| "\u{2014}".to_owned());
-                let dof_col = if opt.shot_balanced_dof_mm.is_some() {
-                    match opt.verdict {
-                        optics::ApertureVerdict::Optimal { .. } => ui::theme::PRIMARY,
-                        optics::ApertureVerdict::ShallowDof { .. }
-                        | optics::ApertureVerdict::StoppedDown { .. } => ui::theme::AMBER,
-                        optics::ApertureVerdict::DiffractionLimited { .. } => ui::theme::REJECT,
-                        optics::ApertureVerdict::DiffractionOnly { .. } => ui::theme::ON_SURFACE,
-                    }
-                } else {
-                    ui::theme::ON_SURFACE_VARIANT
-                };
+                let (dof_str, dof_col, dof_sub, dof_tip) =
+                    if let Some(d) = opt.shot_balanced_dof_mm {
+                        let col = match opt.verdict {
+                            optics::ApertureVerdict::Optimal { .. } => ui::theme::PRIMARY,
+                            optics::ApertureVerdict::ShallowDof { .. }
+                            | optics::ApertureVerdict::StoppedDown { .. } => ui::theme::AMBER,
+                            optics::ApertureVerdict::DiffractionLimited { .. } => ui::theme::REJECT,
+                            optics::ApertureVerdict::DiffractionOnly { .. } => {
+                                ui::theme::ON_SURFACE
+                            }
+                        };
+                        let tip = if is_est_mag && mag_opt.is_some() {
+                            Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)")
+                        } else {
+                            None
+                        };
+                        (format!("{est_prefix}{d:.2} mm"), col, None, tip)
+                    } else if let Some(std_dof) = opt.standard_dof {
+                        let s = match std_dof {
+                            optics::StandardDofResult::FiniteMm(mm) => {
+                                if mm >= 1000.0 {
+                                    format!("~{:.2} m", mm / 1000.0)
+                                } else {
+                                    format!("~{mm:.1} mm")
+                                }
+                            }
+                            optics::StandardDofResult::HyperfocalInfinity => "\u{221E}".to_owned(),
+                        };
+                        (
+                            s,
+                            ui::theme::ON_SURFACE,
+                            Some("std CoC"),
+                            Some("Standard Circle-of-Confusion DoF (CoC = 0.03 mm \u{00D7} sensor_width / 36 mm)"),
+                        )
+                    } else {
+                        ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT, None, None)
+                    };
                 let mag_sub = if is_est_mag && mag_opt.is_some() {
                     Some("\u{00B1}10\u{2013}15% est.")
                 } else {
@@ -6378,9 +6436,9 @@ impl RawPickerApp {
                     None
                 };
                 let tiles: [(&str, String, egui::Color32, Option<&str>, Option<&str>); 3] = [
-                    ("Focus Dist.", dist_str, dist_col, None, None),
+                    ("Focus Dist.", dist_str, dist_col, dist_sub, None),
                     ("Magnification", mag_str, mag_col, mag_sub, est_tip),
-                    ("Depth of Field", dof_str, dof_col, None, est_tip),
+                    ("Depth of Field", dof_str, dof_col, dof_sub, dof_tip),
                 ];
 
                 ui.columns(3, |cols| {
@@ -6683,6 +6741,10 @@ impl RawPickerApp {
                 );
             }
         });
+
+        if wet_lens_edit != self.wet_lens {
+            self.wet_lens = wet_lens_edit;
+        }
 
         if tone_changed && raw_active {
             self.raw_exposure_ev = ev_edit;
