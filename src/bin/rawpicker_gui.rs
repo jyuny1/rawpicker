@@ -27,7 +27,7 @@ use rawpicker::color::{self, ColorSpace};
 use rawpicker::cube_lut::{self, CubeLut};
 use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::export_jpg::{self, ExportJpgOptions, ResizeLongEdge};
-use rawpicker::focus::{self, BayerLayout, FocusParams, Order, ReferenceStats, RegionState};
+use rawpicker::focus::{self, BayerLayout, FocusParams, Order, ReferenceStats};
 use rawpicker::focus_gpu::{
     DevelopColorMode, FocusGpuEngine, RawDevelopOutput, RawDevelopParams, ToneAdjustments,
 };
@@ -230,7 +230,6 @@ struct HeatmapCell {
 
 #[derive(Clone)]
 struct AnalysisMetrics {
-    af_state: RegionState,
     af_ln_r: Option<f64>,
     af_clipped_warn: bool,
     low_snr: bool,
@@ -241,8 +240,6 @@ struct AnalysisMetrics {
     black_level_fix_ms: Option<f64>,
     crop_rect: (usize, usize, usize, usize),
     cells: Vec<HeatmapCell>,
-    heatmap_p50: Option<f64>,
-    heatmap_top: Option<f64>,
 }
 
 struct PyramidLevelData {
@@ -327,7 +324,6 @@ struct PreviewPayload {
     orig_h: usize,
     oriented_w: usize,
     oriented_h: usize,
-    preview_ms: f64,
 }
 
 struct AnalysisPayload {
@@ -664,7 +660,6 @@ struct CachedPhoto {
     orig_h: usize,
     oriented_w: usize,
     oriented_h: usize,
-    preview_ms: f64,
     analysis: Option<AnalysisMetrics>,
     analysis_error: Option<String>,
 }
@@ -2097,7 +2092,6 @@ impl RawPickerApp {
                         entry.orig_h = payload.orig_h;
                         entry.oriented_w = payload.oriented_w;
                         entry.oriented_h = payload.oriented_h;
-                        entry.preview_ms = payload.preview_ms;
                     } else {
                         self.evict_farthest_if_full();
                         self.cache.push_front(CachedPhoto {
@@ -2112,7 +2106,6 @@ impl RawPickerApp {
                             orig_h: payload.orig_h,
                             oriented_w: payload.oriented_w,
                             oriented_h: payload.oriented_h,
-                            preview_ms: payload.preview_ms,
                             analysis: None,
                             analysis_error: None,
                         });
@@ -2501,7 +2494,6 @@ impl RawPickerApp {
             orig_h: payload.orig_h,
             oriented_w: payload.oriented_w,
             oriented_h: payload.oriented_h,
-            preview_ms: payload.develop_ms,
             analysis: Some(payload.analysis),
             analysis_error: None,
         };
@@ -4943,13 +4935,13 @@ impl RawPickerApp {
                         );
 
                         ui.add_space(16.0);
-                        // Format pills (.NEF .ARW .CR3 .ORF)
+                        // Format pills (.NEF .ARW .CR2 .CR3 .ORF)
                         ui.horizontal(|ui| {
-                            let pill_row_w = 4.0 * 52.0 + 3.0 * 8.0;
+                            let pill_row_w = 5.0 * 52.0 + 4.0 * 8.0;
                             let pad = ((ui.available_width() - pill_row_w) * 0.5).max(0.0);
                             ui.add_space(pad);
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            for ext in [".NEF", ".ARW", ".CR3", ".ORF"] {
+                            for ext in [".NEF", ".ARW", ".CR2", ".CR3", ".ORF"] {
                                 let (r, _) = ui.allocate_exact_size(
                                     egui::vec2(52.0, 24.0),
                                     egui::Sense::hover(),
@@ -9413,7 +9405,6 @@ fn decode_and_send_embedded_jpeg(
     evt_tx: &mpsc::Sender<WorkerEvent>,
     egui_ctx: &egui::Context,
 ) -> bool {
-    let t_s1 = Instant::now();
     let Some(jpg_bytes) = meta::extract_largest_jpeg(bytes) else {
         let _ = evt_tx.send(WorkerEvent::PreviewError {
             job_id,
@@ -9441,7 +9432,6 @@ fn decode_and_send_embedded_jpeg(
         build_jpeg_pyramid_levels(&rgb_full, orig_w, orig_h, exif.orientation);
     let min_send_level = if eager_full_res { 0 } else { 1 };
     let pyramid_bundle = build_pyramid_bundle_from_levels(&levels, max_texture_side, min_send_level);
-    let preview_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
 
     *resident_pyramid = Some(ResidentPyramid {
         path: path.to_path_buf(),
@@ -9466,7 +9456,6 @@ fn decode_and_send_embedded_jpeg(
         orig_h,
         oriented_w,
         oriented_h,
-        preview_ms,
     })));
     egui_ctx.request_repaint();
     true
@@ -11483,13 +11472,9 @@ fn analyze_decoded_raw(
     let fr = &an.frame[oi];
 
     let mut cells = Vec::new();
-    let mut gated_ln_r = Vec::new();
     for (idx, c) in an.cells.iter().enumerate() {
         if let (Some(ln_r), Some(se_cov)) = (fr.cell_frame_ln_r[idx], fr.cell_frame_se[idx]) {
             if ln_r.is_finite() && se_cov.is_finite() && se_cov <= HEATMAP_SE_KEEP {
-                if se_cov <= HEATMAP_SE_GATED {
-                    gated_ln_r.push(ln_r);
-                }
                 cells.push(HeatmapCell {
                     x0: c.x0,
                     y0: c.y0,
@@ -11503,12 +11488,7 @@ fn analyze_decoded_raw(
         }
     }
 
-    gated_ln_r.sort_unstable_by(f64::total_cmp);
-    let heatmap_p50 = quantile_opt(&gated_ln_r, 0.50);
-    let heatmap_top = fr.peak_ln_r.or_else(|| quantile_opt(&gated_ln_r, 0.95));
-
     Ok(AnalysisMetrics {
-        af_state: af.aggregate.state,
         af_ln_r: af.aggregate.ln_r,
         af_clipped_warn: af.af_clipped_warn,
         low_snr: af.low_snr,
@@ -11519,8 +11499,6 @@ fn analyze_decoded_raw(
         black_level_fix_ms,
         crop_rect,
         cells,
-        heatmap_p50,
-        heatmap_top,
     })
 }
 
@@ -11541,20 +11519,6 @@ fn run_stage2_analysis(
         gpu_engine,
         black_level_fix_enabled,
     )
-}
-
-fn quantile_opt(sorted: &[f64], q: f64) -> Option<f64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    if sorted.len() == 1 {
-        return Some(sorted[0]);
-    }
-    let idx = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
-    let lo = idx.floor() as usize;
-    let hi = idx.ceil() as usize;
-    let frac = idx - lo as f64;
-    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
 }
 
 fn is_supported_raw_file(path: &Path) -> bool {

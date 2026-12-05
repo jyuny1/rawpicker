@@ -268,13 +268,13 @@ Anchored `280px` floating popover (`bg: #1e2023`, `border: 1px #3c4a42`, `rounde
 
 ### 5.8 Empty & Welcome State (Screen 12 · `256191117f764b44a462391b25683618`)
 - On launch with no folder loaded, Right Inspector and Bottom Filmstrip are hidden; TopNavBar shows the solid `#10b981` `Open` CTA button beside muted `No folder loaded` status text, with view/export controls disabled.
-- Centered `460px` Welcome Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`): emerald emblem, title `rawpicker`, 4 format pills (`.NEF` | `.ARW` | `.CR3` | `.ORF`), solid `#10b981` `Open RAW File...` CTA (native file dialog filtering `.NEF`/`.ARW`/`.CR2`/`.CR3`/`.ORF` that loads the picked file's parent folder), and mono CLI hint (`rawpicker /path/to/raws`). No dashed drag-and-drop frame.
+- Centered `460px` Welcome Card (`bg: #1a1c1f`, `border: 1px #3c4a42`, `rounded: 12px`): emerald emblem, title `rawpicker`, 5 format pills (`.NEF` | `.ARW` | `.CR2` | `.CR3` | `.ORF`), solid `#10b981` `Open RAW File...` CTA (native file dialog filtering `.NEF`/`.ARW`/`.CR2`/`.CR3`/`.ORF` that loads the picked file's parent folder), and mono CLI hint (`rawpicker /path/to/raws`). No dashed drag-and-drop frame.
 
 ### 5.9 System States, Metrics, Thresholds & Badge Matrix (Screens 13 & 14)
 Canonical reference sheets: **Screen 13** (`a7b32ac23a8d4443b6160da81687656e`, System States, Feedback & Overlays) and **Screen 14** (`9d33c5c941d54db48db83b97673745f5`, Metrics, Thresholds & Badge States).
 
 - **Mutually Exclusive Viewport Overlays:** `RAW Clip [C]` (highlight red / shadow blue), `MF` amber badge, multi-point AF grid, and `200% · Pan Active` zoom HUD.
-- **Loading, Progress & Error States:** Viewport bottom-left GPU develop spinner (`Developing 14-bit RAW on GPU...`), Inspector `Analyzing 14-bit RAW...`, TopNavBar `Thumbs: i/N`, Grid `Analyze All` inline progress bar, global dark Toast (`#fc7c78` error / `#4edea3` success), Drive OAuth warning banners (`OAuth client JSON not imported` / `Re-authentication required`), and Grid Filtered Empty State with `Reset Filters` button.
+- **Loading, Progress & Error States:** Viewport bottom-left GPU develop spinner (`Developing 14-bit RAW on GPU...`), TopNavBar `Thumbs: i/N`, Grid `Analyze All` inline progress bar, global dark Toast (`#fc7c78` error / `#4edea3` success), Drive OAuth warning banners (`OAuth client JSON not imported` / `Re-authentication required`), and Grid Filtered Empty State with `Reset Filters` button.
 - **Optics `EffectiveApertureSource` & 6-Tier `SharpnessBand` (`src/optics.rs`):**
   - `EffectiveApertureSource` short tags: `NikonExif` / `SonyFNumber2` → `cam` (no suffix in header), `EstimatedFromMagnification` / `EstimatedFromBellowsRatio` → `est` (`(est)`), `NominalOnly` → `nom` (`(nom)`).
   - 6-tier `SharpnessBand`: `Clear`, `Slight softening`, `Starting to soften`, `Soft`, `Obviously soft`, `Severe`.
