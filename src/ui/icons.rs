@@ -11,13 +11,10 @@ pub enum Icon {
     Single,
     Download,
     MoreHoriz,
-    Sort,
     Focus,
     Heatmap,
-    FitScreen,
     Check,
     Close,
-    ChevronDown,
     Info,
     Cloud,
 }
@@ -98,13 +95,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(c, r, color);
             painter.circle_filled(pos2(c.x + dx, c.y), r, color);
         }
-        Icon::Sort => {
-            let x0 = c.x - s * 0.30;
-            let dy = s * 0.22;
-            painter.line_segment([pos2(x0, c.y - dy), pos2(x0 + s * 0.60, c.y - dy)], stroke);
-            painter.line_segment([pos2(x0, c.y), pos2(x0 + s * 0.42, c.y)], stroke);
-            painter.line_segment([pos2(x0, c.y + dy), pos2(x0 + s * 0.24, c.y + dy)], stroke);
-        }
         Icon::Focus => {
             let r = rect.shrink(s * 0.14);
             paint_corner_brackets(painter, r, r.width() * 0.26, stroke);
@@ -121,12 +111,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 painter.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(sw * 0.75, color));
             }
         }
-        Icon::FitScreen => {
-            let r = rect.shrink(s * 0.16);
-            paint_corner_brackets(painter, r, r.width() * 0.28, stroke);
-            let inner = rect.shrink(s * 0.33);
-            painter.rect_stroke(inner, CornerRadius::same(1), Stroke::new(sw * 0.85, color), egui::StrokeKind::Middle);
-        }
         Icon::Check => {
             let p1 = pos2(c.x - s * 0.26, c.y + s * 0.02);
             let p2 = pos2(c.x - s * 0.06, c.y + s * 0.22);
@@ -138,12 +122,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let d = s * 0.24;
             painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
             painter.line_segment([pos2(c.x + d, c.y - d), pos2(c.x - d, c.y + d)], stroke);
-        }
-        Icon::ChevronDown => {
-            let hw = s * 0.22;
-            let hh = s * 0.11;
-            painter.line_segment([pos2(c.x - hw, c.y - hh), pos2(c.x, c.y + hh)], stroke);
-            painter.line_segment([pos2(c.x, c.y + hh), pos2(c.x + hw, c.y - hh)], stroke);
         }
         Icon::Info => {
             painter.circle_stroke(c, s * 0.34, stroke);

@@ -48,7 +48,7 @@ pub fn studio_segmented_control<T: Copy + PartialEq>(
         outer_rect,
         CornerRadius::same(7),
         theme::SURFACE_LOWEST,
-        Stroke::new(1.0, theme::OUTLINE_VARIANT),
+        Stroke::new(1.0_f32, theme::OUTLINE_VARIANT),
         StrokeKind::Inside,
     );
 
@@ -182,7 +182,7 @@ pub fn studio_toggle_pill(
         rect,
         CornerRadius::same(6),
         bg,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
 
@@ -251,7 +251,7 @@ pub fn studio_cta_button(
         rect,
         CornerRadius::same(6),
         bg,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
 
@@ -285,7 +285,7 @@ pub fn studio_icon_button(ui: &mut Ui, icon: Icon, active: bool, tooltip: &str) 
         rect,
         CornerRadius::same(6),
         bg,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
     paint_icon(ui.painter(), rect.shrink(6.0), icon, fg);
@@ -308,7 +308,7 @@ pub fn studio_switch(ui: &mut Ui, on: &mut bool, accent: Color32, label_for_a11y
         rect,
         CornerRadius::same(9),
         track_fill,
-        Stroke::new(1.0, border),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
     let knob_x = if *on {
@@ -416,7 +416,7 @@ pub fn studio_slider(
         pos2(thumb_x, cy),
         5.0,
         thumb_fill,
-        Stroke::new(2.0, theme::SURFACE_LOWEST),
+        Stroke::new(2.0_f32, theme::SURFACE_LOWEST),
     );
 
     resp
@@ -521,7 +521,7 @@ pub fn studio_kelvin_slider(
             let tick_x = track_left + as_shot_t * track_w;
             ui.painter().line_segment(
                 [pos2(tick_x, cy - 3.5), pos2(tick_x, cy + 3.5)],
-                Stroke::new(1.0, theme::ON_SURFACE_VARIANT.gamma_multiply(0.7)),
+                Stroke::new(1.0_f32, theme::ON_SURFACE_VARIANT.gamma_multiply(0.7)),
             );
         }
     } else {
@@ -543,7 +543,7 @@ pub fn studio_kelvin_slider(
         pos2(thumb_x, cy),
         5.0,
         thumb_fill,
-        Stroke::new(2.0, theme::SURFACE_LOWEST),
+        Stroke::new(2.0_f32, theme::SURFACE_LOWEST),
     );
 
     resp
@@ -553,7 +553,7 @@ pub fn studio_kelvin_slider(
 pub fn studio_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::SURFACE_LOW)
-        .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
+        .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(12))
 }
@@ -562,7 +562,7 @@ pub fn studio_card_frame() -> egui::Frame {
 pub fn studio_amber_card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::AMBER_CARD_BG)
-        .stroke(Stroke::new(1.0, theme::AMBER_BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::AMBER_BORDER))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(12))
 }
@@ -598,24 +598,6 @@ pub fn paint_bottom_gradient(painter: &egui::Painter, rect: Rect, height: f32) {
     });
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(Shape::mesh(mesh));
-}
-
-/// Styled `<kbd>` chip + label pair for the Bottom Status Bar.
-pub fn paint_kbd_hint(ui: &mut Ui, key: &str, action: &str) {
-    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let kbd_text = format!("[{key}]");
-        ui.label(
-            egui::RichText::new(kbd_text)
-                .font(font_mono(11.0))
-                .color(theme::ON_SURFACE_VARIANT),
-        );
-        ui.label(
-            egui::RichText::new(action)
-                .font(font_mono(11.0))
-                .color(theme::OUTLINE),
-        );
-    });
 }
 
 /// Full-viewport dimmed modal scrim + centered dialog container (`DESIGN.md §5.4 & §7.2`).
@@ -654,7 +636,7 @@ pub fn show_studio_modal(
         .show(ctx, |ui| {
             let modal_frame = egui::Frame::new()
                 .fill(theme::SURFACE_LOW)
-                .stroke(Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
                 .corner_radius(CornerRadius::same(12))
                 .shadow(theme::popup_shadow());
 
