@@ -3401,6 +3401,11 @@ mod tests {
 
     #[test]
     fn gpu_focus_merged_passes_match_cpu_reference() {
+        // Headless Windows CI only exposes Microsoft Basic Render Driver (WARP),
+        // which crashes with STATUS_ACCESS_VIOLATION on compute pipeline tests.
+        if cfg!(windows) && std::env::var_os("CI").is_some() {
+            return;
+        }
         let Ok(mut gpu) = FocusGpuEngine::new() else {
             return;
         };

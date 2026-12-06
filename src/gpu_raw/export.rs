@@ -1577,6 +1577,11 @@ mod tests {
 
     #[test]
     fn gpu_export_synthetic_orient_resize_and_usm_smoke() {
+        // Headless Windows CI only exposes Microsoft Basic Render Driver (WARP),
+        // which crashes with STATUS_ACCESS_VIOLATION on compute pipeline tests.
+        if cfg!(windows) && std::env::var_os("CI").is_some() {
+            return;
+        }
         let Ok(mut gpu) = GpuExportEngine::new() else {
             return;
         };
