@@ -1,8 +1,10 @@
 //! Pure-Rust fast Nikon Lossless Compressed (`34713`) NEF decoder with:
-//! - Zero-copy 64-bit sliding-pointer bitreader (Fabian Giesen MSB-first design;
-//!   avoids `rawler`'s 50 MB strip copy)
-//! - Branchless 8-bit `Huff8Entry` lookup table (`2 KiB`, L1D-resident, `OnceLock`) —
-//!   zero branch mispredictions across all 12-bit and 14-bit diff categories (`0..=14`)
+//! - 14-bit `u16` fused Huffman + extra-bits LUT (`[u16; 16384]` = `32 KiB`, L1D-resident,
+//!   `OnceLock`), covering `len = 0..=10` (`diff ∈ [-1023, +1023]`, ~97–99% of Z8/Z9 pixels)
+//!   in a single table lookup
+//! - Inline 8-bit `huff8` fallback for `len >= 11` (no `#[cold]` / `#[inline(never)]` call)
+//! - Local-register 64-bit MSB-first bitstream (`pos`, `buf`, `bits`) refilling only when
+//!   `bits < 22` (~once every 5 pixels), zero copy (avoids `rawler`'s 50 MB strip copy)
 //! - 2-pixel unrolled row decoder with branch-free horizontal predictors
 //! - Const-generic fused 4-bin Nikon Z8/Z9 black-level notch histogram counting
 //! - Periodic (every 128 rows) atomic generation cancellation
@@ -22,6 +24,15 @@ use crate::black_level_fix::{self, BlackLevelFixResult};
 use crate::decode::detect_bayer_layout;
 use crate::meta::quirks;
 use crate::nef_writer::{self, NIKON_TREE};
+
+/// Number of top bits indexed by the fused Huffman + extra-bits lookup table.
+/// `2^14 = 16384` entries × 2 bytes = `32 KiB` (fits inside Ryzen 32 KiB L1D cache).
+const LUT_BITS: u32 = 14;
+const LUT_SIZE: usize = 1 << LUT_BITS;
+
+/// Maximum bits required to decode a single lossless Nikon symbol:
+/// `max_code_len (8) + max_extra_len (14) = 22`.
+const MAX_SYMBOL_BITS: u32 = 22;
 
 /// Optional generation-based cancellation token checked before decode and every 128 rows.
 #[derive(Clone, Copy)]
@@ -56,46 +67,39 @@ pub struct FastNefOutput {
     pub bl_fix: Option<BlackLevelFixResult>,
 }
 
-/// Compact 8-byte entry for branchless Nikon lossless Huffman + diff decoding.
-/// 256 entries × 8 bytes = `2 KiB` total, fitting effortlessly in L1D cache.
+/// Precomputed 14-bit fused `u16` LUT (`32 KiB`) + 8-bit `huff8` fallback (`512 B`).
 ///
-/// For `extra_len = k in 0..=14`:
-/// - `code_len`: Huffman prefix bit length (`2..=8`)
-/// - `total_len`: `code_len + k` (`2..=22`)
-/// - `shift_r`: `63 - k` (`49..=63`); `((buf << code_len) >> 1) >> shift_r` extracts `k` bits
-///   (and yields `0` cleanly when `k == 0` with no branch and no shift overflow)
-/// - `half`: `0` when `k == 0`, else `1 << (k - 1)`
-/// - `neg_adj`: `0` when `k == 0`, else `-((1 << k) - 1)`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Huff8Entry {
-    code_len: u8,
-    total_len: u8,
-    shift_r: u8,
-    _pad: u8,
-    half: u16,
-    neg_adj: i16,
+/// `fused` entry encoding (`u16`):
+/// - `0u16` => slow path (`code_len + extra_len > 14`, i.e. `extra_len >= 11` on 14-bit)
+/// - Nonzero => `((total_bits as u16) << 11) | ((diff + 1024) as u16 & 0x07FF)`
+///   where `total_bits ∈ [2, 14]` and `diff ∈ [-1023, +1023]` (`diff + 1024 ∈ [1, 2047]`).
+struct FastLosslessLut {
+    fused: Box<[u16; LUT_SIZE]>,
+    huff8: [(u8, u8); 256],
 }
 
-static HUFF8_12: OnceLock<[Huff8Entry; 256]> = OnceLock::new();
-static HUFF8_14: OnceLock<[Huff8Entry; 256]> = OnceLock::new();
+static LUT_12: OnceLock<FastLosslessLut> = OnceLock::new();
+static LUT_14: OnceLock<FastLosslessLut> = OnceLock::new();
 
-fn build_huff8_table(table_index: usize) -> [Huff8Entry; 256] {
+#[inline(always)]
+fn extend_diff(extra: u32, len: u32) -> i32 {
+    // Nikon lossless (`shl == 0`) sign extension for `len in 1..=14`:
+    // If MSB (`bit len - 1`) is 0, subtract `(1 << len) - 1`; otherwise keep `extra`.
+    let neg_mask = !(((extra as i32) << (32 - len)) >> 31);
+    (extra as i32) + (neg_mask & (1 - (1i32 << len)))
+}
+
+fn build_lossless_lut(table_index: usize) -> FastLosslessLut {
     assert!(
         table_index == 2 || table_index == 5,
-        "Huff8Entry only supports lossless tables 2 (12-bit) and 5 (14-bit)"
+        "FastLosslessLut only supports lossless tables 2 (12-bit) and 5 (14-bit)"
     );
     let tree = &NIKON_TREE[table_index];
     let code_lengths = &tree[0];
     let symbols = &tree[1];
 
-    let mut table = [Huff8Entry {
-        code_len: 0,
-        total_len: 0,
-        shift_r: 63,
-        _pad: 0,
-        half: 0,
-        neg_adj: 0,
-    }; 256];
+    let mut fused = vec![0u16; LUT_SIZE];
+    let mut huff8 = [(0u8, 0u8); 256];
 
     let mut code: u32 = 0;
     let mut sym_idx: usize = 0;
@@ -105,29 +109,49 @@ fn build_huff8_table(table_index: usize) -> [Huff8Entry; 256] {
         for _ in 0..count {
             let symbol = symbols[sym_idx];
             sym_idx += 1;
-            let k = symbol & 0x0F;
+            let extra_len = symbol & 0x0F;
             let shl = symbol >> 4;
             debug_assert_eq!(shl, 0, "lossless Nikon table must have shl == 0");
-            debug_assert!(k <= 14, "lossless Nikon extra_len must be <= 14");
+            debug_assert!(extra_len <= 14, "lossless Nikon extra_len must be <= 14");
 
-            let entry = Huff8Entry {
-                code_len: bit_len,
-                total_len: bit_len + k,
-                shift_r: 63 - k,
-                _pad: 0,
-                half: if k == 0 { 0 } else { 1u16 << (k - 1) },
-                neg_adj: if k == 0 {
-                    0
+            // Populate 8-bit Huffman fallback table.
+            let huff_shift = 8 - bit_len;
+            let huff_prefix = (code as usize) << huff_shift;
+            let huff_fill = 1usize << huff_shift;
+            for s in 0..huff_fill {
+                huff8[huff_prefix | s] = (bit_len, extra_len);
+            }
+
+            // Populate 14-bit fused `u16` table whenever `bit_len + extra_len <= 14`.
+            let total_bits = bit_len + extra_len;
+            if total_bits <= LUT_BITS as u8 {
+                assert!(
+                    extra_len <= 10 && total_bits <= 14,
+                    "u16 fused LUT requires extra_len <= 10 (|diff| <= 1023) and total_bits <= 14"
+                );
+                let shift = (LUT_BITS as u8 - total_bits) as usize;
+                let fill = 1usize << shift;
+                if extra_len == 0 {
+                    let entry = ((total_bits as u16) << 11) | 1024u16;
+                    let prefix = (code as usize) << shift;
+                    for s in 0..fill {
+                        fused[prefix | s] = entry;
+                    }
                 } else {
-                    -((1i32 << k) - 1) as i16
-                },
-            };
-
-            let shift = 8 - bit_len;
-            let prefix = (code as usize) << shift;
-            let fill = 1usize << shift;
-            for s in 0..fill {
-                table[prefix | s] = entry;
+                    let num_extra = 1u32 << extra_len;
+                    for extra in 0..num_extra {
+                        let diff = extend_diff(extra, extra_len as u32);
+                        debug_assert!((-1023..=1023).contains(&diff));
+                        let encoded_diff = (diff + 1024) as u16;
+                        debug_assert!((1..=2047).contains(&encoded_diff));
+                        let entry = ((total_bits as u16) << 11) | encoded_diff;
+                        let combined = ((code as usize) << extra_len) | (extra as usize);
+                        let prefix = combined << shift;
+                        for s in 0..fill {
+                            fused[prefix | s] = entry;
+                        }
+                    }
+                }
             }
 
             code += 1;
@@ -137,123 +161,91 @@ fn build_huff8_table(table_index: usize) -> [Huff8Entry; 256] {
 
     // Both table 2 (max_bits == 7) and table 5 (max_bits == 8) are complete prefix-free trees.
     debug_assert!(
-        table
+        huff8
             .iter()
-            .all(|e| (2..=8).contains(&e.code_len) && (2..=22).contains(&e.total_len)),
+            .all(|&(cl, el)| (2..=8).contains(&cl) && el <= 14),
         "lossless Nikon table {table_index} must be complete"
     );
 
-    table
+    let boxed: Box<[u16; LUT_SIZE]> = fused
+        .into_boxed_slice()
+        .try_into()
+        .expect("fused LUT length matches LUT_SIZE");
+
+    FastLosslessLut {
+        fused: boxed,
+        huff8,
+    }
 }
 
 #[inline]
-fn huff8_12bit() -> &'static [Huff8Entry; 256] {
-    HUFF8_12.get_or_init(|| build_huff8_table(2))
+fn lut_12bit() -> &'static FastLosslessLut {
+    LUT_12.get_or_init(|| build_lossless_lut(2))
 }
 
 #[inline]
-fn huff8_14bit() -> &'static [Huff8Entry; 256] {
-    HUFF8_14.get_or_init(|| build_huff8_table(5))
+fn lut_14bit() -> &'static FastLosslessLut {
+    LUT_14.get_or_init(|| build_lossless_lut(5))
 }
 
-/// Safe single-symbol decoder for the final `< 8` bytes of the compressed strip
+#[cold]
+#[inline(never)]
+fn refill_tail(strip: &[u8], pos: &mut usize, buf: &mut u64, bits: &mut u32) {
+    while *bits <= 56 {
+        let Some(&byte) = strip.get(*pos) else {
+            break;
+        };
+        *buf |= (byte as u64) << (56 - *bits);
+        *pos += 1;
+        *bits += 8;
+    }
+}
+
+/// Safe single-symbol decoder for the final `< 3` bytes of the compressed strip
 /// (or truncated inputs), verifying exact remaining bit counts down to the last bit.
 #[cold]
 #[inline(never)]
-fn decode_one_tail(
-    strip: &[u8],
-    byte_pos: &mut usize,
-    bit_off: &mut u32,
-    huff8: &[Huff8Entry; 256],
+fn decode_diff_checked(
+    fused: &[u16; LUT_SIZE],
+    huff8: &[(u8, u8); 256],
+    buf: &mut u64,
+    bits: &mut u32,
 ) -> Result<i32, FastNefError> {
-    let rem_bytes = strip.len().saturating_sub(*byte_pos);
-    let rem_bits_total = rem_bytes.saturating_mul(8);
-    if rem_bits_total <= *bit_off as usize {
-        return Err(FastNefError::Fallback(
-            "Nikon lossless bitstream truncated at EOF".to_string(),
-        ));
-    }
-    let rem_bits = rem_bits_total - (*bit_off as usize);
-
-    let mut raw = 0u64;
-    let end = *byte_pos + rem_bytes.min(8);
-    for (i, &b) in strip[*byte_pos..end].iter().enumerate() {
-        raw |= (b as u64) << (56 - (i as u32) * 8);
-    }
-    let buf = raw << *bit_off;
-
-    let h = huff8[(buf >> 56) as usize];
-    if h.code_len == 0 {
-        return Err(FastNefError::Fallback(
-            "Nikon lossless invalid Huffman code".to_string(),
-        ));
-    }
-    if rem_bits < h.total_len as usize {
-        return Err(FastNefError::Fallback(
-            "Nikon lossless bitstream truncated at EOF".to_string(),
-        ));
-    }
-
-    let extra = (((buf << h.code_len) >> 1) >> h.shift_r) as i32;
-    let d = extra + if extra < h.half as i32 { h.neg_adj as i32 } else { 0 };
-
-    let consumed = *bit_off + h.total_len as u32;
-    *byte_pos += (consumed >> 3) as usize;
-    *bit_off = consumed & 7;
-    Ok(d)
-}
-
-#[cold]
-#[inline(never)]
-fn decode_pair_tail(
-    strip: &[u8],
-    byte_pos: &mut usize,
-    bit_off: &mut u32,
-    huff8: &[Huff8Entry; 256],
-) -> Result<(i32, i32), FastNefError> {
-    let d0 = decode_one_tail(strip, byte_pos, bit_off, huff8)?;
-    let d1 = decode_one_tail(strip, byte_pos, bit_off, huff8)?;
-    Ok((d0, d1))
-}
-
-/// Decodes a pair of horizontal differences using a single unaligned 8-byte big-endian load
-/// and branchless 2 KiB `Huff8Entry` lookups.
-///
-/// Soundness invariant:
-/// - `bit_off` is always in `0..=7`.
-/// - Each lossless symbol consumes at most `8 + 14 = 22` bits, so 2 symbols + `bit_off`
-///   consume at most `7 + 22 + 22 = 51 <= 64` bits — guaranteed to reside within the single
-///   64-bit load whenever `byte_pos < fast_limit` (`byte_pos + 8 <= strip.len()`).
-#[inline(always)]
-fn decode_pair_fast(
-    strip: &[u8],
-    fast_limit: usize,
-    byte_pos: &mut usize,
-    bit_off: &mut u32,
-    huff8: &[Huff8Entry; 256],
-) -> Result<(i32, i32), FastNefError> {
-    let bp = *byte_pos;
-    if bp < fast_limit {
-        let bo = *bit_off;
-        let w = &strip[bp..bp + 8];
-        let raw = u64::from_be_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
-        let mut buf = raw << bo;
-
-        let h0 = huff8[(buf >> 56) as usize];
-        let extra0 = (((buf << h0.code_len) >> 1) >> h0.shift_r) as i32;
-        let d0 = extra0 + if extra0 < h0.half as i32 { h0.neg_adj as i32 } else { 0 };
-        buf <<= h0.total_len;
-
-        let h1 = huff8[(buf >> 56) as usize];
-        let extra1 = (((buf << h1.code_len) >> 1) >> h1.shift_r) as i32;
-        let d1 = extra1 + if extra1 < h1.half as i32 { h1.neg_adj as i32 } else { 0 };
-
-        let consumed = bo + h0.total_len as u32 + h1.total_len as u32;
-        *byte_pos = bp + (consumed >> 3) as usize;
-        *bit_off = consumed & 7;
-        Ok((d0, d1))
+    let entry = fused[(*buf >> (64 - LUT_BITS)) as usize];
+    if entry != 0 {
+        let total = (entry >> 11) as u32;
+        if *bits < total {
+            return Err(FastNefError::Fallback(
+                "Nikon lossless bitstream truncated at EOF".to_string(),
+            ));
+        }
+        *buf <<= total;
+        *bits -= total;
+        Ok(((entry & 0x07FF) as i32) - 1024)
     } else {
-        decode_pair_tail(strip, byte_pos, bit_off, huff8)
+        let (code_len, extra_len) = huff8[(*buf >> 56) as usize];
+        let cl = code_len as u32;
+        let el = extra_len as u32;
+        if cl == 0 {
+            return Err(FastNefError::Fallback(
+                "Nikon lossless invalid Huffman code".to_string(),
+            ));
+        }
+        let total = cl + el;
+        if *bits < total {
+            return Err(FastNefError::Fallback(
+                "Nikon lossless bitstream truncated at EOF".to_string(),
+            ));
+        }
+        *buf <<= cl;
+        if el == 0 {
+            *bits -= cl;
+            return Ok(0);
+        }
+        let extra = (*buf >> (64 - el)) as u32;
+        *buf <<= el;
+        *bits -= total;
+        Ok(extend_diff(extra, el))
     }
 }
 
@@ -265,7 +257,7 @@ fn decode_rows<const COUNT_BL: bool>(
     width: usize,
     height: usize,
     bps: u32,
-    huff8: &[Huff8Entry; 256],
+    lut: &FastLosslessLut,
     initial_predictors: [[i32; 2]; 2],
     black_level: u16,
     cancel: Option<DecodeCancel<'_>>,
@@ -285,11 +277,61 @@ fn decode_rows<const COUNT_BL: bool>(
     let mut c_b2 = [0u64; 4];
 
     let mut pixels = vec![0u16; total];
-    // `bp < fast_limit` iff `strip.len() >= 8 && bp + 8 <= strip.len()`.
+    let fused = &*lut.fused;
+    let huff8 = &lut.huff8;
+
+    // Local-register 64-bit MSB-first bitstream state:
+    // Invariant: top `bits` bits of `buf` hold valid unread data; bottom `64 - bits` bits are 0.
+    // `pos < fast_limit` iff `strip.len() >= 8 && pos + 8 <= strip.len()`.
     let fast_limit = strip.len().saturating_sub(7);
-    let mut byte_pos: usize = 0;
-    let mut bit_off: u32 = 0;
+    let mut pos: usize = 0;
+    let mut buf: u64 = 0;
+    let mut bits: u32 = 0;
     let mut p_up = initial_predictors;
+
+    macro_rules! decode_one {
+        () => {{
+            if bits < MAX_SYMBOL_BITS {
+                if pos < fast_limit {
+                    let w = &strip[pos..pos + 8];
+                    let raw = u64::from_be_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+                    // `bits <= 21` => `added` in `40..=64` (multiple of 8); `64 - added` in `0..=24`.
+                    let added = (64 - bits) & !7;
+                    let mask = !0u64 << (64 - added);
+                    buf |= (raw & mask) >> bits;
+                    pos += (added >> 3) as usize;
+                    bits += added;
+                } else {
+                    refill_tail(strip, &mut pos, &mut buf, &mut bits);
+                }
+            }
+            if bits >= MAX_SYMBOL_BITS {
+                let entry = fused[(buf >> (64 - LUT_BITS)) as usize];
+                if entry != 0 {
+                    let total_bits = (entry >> 11) as u32;
+                    buf <<= total_bits;
+                    bits -= total_bits;
+                    ((entry & 0x07FF) as i32) - 1024
+                } else {
+                    let (code_len, extra_len) = huff8[(buf >> 56) as usize];
+                    let cl = code_len as u32;
+                    let el = extra_len as u32;
+                    buf <<= cl;
+                    if el == 0 {
+                        bits -= cl;
+                        0
+                    } else {
+                        let extra = (buf >> (64 - el)) as u32;
+                        buf <<= el;
+                        bits -= cl + el;
+                        extend_diff(extra, el)
+                    }
+                }
+            } else {
+                decode_diff_checked(fused, huff8, &mut buf, &mut bits)?
+            }
+        }};
+    }
 
     for (row, row_slice) in pixels.chunks_exact_mut(width).enumerate() {
         if (row & 127) == 0 && cancel.is_some_and(DecodeCancel::is_cancelled) {
@@ -309,7 +351,8 @@ fn decode_rows<const COUNT_BL: bool>(
         let mut r_c2_1 = 0u64;
 
         // First two columns update the vertical predictors for `row & 1`.
-        let (d0, d1) = decode_pair_fast(strip, fast_limit, &mut byte_pos, &mut bit_off, huff8)?;
+        let d0 = decode_one!();
+        let d1 = decode_one!();
         let mut pred0 = p_up[row_parity][0].wrapping_add(d0);
         let mut pred1 = p_up[row_parity][1].wrapping_add(d1);
         p_up[row_parity] = [pred0, pred1];
@@ -344,9 +387,10 @@ fn decode_rows<const COUNT_BL: bool>(
             }
         }
 
-        // Remaining columns: branch-free 2-pixel unrolled horizontal predictor loop.
+        // Remaining columns: 2-pixel unrolled horizontal predictor loop.
         for pair in row_slice[2..].chunks_exact_mut(2) {
-            let (d0, d1) = decode_pair_fast(strip, fast_limit, &mut byte_pos, &mut bit_off, huff8)?;
+            let d0 = decode_one!();
+            let d1 = decode_one!();
             pred0 = pred0.wrapping_add(d0);
             pred1 = pred1.wrapping_add(d1);
 
@@ -415,9 +459,9 @@ pub(crate) fn decode_strip_fast(
             "invalid NEF dimensions {width}x{height}"
         )));
     }
-    let huff8 = match (bps, huff_select) {
-        (12, 2) => huff8_12bit(),
-        (14, 5) => huff8_14bit(),
+    let lut = match (bps, huff_select) {
+        (12, 2) => lut_12bit(),
+        (14, 5) => lut_14bit(),
         _ => {
             return Err(FastNefError::Fallback(format!(
                 "unsupported Nikon lossless configuration bps={bps}, huff_select={huff_select}"
@@ -436,7 +480,7 @@ pub(crate) fn decode_strip_fast(
                 width,
                 height,
                 bps,
-                huff8,
+                lut,
                 initial_predictors,
                 bl,
                 cancel,
@@ -450,7 +494,7 @@ pub(crate) fn decode_strip_fast(
                 width,
                 height,
                 bps,
-                huff8,
+                lut,
                 initial_predictors,
                 0,
                 cancel,
@@ -463,7 +507,7 @@ pub(crate) fn decode_strip_fast(
                 width,
                 height,
                 bps,
-                huff8,
+                lut,
                 initial_predictors,
                 0,
                 cancel,
@@ -636,34 +680,32 @@ mod tests {
 
     #[test]
     fn fused_lut_matches_reference_huff_table_all_symbols() {
-        // Verify compact 2 KiB Huff8Entry tables directly.
-        assert_eq!(std::mem::size_of::<Huff8Entry>(), 8);
-        assert_eq!(std::mem::size_of::<[Huff8Entry; 256]>(), 2048);
+        // Verify exact 32 KiB L1D-resident table size.
+        assert_eq!(std::mem::size_of::<[u16; LUT_SIZE]>(), 32_768);
 
-        for &(bps, huff_select, huff8) in &[
-            (12u32, 2usize, huff8_12bit()),
-            (14u32, 5usize, huff8_14bit()),
+        for &(bps, huff_select, lut) in &[
+            (12u32, 2usize, lut_12bit()),
+            (14u32, 5usize, lut_14bit()),
         ] {
-            for e in huff8.iter() {
-                let k = e.total_len - e.code_len;
-                assert!((2..=8).contains(&e.code_len));
-                assert!(k as u32 <= bps);
-                assert_eq!(e.shift_r, 63 - k);
-                if k == 0 {
-                    assert_eq!(e.half, 0);
-                    assert_eq!(e.neg_adj, 0);
-                } else {
-                    assert_eq!(e.half, 1u16 << (k - 1));
-                    assert_eq!(e.neg_adj, -((1i32 << k) - 1) as i16);
+            for &entry in lut.fused.iter() {
+                if entry != 0 {
+                    let total = (entry >> 11) as u32;
+                    let diff = ((entry & 0x07FF) as i32) - 1024;
+                    assert!((2..=14).contains(&total));
+                    assert!((-1023..=1023).contains(&diff));
                 }
+            }
+            for &(cl, el) in lut.huff8.iter() {
+                assert!((2..=8).contains(&cl));
+                assert!(el as u32 <= bps);
             }
 
             let max_val = (1u16 << bps) - 1;
             let initial_predictors = [[1008, 1008], [1008, 1008]];
 
-            // Exercise every magnitude category (0, small diffs, and large diffs up to ±max_val)
-            // across multiple widths/heights including tiny frames (< 8 bytes) exercising the
-            // exact bit-level tail path.
+            // Exercise every magnitude category: diff == 0, len 1..=10 (fused 14-bit LUT,
+            // including ±1023 boundary), len 11..=bps (inline slow path, including ±1024 and
+            // ±max_val), plus tiny frames (< 8 bytes) exercising the exact bit-level tail path.
             for &(width, height) in &[(2usize, 2usize), (4, 3), (6, 5), (64, 32)] {
                 let mut pixels = vec![0u16; width * height];
                 let mut prev = [1008i32, 1008i32];
@@ -707,8 +749,8 @@ mod tests {
                 if width >= 4 && height >= 2 {
                     pixels[0] = 0;
                     pixels[1] = max_val;
-                    pixels[2] = max_val; // diff = +max_val
-                    pixels[3] = 0; // diff = -max_val
+                    pixels[2] = max_val; // diff = +max_val (slow path max)
+                    pixels[3] = 0; // diff = -max_val (slow path min)
                     pixels[width] = max_val;
                     pixels[width + 1] = 0;
                     pixels[width + 2] = 0;
@@ -982,7 +1024,7 @@ mod tests {
             width,
             height,
             bps,
-            huff8_14bit(),
+            lut_14bit(),
             initial_predictors,
             1008,
             Some(stale),
