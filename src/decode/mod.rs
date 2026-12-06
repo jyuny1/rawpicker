@@ -9,7 +9,12 @@
 //!   black-level notch detection (`black_level_fix::detect_black_level_4bin`) on supported
 //!   Nikon Z8/Z9 bodies so toggling BL-Fix ON/OFF never re-decodes from disk.
 
+pub mod fast_arw;
+pub mod fast_cr2;
+pub mod fast_ljpeg;
 pub mod fast_nef;
+
+pub use fast_nef::DecodeCancel;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -19,7 +24,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use rawler::decoders::RawDecodeParams;
+use rawler::decoders::{FormatHint, RawDecodeParams};
 use rawler::rawsource::RawSource;
 use rawler::RawImageData;
 
@@ -314,50 +319,86 @@ pub struct DecodedRawPixels {
 
 /// Shared RAW decode core used by both [`DecodePool`] and direct export paths.
 ///
-/// Attempts the pure-Rust Nikon Lossless NEF fast path ([`fast_nef::try_decode_nikon_lossless`])
-/// with fused 4-bin black-level notch counting first, and falls back seamlessly to `rawler`
-/// for all other formats or unsupported Nikon variants. Never re-runs `detect_black_level_4bin`
-/// when the fast path already computed it.
+/// Dispatches by `decoder.format_hint()` to pure-Rust fast paths:
+/// - `FormatHint::NEF` -> [`fast_nef::try_decode_nikon_lossless`] (with fused 4-bin BL-fix counting)
+/// - `FormatHint::CR2` -> [`fast_cr2::try_decode_cr2_lossless`] (LJPEG + fused vertical-slice write)
+/// - `FormatHint::ARW` -> [`fast_arw::try_decode_arw_fast`] (Lossless Tiled LJPEG, Uncompressed, ARW2)
+///
+/// Falls back seamlessly to `rawler` for all other formats or unsupported variants, and never
+/// re-runs `detect_black_level_4bin` when the NEF fast path already computed it.
 pub fn decode_raw_pixels_from_source(
     rawfile: &RawSource,
     detect_bl_fix: bool,
-    cancel: Option<fast_nef::DecodeCancel<'_>>,
+    cancel: Option<DecodeCancel<'_>>,
 ) -> Result<DecodedRawPixels, DecodeSourceError> {
-    if cancel.is_some_and(fast_nef::DecodeCancel::is_cancelled) {
+    if cancel.is_some_and(DecodeCancel::is_cancelled) {
         return Err(DecodeSourceError::Cancelled);
     }
 
     let decoder = rawler::get_decoder(rawfile)
         .map_err(|e| DecodeSourceError::Failed(format!("RAW decoder init failed: {e}")))?;
 
-    let (raw, pixels, fused_bl_fix, used_fast_path) =
-        match fast_nef::try_decode_nikon_lossless(rawfile, decoder.as_ref(), detect_bl_fix, cancel)
-        {
-            Ok(Some(fast_out)) => (fast_out.raw_image, fast_out.pixels, fast_out.bl_fix, true),
+    let fast_decoded = match decoder.format_hint() {
+        FormatHint::NEF => match fast_nef::try_decode_nikon_lossless(
+            rawfile,
+            decoder.as_ref(),
+            detect_bl_fix,
+            cancel,
+        ) {
+            Ok(Some(fast_out)) => Some((fast_out.raw_image, fast_out.pixels, fast_out.bl_fix, true)),
             Err(fast_nef::FastNefError::Cancelled) => {
                 return Err(DecodeSourceError::Cancelled);
             }
-            Ok(None) | Err(fast_nef::FastNefError::Fallback(_)) => {
-                if cancel.is_some_and(fast_nef::DecodeCancel::is_cancelled) {
-                    return Err(DecodeSourceError::Cancelled);
-                }
-                let mut raw = decoder
-                    .raw_image(rawfile, &RawDecodeParams::default(), false)
-                    .map_err(|e| DecodeSourceError::Failed(format!("RAW decode failed: {e}")))?;
-                let pixels = match std::mem::replace(
-                    &mut raw.data,
-                    RawImageData::Integer(Vec::new()),
-                ) {
-                    RawImageData::Integer(buf) => buf,
-                    RawImageData::Float(_) => {
-                        return Err(DecodeSourceError::Failed(
-                            "Expected RawImageData::Integer(u16), got Float".to_string(),
-                        ));
-                    }
-                };
-                (raw, pixels, None, false)
+            Ok(None) | Err(fast_nef::FastNefError::Fallback(_)) => None,
+        },
+        FormatHint::CR2 => match fast_cr2::try_decode_cr2_lossless(
+            rawfile,
+            decoder.as_ref(),
+            cancel,
+        ) {
+            Ok(Some(fast_out)) => Some((fast_out.raw_image, fast_out.pixels, None, false)),
+            Err(fast_cr2::FastCr2Error::Cancelled) => {
+                return Err(DecodeSourceError::Cancelled);
             }
-        };
+            Ok(None) | Err(fast_cr2::FastCr2Error::Fallback(_)) => None,
+        },
+        FormatHint::ARW => match fast_arw::try_decode_arw_fast(
+            rawfile,
+            decoder.as_ref(),
+            cancel,
+        ) {
+            Ok(Some(fast_out)) => Some((fast_out.raw_image, fast_out.pixels, None, false)),
+            Err(fast_arw::FastArwError::Cancelled) => {
+                return Err(DecodeSourceError::Cancelled);
+            }
+            Ok(None) | Err(fast_arw::FastArwError::Fallback(_)) => None,
+        },
+        _ => None,
+    };
+
+    let (raw, pixels, fused_bl_fix, fused_bl_computed) = match fast_decoded {
+        Some(decoded) => decoded,
+        None => {
+            if cancel.is_some_and(DecodeCancel::is_cancelled) {
+                return Err(DecodeSourceError::Cancelled);
+            }
+            let mut raw = decoder
+                .raw_image(rawfile, &RawDecodeParams::default(), false)
+                .map_err(|e| DecodeSourceError::Failed(format!("RAW decode failed: {e}")))?;
+            let pixels = match std::mem::replace(
+                &mut raw.data,
+                RawImageData::Integer(Vec::new()),
+            ) {
+                RawImageData::Integer(buf) => buf,
+                RawImageData::Float(_) => {
+                    return Err(DecodeSourceError::Failed(
+                        "Expected RawImageData::Integer(u16), got Float".to_string(),
+                    ));
+                }
+            };
+            (raw, pixels, None, false)
+        }
+    };
 
     let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
     let xyz_to_cam = extract_xyz_to_cam(&raw);
@@ -385,7 +426,7 @@ pub fn decode_raw_pixels_from_source(
 
     let black_level =
         black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
-    let (bl_fix, bl_fix_ms) = if used_fast_path {
+    let (bl_fix, bl_fix_ms) = if fused_bl_computed {
         let ms = fused_bl_fix.as_ref().map(|_| 0.0);
         (fused_bl_fix, ms)
     } else if detect_bl_fix
