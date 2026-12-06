@@ -11,8 +11,10 @@
 
 pub mod fast_arw;
 pub mod fast_cr2;
+pub mod fast_cr3;
 pub mod fast_ljpeg;
 pub mod fast_nef;
+pub mod fast_orf;
 
 pub use fast_nef::DecodeCancel;
 
@@ -320,9 +322,14 @@ pub struct DecodedRawPixels {
 /// Shared RAW decode core used by both [`DecodePool`] and direct export paths.
 ///
 /// Dispatches by `decoder.format_hint()` to pure-Rust fast paths:
-/// - `FormatHint::NEF` -> [`fast_nef::try_decode_nikon_lossless`] (with fused 4-bin BL-fix counting)
+/// - `FormatHint::NEF` -> [`fast_nef::try_decode_nikon_lossless`] (single/multi-strip lossless
+///   with fused 4-bin BL-fix counting, plus lossy curve `v0 == 0x44`)
 /// - `FormatHint::CR2` -> [`fast_cr2::try_decode_cr2_lossless`] (LJPEG + fused vertical-slice write)
+/// - `FormatHint::CR3` -> [`fast_cr3::try_decode_cr3_lossless`] (lossless CRX `levels == 0`,
+///   zero-per-row-alloc 64-bit Rice parallel decoder)
 /// - `FormatHint::ARW` -> [`fast_arw::try_decode_arw_fast`] (Lossless Tiled LJPEG, Uncompressed, ARW2)
+/// - `FormatHint::ORF` -> [`fast_orf::try_decode_orf_fast`] (Olympus compressed 12/14-bit &
+///   Rayon parallel 12-bit msb32)
 ///
 /// Falls back seamlessly to `rawler` for all other formats or unsupported variants, and never
 /// re-runs `detect_black_level_4bin` when the NEF fast path already computed it.
@@ -362,6 +369,17 @@ pub fn decode_raw_pixels_from_source(
             }
             Ok(None) | Err(fast_cr2::FastCr2Error::Fallback(_)) => None,
         },
+        FormatHint::CR3 => match fast_cr3::try_decode_cr3_lossless(
+            rawfile,
+            decoder.as_ref(),
+            cancel,
+        ) {
+            Ok(Some(fast_out)) => Some((fast_out.raw_image, fast_out.pixels, None, false)),
+            Err(fast_cr3::FastCr3Error::Cancelled) => {
+                return Err(DecodeSourceError::Cancelled);
+            }
+            Ok(None) | Err(fast_cr3::FastCr3Error::Fallback(_)) => None,
+        },
         FormatHint::ARW => match fast_arw::try_decode_arw_fast(
             rawfile,
             decoder.as_ref(),
@@ -372,6 +390,17 @@ pub fn decode_raw_pixels_from_source(
                 return Err(DecodeSourceError::Cancelled);
             }
             Ok(None) | Err(fast_arw::FastArwError::Fallback(_)) => None,
+        },
+        FormatHint::ORF => match fast_orf::try_decode_orf_fast(
+            rawfile,
+            decoder.as_ref(),
+            cancel,
+        ) {
+            Ok(Some(fast_out)) => Some((fast_out.raw_image, fast_out.pixels, None, false)),
+            Err(fast_orf::FastOrfError::Cancelled) => {
+                return Err(DecodeSourceError::Cancelled);
+            }
+            Ok(None) | Err(fast_orf::FastOrfError::Fallback(_)) => None,
         },
         _ => None,
     };
