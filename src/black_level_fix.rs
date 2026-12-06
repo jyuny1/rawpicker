@@ -176,6 +176,143 @@ pub fn fix_black_level_in_place(
     }
 }
 
+/// Finalizes a per-CFA-quadrant black-level notch decision from 4 histogram bins
+/// (`v < b0`, `v == b0`, `v == b1`, `v == b2` where `b0 = black_level - 2`,
+/// `b1 = black_level - 1`, `b2 = black_level`).
+///
+/// Produces the exact same [`BlackLevelFixResult`] (including `applied`, `pixels_fixed`,
+/// `thresholds`, and bin counts) as [`fix_black_level_in_place`] without mutating the
+/// raw Bayer pixel buffer.
+pub fn finalize_black_level_4bin(
+    counts_lt_b0: [u64; 4],
+    counts_b0: [u64; 4],
+    counts_b1: [u64; 4],
+    counts_b2: [u64; 4],
+    black_level: u16,
+) -> BlackLevelFixResult {
+    if black_level < 2 {
+        return BlackLevelFixResult::default();
+    }
+
+    let b0 = black_level - 2;
+    let b1 = black_level - 1;
+
+    let mut thresholds = [0u16; 4];
+    for q in 0..4 {
+        let c0 = counts_b0[q];
+        let c1 = counts_b1[q];
+        let c2 = counts_b2[q];
+        thresholds[q] = if c2.saturating_mul(NOTCH_RATIO) < c1 {
+            b1
+        } else if c2 > c1 && c1.saturating_mul(NOTCH_RATIO) < c0 {
+            b0
+        } else {
+            0
+        };
+    }
+
+    let any_threshold = thresholds.iter().any(|&t| t > 0);
+    if !any_threshold {
+        return BlackLevelFixResult {
+            applied: false,
+            pixels_fixed: 0,
+            thresholds,
+            counts_b0,
+            counts_b1,
+            counts_b2,
+        };
+    }
+
+    let mut pixels_fixed = 0u64;
+    for q in 0..4 {
+        let t = thresholds[q];
+        if t == 0 {
+            continue;
+        }
+        if t == b0 {
+            pixels_fixed = pixels_fixed
+                .saturating_add(counts_lt_b0[q])
+                .saturating_add(counts_b0[q]);
+        } else if t == b1 {
+            pixels_fixed = pixels_fixed
+                .saturating_add(counts_lt_b0[q])
+                .saturating_add(counts_b0[q])
+                .saturating_add(counts_b1[q]);
+        }
+    }
+
+    BlackLevelFixResult {
+        applied: true,
+        pixels_fixed,
+        thresholds,
+        counts_b0,
+        counts_b1,
+        counts_b2,
+    }
+}
+
+/// Detects the Nikon Z8 / Z9 `-1` LSB black-level defect in a single non-mutating pass
+/// over a row-major `width * height` Bayer `u16` buffer using 4 histogram bins per CFA quadrant.
+///
+/// Because `pixels` is never mutated, the raw buffer can be uploaded once to GPU VRAM and
+/// black-level correction can be toggled on the fly in shaders using `result.thresholds`.
+pub fn detect_black_level_4bin(
+    pixels: &[u16],
+    width: usize,
+    height: usize,
+    black_level: u16,
+) -> BlackLevelFixResult {
+    let Some(total) = width.checked_mul(height) else {
+        return BlackLevelFixResult::default();
+    };
+    if width == 0 || height == 0 || pixels.len() < total || black_level < 2 {
+        return BlackLevelFixResult::default();
+    }
+
+    let b0 = black_level - 2;
+    let b1 = black_level - 1;
+    let b2 = black_level;
+
+    let active = &pixels[..total];
+
+    let (counts_lt_b0, counts_b0, counts_b1, counts_b2) = active
+        .par_chunks(width)
+        .enumerate()
+        .fold(
+            || ([0u64; 4], [0u64; 4], [0u64; 4], [0u64; 4]),
+            |(mut clt, mut c0, mut c1, mut c2), (row, row_slice)| {
+                let row_bit = (row & 1) << 1;
+                for (col, &v) in row_slice.iter().enumerate() {
+                    let q = row_bit | (col & 1);
+                    if v < b0 {
+                        clt[q] += 1;
+                    } else if v == b0 {
+                        c0[q] += 1;
+                    } else if v == b1 {
+                        c1[q] += 1;
+                    } else if v == b2 {
+                        c2[q] += 1;
+                    }
+                }
+                (clt, c0, c1, c2)
+            },
+        )
+        .reduce(
+            || ([0u64; 4], [0u64; 4], [0u64; 4], [0u64; 4]),
+            |(mut alt, mut a0, mut a1, mut a2), (blt, b0s, b1s, b2s)| {
+                for q in 0..4 {
+                    alt[q] += blt[q];
+                    a0[q] += b0s[q];
+                    a1[q] += b1s[q];
+                    a2[q] += b2s[q];
+                }
+                (alt, a0, a1, a2)
+            },
+        );
+
+    finalize_black_level_4bin(counts_lt_b0, counts_b0, counts_b1, counts_b2, black_level)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,5 +629,170 @@ mod tests {
             BLACK_LEVEL_DEFAULT
         );
         assert_eq!(green_black_level_or_default(None, (1, 0), (0, 1)), BLACK_LEVEL_DEFAULT);
+    }
+
+    fn make_test_frame(
+        c_b0: [usize; 4],
+        c_b1: [usize; 4],
+        c_bl: [usize; 4],
+        c_lt_b0: [usize; 4],
+        c_above: [usize; 4],
+    ) -> (Vec<u16>, usize, usize) {
+        let max_q = (0..4)
+            .map(|q| c_lt_b0[q] + c_b0[q] + c_b1[q] + c_bl[q] + c_above[q])
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let w = max_q * 2;
+        let h = 2;
+        let mut buf = vec![BLACK_LEVEL_DEFAULT + 42; w * h];
+        let b0 = BLACK_LEVEL_DEFAULT - 2;
+        let b1 = BLACK_LEVEL_DEFAULT - 1;
+        let lt_b0 = BLACK_LEVEL_DEFAULT - 4;
+
+        for q in 0..4 {
+            let row = q >> 1;
+            let col0 = q & 1;
+            let mut k = 0usize;
+            for _ in 0..c_lt_b0[q] {
+                buf[row * w + k * 2 + col0] = lt_b0;
+                k += 1;
+            }
+            for _ in 0..c_b0[q] {
+                buf[row * w + k * 2 + col0] = b0;
+                k += 1;
+            }
+            for _ in 0..c_b1[q] {
+                buf[row * w + k * 2 + col0] = b1;
+                k += 1;
+            }
+            for _ in 0..c_bl[q] {
+                buf[row * w + k * 2 + col0] = BLACK_LEVEL_DEFAULT;
+                k += 1;
+            }
+            // Remaining entries stay at BLACK_LEVEL_DEFAULT + 42 (> BLACK_LEVEL_DEFAULT).
+        }
+        (buf, w, h)
+    }
+
+    #[test]
+    fn detect_4bin_matches_in_place_on_healthy_and_defective_frames() {
+        // Healthy frame
+        let healthy = make_test_frame(
+            [100, 100, 100, 100],
+            [100, 100, 100, 100],
+            [100, 100, 100, 100],
+            [10, 10, 10, 10],
+            [50, 50, 50, 50],
+        );
+        let h_det = detect_black_level_4bin(&healthy.0, healthy.1, healthy.2, BLACK_LEVEL_DEFAULT);
+        let mut h_copy = healthy.0.clone();
+        let h_in_place = fix_black_level_in_place(&mut h_copy, healthy.1, healthy.2, BLACK_LEVEL_DEFAULT);
+        assert_eq!(h_det, h_in_place);
+        assert!(!h_det.applied);
+
+        // Defective quadrants 0 (b1 threshold) and 2 (b0 threshold) with < b0 pixels
+        let (buf, w, h) = make_test_frame(
+            [20, 40, 200, 10],
+            [200, 80, 15, 100],
+            [10, 80, 50, 100],
+            [35, 12, 47, 9],
+            [30, 30, 30, 30],
+        );
+        let det = detect_black_level_4bin(&buf, w, h, BLACK_LEVEL_DEFAULT);
+        let mut buf_copy = buf.clone();
+        let in_place = fix_black_level_in_place(&mut buf_copy, w, h, BLACK_LEVEL_DEFAULT);
+        assert_eq!(det, in_place);
+        assert!(det.applied);
+        assert_eq!(det.thresholds, [1007, 0, 1006, 0]);
+        assert_eq!(det.pixels_fixed, (35 + 20 + 200) + (47 + 200));
+    }
+
+    #[test]
+    fn detect_4bin_matches_in_place_on_odd_dimensions_and_trailing_elements() {
+        let w = 257;
+        let h = 131;
+        let mut state: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next_u16 = || -> u16 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 32) as u16) % 100
+        };
+
+        let mut buf = Vec::with_capacity(w * h + 1);
+        for row in 0..h {
+            for col in 0..w {
+                let q = ((row & 1) << 1) | (col & 1);
+                let r = next_u16();
+                let v = match q {
+                    0 => {
+                        if r < 10 {
+                            1002 + (r % 4)
+                        } else if r < 60 {
+                            1007
+                        } else if r < 66 {
+                            1008
+                        } else {
+                            1005 + (r % 6)
+                        }
+                    }
+                    2 => {
+                        if r < 12 {
+                            999 + (r % 5)
+                        } else if r < 52 {
+                            1006
+                        } else if r < 58 {
+                            1007
+                        } else if r < 76 {
+                            1008
+                        } else {
+                            1009 + (r % 4)
+                        }
+                    }
+                    _ => 1006 + (r % 5),
+                };
+                buf.push(v);
+            }
+        }
+        buf.push(995);
+
+        let det = detect_black_level_4bin(&buf, w, h, BLACK_LEVEL_DEFAULT);
+        let mut buf_copy = buf.clone();
+        let in_place = fix_black_level_in_place(&mut buf_copy, w, h, BLACK_LEVEL_DEFAULT);
+        assert_eq!(det, in_place);
+    }
+
+    #[test]
+    fn detect_4bin_handles_invalid_inputs_and_black_level_two_edge_case() {
+        let buf = vec![1007u16; 16];
+        assert_eq!(
+            detect_black_level_4bin(&buf, 0, 4, BLACK_LEVEL_DEFAULT),
+            BlackLevelFixResult::default()
+        );
+        assert_eq!(
+            detect_black_level_4bin(&buf, 4, 0, BLACK_LEVEL_DEFAULT),
+            BlackLevelFixResult::default()
+        );
+        assert_eq!(
+            detect_black_level_4bin(&buf, 5, 4, BLACK_LEVEL_DEFAULT),
+            BlackLevelFixResult::default()
+        );
+        assert_eq!(
+            detect_black_level_4bin(&buf, 4, 4, 1),
+            BlackLevelFixResult::default()
+        );
+        assert_eq!(
+            detect_black_level_4bin(&buf, usize::MAX, 2, BLACK_LEVEL_DEFAULT),
+            BlackLevelFixResult::default()
+        );
+        assert_eq!(
+            finalize_black_level_4bin([0; 4], [100; 4], [10; 4], [20; 4], 1),
+            BlackLevelFixResult::default()
+        );
+
+        // black_level == 2: b0 == 0, so second branch produces threshold 0 (not applied).
+        let res_bl2 = finalize_black_level_4bin([0; 4], [100, 0, 0, 0], [5, 0, 0, 0], [20, 0, 0, 0], 2);
+        assert!(!res_bl2.applied);
+        assert_eq!(res_bl2.pixels_fixed, 0);
+        assert_eq!(res_bl2.thresholds, [0; 4]);
     }
 }

@@ -1,7 +1,7 @@
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::color::{cam_to_dst_rgb_matrix, ColorSpace};
 use crate::focus::{
@@ -185,7 +185,7 @@ struct GpuDevelopParams {
 
 const _: () = assert!(size_of::<GpuDevelopParams>() == 320);
 
-fn srgb_to_dst_matrix(dst: ColorSpace) -> [[f32; 3]; 3] {
+pub(crate) fn srgb_to_dst_matrix(dst: ColorSpace) -> [[f32; 3]; 3] {
     match dst {
         ColorSpace::Srgb => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         ColorSpace::DisplayP3 => [
@@ -390,6 +390,181 @@ fn read_mapped_buffer<T>(
     Ok(result)
 }
 
+/// Non-blocking staging buffer readback for shared `eframe` GPU devices.
+/// Strictly uses `PollType::Poll` (never `PollType::Wait`) so UI rendering on the shared
+/// device is never blocked while waiting for compute readbacks.
+fn read_mapped_buffer_nonblocking<T>(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Result<T, String> {
+    let slice = staging.slice(..);
+    let (tx, rx) = mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let map_res = loop {
+        let _ = device.poll(wgpu::PollType::Poll);
+        match rx.recv_timeout(Duration::from_millis(1)) {
+            Ok(res) => break res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for shared GPU staging buffer map".to_string());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(
+                    "Failed to receive staging buffer map status: channel disconnected".to_string(),
+                );
+            }
+        }
+    };
+    map_res.map_err(|e| format!("Failed to map staging buffer: {e:?}"))?;
+
+    let result = {
+        let view = slice.get_mapped_range();
+        f(&view)
+    };
+    staging.unmap();
+    Ok(result)
+}
+
+const PREPROCESS_BL_WGSL: &str = r#"
+struct Params {
+    width: u32,
+    height: u32,
+    half_w: u32,
+    half_h: u32,
+    grid_w: u32,
+    grid_h: u32,
+    cell_size: u32,
+    g1x: u32,
+    g1y: u32,
+    g2x: u32,
+    g2y: u32,
+    r_max: u32,
+    gate_dilate_r: u32,
+    gate_r: u32,
+    gate_g_off: u32,
+    b1_r: u32,
+    b1_g_off: u32,
+    b1_gd_off: u32,
+    b2_r: u32,
+    b2_g_off: u32,
+    b2_gd_off: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    black_g1: f32,
+    black_g2: f32,
+    g2_scale: f32,
+    noise_a: f32,
+    noise_b: f32,
+    a_half: f32,
+    inv_a_half_x2: f32,
+    anscombe_offset: f32,
+    post_thresh_00: f32,
+    post_thresh_01: f32,
+    post_thresh_10: f32,
+    post_thresh_11: f32,
+    edge_thresh: f32,
+    nk_g0: f32,
+    nk_g1: f32,
+    nk_g2: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(2) var<storage, read> raw_packed: array<u32>;
+@group(0) @binding(3) var<storage, read_write> buf_h_lin: array<f32>;
+@group(0) @binding(4) var<storage, read_write> buf_b0: array<f32>;
+@group(0) @binding(5) var<storage, read_write> buf_b1: array<f32>;
+@group(0) @binding(7) var<storage, read_write> buf_flags: array<u32>;
+@group(0) @binding(11) var<uniform> bl_thresholds: vec4<u32>;
+
+const FLAG_CLIP_RAW: u32 = 1u;
+
+fn read_raw_bl(x: u32, y: u32) -> u32 {
+    let idx = y * params.width + x;
+    let word = raw_packed[idx >> 1u];
+    let shift = (idx & 1u) * 16u;
+    var v = (word >> shift) & 0xFFFFu;
+    let q = ((y & 1u) << 1u) | (x & 1u);
+    let t = bl_thresholds[q];
+    if (t > 0u && v <= t) {
+        v = min(v + 1u, 65535u);
+    }
+    return v;
+}
+
+fn reflect_idx(i: i32, len: u32) -> u32 {
+    if (i < 0) {
+        return min(1u, len - 1u);
+    }
+    if (i >= i32(len)) {
+        return select(0u, len - 2u, len >= 2u);
+    }
+    return u32(i);
+}
+
+fn green_at(sx: i32, sy: i32) -> f32 {
+    let ux = reflect_idx(sx, params.width);
+    let uy = reflect_idx(sy, params.height);
+    let raw = f32(read_raw_bl(ux, uy));
+    if ((ux & 1u) == params.g1x && (uy & 1u) == params.g1y) {
+        return raw - params.black_g1;
+    }
+    return (raw - params.black_g2) * params.g2_scale;
+}
+
+fn b0_g_site(sx: u32, sy: u32) -> f32 {
+    let ix = i32(sx);
+    let iy = i32(sy);
+    let gc = green_at(ix, iy);
+    let tr = green_at(ix + 1, iy - 1);
+    let br = green_at(ix + 1, iy + 1);
+    let d1 = br - gc;
+    let d2 = tr - gc;
+    return 0.5 * (d1 * d1 + d2 * d2);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_preprocess_bl(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let hx = gid.x;
+    let hy = gid.y;
+    if (hx >= params.half_w || hy >= params.half_h) {
+        return;
+    }
+
+    let x0 = hx * 2u;
+    let y0 = hy * 2u;
+    let idx = hy * params.half_w + hx;
+
+    let s00 = f32(read_raw_bl(x0, y0));
+    let s01 = f32(read_raw_bl(x0 + 1u, y0));
+    let s10 = f32(read_raw_bl(x0, y0 + 1u));
+    let s11 = f32(read_raw_bl(x0 + 1u, y0 + 1u));
+
+    let clipped = (s00 >= params.post_thresh_00)
+        || (s01 >= params.post_thresh_01)
+        || (s10 >= params.post_thresh_10)
+        || (s11 >= params.post_thresh_11);
+    buf_flags[idx] = select(0u, FLAG_CLIP_RAW, clipped);
+
+    let g1 = f32(read_raw_bl(x0 + params.g1x, y0 + params.g1y)) - params.black_g1;
+    let g2 = (f32(read_raw_bl(x0 + params.g2x, y0 + params.g2y)) - params.black_g2) * params.g2_scale;
+    let hl = 0.5 * (g1 + g2);
+    buf_h_lin[idx] = hl;
+
+    let inner = max(params.a_half * hl + params.anscombe_offset, 0.0);
+    buf_b1[idx] = params.inv_a_half_x2 * sqrt(inner);
+
+    let e_g1 = b0_g_site(x0 + params.g1x, y0 + params.g1y);
+    let e_g2 = b0_g_site(x0 + params.g2x, y0 + params.g2y);
+    buf_b0[idx] = 0.5 * (e_g1 + e_g2);
+}
+"#;
+
 /// Cache key identifying a resident RAW image slot in GPU VRAM.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RawSlotKey {
@@ -482,6 +657,7 @@ struct FocusScratch {
 pub struct FocusGpuEngine {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    is_shared_device: bool,
     adapter_name: String,
     adapter_backend: wgpu::Backend,
     adapter_device_type: wgpu::DeviceType,
@@ -489,6 +665,7 @@ pub struct FocusGpuEngine {
     max_storage_buffer_binding_size: u64,
 
     params_buf: wgpu::Buffer,
+    bl_thresholds_buf: wgpu::Buffer,
     dev_params_buf: wgpu::Buffer,
     kernels_buf: wgpu::Buffer,
     buf_look_table: wgpu::Buffer,
@@ -501,6 +678,7 @@ pub struct FocusGpuEngine {
     cube_lut: Option<Arc<crate::cube_lut::CubeLut>>,
 
     bgl_preprocess: wgpu::BindGroupLayout,
+    bgl_preprocess_bl: wgpu::BindGroupLayout,
     bgl_dilate_clip: wgpu::BindGroupLayout,
     bgl_gate_conv_x: wgpu::BindGroupLayout,
     bgl_gate_conv_y: wgpu::BindGroupLayout,
@@ -513,6 +691,7 @@ pub struct FocusGpuEngine {
     bgl_develop_raw: wgpu::BindGroupLayout,
 
     pipe_preprocess: wgpu::ComputePipeline,
+    pipe_preprocess_bl: wgpu::ComputePipeline,
     pipe_dilate_clip_x: wgpu::ComputePipeline,
     pipe_dilate_clip_y: wgpu::ComputePipeline,
     pipe_gate_conv_x: wgpu::ComputePipeline,
@@ -606,9 +785,47 @@ impl FocusGpuEngine {
             }))
             .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
 
+        let device_limits = device.limits();
+        Self::init_with_device(device, queue, adapter_info, device_limits, false)
+    }
+
+    /// Creates a `FocusGpuEngine` sharing `eframe`'s `wgpu::Device` and `wgpu::Queue`.
+    /// All staging readbacks on a shared engine strictly use non-blocking `PollType::Poll`.
+    pub fn from_shared(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter: &wgpu::Adapter,
+    ) -> Result<Self, String> {
+        let adapter_info = adapter.get_info();
+        let device_limits = device.limits();
+        if device_limits.max_buffer_size < MIN_REQUIRED_BUFFER_BYTES
+            || (device_limits.max_storage_buffer_binding_size as u64) < MIN_REQUIRED_BUFFER_BYTES
+        {
+            return Err(format!(
+                "Shared wgpu device {} ({:?}) does not meet 128 MB buffer limits (max_buffer_size={}, max_storage_buffer_binding_size={})",
+                adapter_info.name,
+                adapter_info.backend,
+                device_limits.max_buffer_size,
+                device_limits.max_storage_buffer_binding_size
+            ));
+        }
+        Self::init_with_device(device, queue, adapter_info, device_limits, true)
+    }
+
+    fn init_with_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        adapter_limits: wgpu::Limits,
+        is_shared_device: bool,
+    ) -> Result<Self, String> {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("focus_v12_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("focus_v12.wgsl").into()),
+        });
+        let shader_bl = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("focus_preprocess_bl_shader"),
+            source: wgpu::ShaderSource::Wgsl(PREPROCESS_BL_WGSL.into()),
         });
 
         let ty_u = wgpu::BufferBindingType::Uniform;
@@ -627,6 +844,22 @@ impl FocusGpuEngine {
                 bgl_entry(4, ty_rw),
                 bgl_entry(5, ty_rw),
                 bgl_entry(7, ty_rw),
+            ],
+        );
+
+        let (bgl_preprocess_bl, pipe_preprocess_bl) = create_bgl_and_pipeline(
+            &device,
+            &shader_bl,
+            "preprocess_bl",
+            "cs_preprocess_bl",
+            &[
+                bgl_entry(0, ty_u),
+                bgl_entry(2, ty_ro),
+                bgl_entry(3, ty_rw),
+                bgl_entry(4, ty_rw),
+                bgl_entry(5, ty_rw),
+                bgl_entry(7, ty_rw),
+                bgl_entry(11, ty_u),
             ],
         );
 
@@ -827,6 +1060,14 @@ impl FocusGpuEngine {
         let dummy_cube = [0.0f32; 32];
         queue.write_buffer(&buf_cube_lut, 0, bytemuck::cast_slice(&dummy_cube));
 
+        let bl_thresholds_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("focus_bl_thresholds_uniform"),
+            size: size_of::<[u32; 4]>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&bl_thresholds_buf, 0, bytemuck::bytes_of(&[0u32; 4]));
+
         let max_raw_slots = match adapter_info.device_type {
             wgpu::DeviceType::DiscreteGpu => 3,
             _ => 2,
@@ -835,12 +1076,14 @@ impl FocusGpuEngine {
         Ok(Self {
             device,
             queue,
+            is_shared_device,
             adapter_name: adapter_info.name,
             adapter_backend: adapter_info.backend,
             adapter_device_type: adapter_info.device_type,
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size as u64,
             params_buf,
+            bl_thresholds_buf,
             dev_params_buf,
             kernels_buf,
             buf_look_table,
@@ -852,6 +1095,7 @@ impl FocusGpuEngine {
             cube_lut_cap_floats,
             cube_lut: None,
             bgl_preprocess,
+            bgl_preprocess_bl,
             bgl_dilate_clip,
             bgl_gate_conv_x,
             bgl_gate_conv_y,
@@ -863,6 +1107,7 @@ impl FocusGpuEngine {
             bgl_cell_reduce,
             bgl_develop_raw,
             pipe_preprocess,
+            pipe_preprocess_bl,
             pipe_dilate_clip_x,
             pipe_dilate_clip_y,
             pipe_gate_conv_x,
@@ -885,6 +1130,22 @@ impl FocusGpuEngine {
             dev_bindings_gen: 1,
             focus_scratch: None,
         })
+    }
+
+    pub fn is_shared_device(&self) -> bool {
+        self.is_shared_device
+    }
+
+    fn read_staging_buffer<T>(
+        &self,
+        staging: &wgpu::Buffer,
+        f: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, String> {
+        if self.is_shared_device {
+            read_mapped_buffer_nonblocking(&self.device, staging, f)
+        } else {
+            read_mapped_buffer(&self.device, staging, f)
+        }
     }
 
     pub fn adapter_info(&self) -> String {
@@ -1444,7 +1705,44 @@ impl FocusGpuEngine {
             .ok_or_else(|| "No RAW image resident in GPU VRAM".to_string())?;
         let width = self.raw_slots[slot_idx].width;
         let height = self.raw_slots[slot_idx].height;
+        self.run_focus_on_buffer(
+            None,
+            width,
+            height,
+            [0; 4],
+            noise_fit,
+            mismatch,
+            noise_fit_ms,
+            upload_ms,
+            layout,
+            black_bayer,
+            white_bayer,
+            crop_rect,
+            af_box,
+            ref_stats,
+            params,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_focus_on_buffer(
+        &mut self,
+        external_raw_buf: Option<&wgpu::Buffer>,
+        width: usize,
+        height: usize,
+        bl_thresholds: [u32; 4],
+        noise_fit: NoiseFitResult,
+        mismatch: MismatchResult,
+        noise_fit_ms: f64,
+        upload_ms: f64,
+        layout: BayerLayout,
+        black_bayer: [f64; 4],
+        white_bayer: [f64; 4],
+        crop_rect: Option<CropRect>,
+        af_box: Option<AfBoxInput>,
+        ref_stats: &ReferenceStats,
+        params: &FocusParams,
+    ) -> Result<(FocusAnalysis, FocusGpuTiming), String> {
         let half_w = width / 2;
         let half_h = height / 2;
         let cell_sz = params.cell_size_half_res;
@@ -1550,38 +1848,89 @@ impl FocusGpuEngine {
             .focus_scratch
             .as_ref()
             .ok_or_else(|| "GPU focus scratch buffers missing after allocation".to_string())?;
-        let raw_buf = &self.raw_slots[slot_idx].raw_buf;
+        let raw_buf = match external_raw_buf {
+            Some(buf) => buf,
+            None => {
+                let slot_idx = self
+                    .active_slot_idx
+                    .ok_or_else(|| "No RAW image resident in GPU VRAM".to_string())?;
+                &self.raw_slots[slot_idx].raw_buf
+            }
+        };
 
-        let bg_preprocess = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_preprocess"),
-            layout: &self.bgl_preprocess,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: raw_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: scratch.buf_h_lin.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: scratch.buf_b0.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: scratch.buf_b1.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: scratch.buf_flags.as_entire_binding(),
-                },
-            ],
-        });
+        let use_bl = bl_thresholds.iter().any(|&t| t > 0);
+        let bg_preprocess = if use_bl {
+            self.queue.write_buffer(
+                &self.bl_thresholds_buf,
+                0,
+                bytemuck::bytes_of(&bl_thresholds),
+            );
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_preprocess_bl"),
+                layout: &self.bgl_preprocess_bl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: raw_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: scratch.buf_h_lin.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: scratch.buf_b0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: scratch.buf_b1.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: scratch.buf_flags.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: self.bl_thresholds_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        } else {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_preprocess"),
+                layout: &self.bgl_preprocess,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: raw_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: scratch.buf_h_lin.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: scratch.buf_b0.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: scratch.buf_b1.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: scratch.buf_flags.as_entire_binding(),
+                    },
+                ],
+            })
+        };
 
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&gpu_params));
@@ -1611,7 +1960,21 @@ impl FocusGpuEngine {
             pass.dispatch_workgroups(wg_hr_x, wg_hr_y, 1);
         };
 
-        dispatch_hr(&mut encoder, "pass_preprocess", &self.pipe_preprocess, &bg_preprocess);
+        if use_bl {
+            dispatch_hr(
+                &mut encoder,
+                "pass_preprocess_bl",
+                &self.pipe_preprocess_bl,
+                &bg_preprocess,
+            );
+        } else {
+            dispatch_hr(
+                &mut encoder,
+                "pass_preprocess",
+                &self.pipe_preprocess,
+                &bg_preprocess,
+            );
+        }
         dispatch_hr(&mut encoder, "pass_dilate_clip_x", &self.pipe_dilate_clip_x, &scratch.bg_dilate_clip);
         dispatch_hr(&mut encoder, "pass_dilate_clip_y", &self.pipe_dilate_clip_y, &scratch.bg_dilate_clip);
         dispatch_hr(&mut encoder, "pass_gate_conv_x", &self.pipe_gate_conv_x, &scratch.bg_gate_conv_x);
@@ -1647,7 +2010,7 @@ impl FocusGpuEngine {
 
         let t_readback = Instant::now();
         let gpu_cells: Vec<GpuCellAccum> =
-            read_mapped_buffer(&self.device, &scratch.cells_staging_buf, |bytes| {
+            self.read_staging_buffer(&scratch.cells_staging_buf, |bytes| {
                 let raw_cells: &[GpuCellOut] = bytemuck::cast_slice(bytes);
                 raw_cells
                     .iter()
@@ -1839,7 +2202,7 @@ impl FocusGpuEngine {
                     copy_byte_size,
                 );
                 self.queue.submit(Some(encoder.finish()));
-                read_mapped_buffer(&self.device, &dev.buf_dev_readback, fit_from_mapped)??
+                self.read_staging_buffer(&dev.buf_dev_readback, fit_from_mapped)??
             } else {
                 let temp_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("focus_raw_temp_staging"),
@@ -1855,12 +2218,135 @@ impl FocusGpuEngine {
                     copy_byte_size,
                 );
                 self.queue.submit(Some(encoder.finish()));
-                read_mapped_buffer(&self.device, &temp_staging, fit_from_mapped)??
+                self.read_staging_buffer(&temp_staging, fit_from_mapped)??
             }
         };
         let noise_fit_ms = t_noise.elapsed().as_secs_f64() * 1000.0;
 
         self.run_focus_on_active_slot(
+            noise_fit,
+            mismatch,
+            noise_fit_ms,
+            0.0,
+            dev_params.layout,
+            dev_params.black_bayer,
+            dev_params.white_bayer,
+            dev_params.crop_rect,
+            af_box,
+            ref_stats,
+            params,
+        )
+    }
+
+    /// Runs Order-G Focus Analysis directly on an external GPU-resident packed Bayer `u16` buffer
+    /// (e.g., a `GpuRawShared` slot on the shared `eframe` device) with zero duplicate VRAM upload
+    /// and on-the-fly black-level notch thresholds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze_external_raw_buf(
+        &mut self,
+        raw_buf: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        dev_params: &RawDevelopParams,
+        raw_pixels_cpu: Option<&[u16]>,
+        bl_thresholds: [u32; 4],
+        af_box: Option<AfBoxInput>,
+        ref_stats: &ReferenceStats,
+        params: &FocusParams,
+    ) -> Result<(FocusAnalysis, FocusGpuTiming), String> {
+        let width = width as usize;
+        let height = height as usize;
+        if width < 2 || height < 2 {
+            return Err(format!("RAW dimensions {width}x{height} too small"));
+        }
+        dev_params.layout.validate()?;
+        let pixel_count = width
+            .checked_mul(height)
+            .ok_or_else(|| "Image dimensions overflow pixel count".to_string())?;
+        let needed_u16_bytes = pixel_count
+            .checked_mul(size_of::<u16>())
+            .ok_or_else(|| "RAW byte size overflow".to_string())?;
+        let copy_byte_size = (pixel_count
+            .div_ceil(2)
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| "RAW readback byte size overflow".to_string())?)
+            as u64;
+
+        let t_noise = Instant::now();
+        let (noise_fit, mismatch) = if let Some(data) = raw_pixels_cpu {
+            fit_noise_for_external(
+                data,
+                width,
+                height,
+                dev_params.layout,
+                dev_params.black_bayer,
+                dev_params.white_bayer,
+                params,
+            )?
+        } else {
+            let temp_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("focus_ext_raw_temp_staging"),
+                size: copy_byte_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("focus_ext_raw_readback_encoder"),
+                    });
+            encoder.copy_buffer_to_buffer(raw_buf, 0, &temp_staging, 0, copy_byte_size);
+            self.queue.submit(Some(encoder.finish()));
+
+            let needs_bl = bl_thresholds.iter().any(|&t| t > 0);
+            self.read_staging_buffer(&temp_staging, |bytes| {
+                let slice_bytes = bytes.get(..needed_u16_bytes).ok_or_else(|| {
+                    "Readback staging buffer shorter than expected RAW size".to_string()
+                })?;
+                if !needs_bl {
+                    if let Ok(u16_slice) = bytemuck::try_cast_slice::<u8, u16>(slice_bytes) {
+                        return fit_noise_for_external(
+                            u16_slice,
+                            width,
+                            height,
+                            dev_params.layout,
+                            dev_params.black_bayer,
+                            dev_params.white_bayer,
+                            params,
+                        );
+                    }
+                }
+                let mut tmp: Vec<u16> = if let Ok(u16_slice) =
+                    bytemuck::try_cast_slice::<u8, u16>(slice_bytes)
+                {
+                    u16_slice.to_vec()
+                } else {
+                    slice_bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                        .collect()
+                };
+                if needs_bl {
+                    apply_bl_thresholds_in_place(&mut tmp, width, height, bl_thresholds);
+                }
+                fit_noise_for_external(
+                    &tmp,
+                    width,
+                    height,
+                    dev_params.layout,
+                    dev_params.black_bayer,
+                    dev_params.white_bayer,
+                    params,
+                )
+            })??
+        };
+        let noise_fit_ms = t_noise.elapsed().as_secs_f64() * 1000.0;
+
+        self.run_focus_on_buffer(
+            Some(raw_buf),
+            width,
+            height,
+            bl_thresholds,
             noise_fit,
             mismatch,
             noise_fit_ms,
@@ -2460,7 +2946,7 @@ impl FocusGpuEngine {
 
             let dst_start = row_offset * out_w * 4;
             let dst_len = strip_byte_size as usize;
-            read_mapped_buffer(&self.device, &dev_scratch.buf_dev_readback, |bytes| {
+            self.read_staging_buffer(&dev_scratch.buf_dev_readback, |bytes| {
                 let n = dst_len.min(bytes.len());
                 rgba[dst_start..dst_start + n].copy_from_slice(&bytes[..n]);
             })?;
@@ -2936,5 +3422,52 @@ mod tests {
             choose_raw_slot_action(&[(Some(&a), 1), (None, 2)], 2, None, Some(&a)),
             SlotAction::Reuse(1)
         );
+    }
+
+    #[test]
+    fn apply_bl_thresholds_matches_shader_quadrant_rule() {
+        let mut pixels = vec![
+            1006, 1006, 1008, 1005, // row 0: q0, q1, q0, q1
+            1007, 1007, 1006, 65535, // row 1: q2, q3, q2, q3
+        ];
+        apply_bl_thresholds_in_place(&mut pixels, 4, 2, [1007, 0, 1006, 65535]);
+        assert_eq!(
+            pixels,
+            vec![
+                1007, 1006, 1008, 1005, // q0: 1006<=1007 -> 1007, 1008 unchanged; q1=0 unchanged
+                1007, 1008, 1007, 65535, // q2: 1007>1006 unchanged, 1006<=1006 -> 1007; q3: 1007->1008, 65535 saturates
+            ]
+        );
+    }
+}
+
+fn apply_bl_thresholds_in_place(
+    pixels: &mut [u16],
+    width: usize,
+    height: usize,
+    bl_thresholds: [u32; 4],
+) {
+    if !bl_thresholds.iter().any(|&t| t > 0) {
+        return;
+    }
+    let total = match width.checked_mul(height) {
+        Some(n) if n <= pixels.len() => n,
+        _ => return,
+    };
+    let slice = &mut pixels[..total];
+    for y in 0..height {
+        let q_row = (y & 1) << 1;
+        let t_even = bl_thresholds[q_row];
+        let t_odd = bl_thresholds[q_row | 1];
+        if t_even == 0 && t_odd == 0 {
+            continue;
+        }
+        let row = &mut slice[y * width..(y + 1) * width];
+        for (x, p) in row.iter_mut().enumerate() {
+            let t = if (x & 1) == 0 { t_even } else { t_odd };
+            if t > 0 && (*p as u32) <= t {
+                *p = p.saturating_add(1);
+            }
+        }
     }
 }
