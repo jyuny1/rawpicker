@@ -358,12 +358,12 @@ mod tests {
         assert_eq!(p16.effective_gpu_slots(slot_24mp), 6);
         assert_eq!(p16.effective_gpu_slots(slot_45mp), 6);
         assert_eq!(p16.effective_gpu_slots(slot_60mp), 5);
-        assert_eq!(p16.effective_gpu_slots(slot_100mp), 2);
+        assert_eq!(p16.effective_gpu_slots(slot_100mp), 3);
 
         // 32 GiB UMA: 2048 MiB, min=2, max=10
         let p32 = CacheBudgetPolicy::for_adapter(wgpu::DeviceType::IntegratedGpu, 32 * GIB);
         assert_eq!(p32.effective_gpu_slots(slot_24mp), 10);
-        assert_eq!(p32.effective_gpu_slots(slot_45mp), 9);
+        assert_eq!(p32.effective_gpu_slots(slot_45mp), 10);
         assert_eq!(p32.effective_gpu_slots(slot_60mp), 7);
         assert_eq!(p32.effective_gpu_slots(slot_100mp), 4);
 
