@@ -3419,6 +3419,8 @@ impl RawPickerApp {
 
             let total = targets.len();
             let include_exif = options.include_exif;
+            let export_color_space = options.color_space;
+            let export_long_edge = options.long_edge;
             let (dec_tx, dec_rx) = mpsc::sync_channel::<ExportDecodedItem>(2);
             let decode_handle = thread::spawn(move || {
                 for (idx, src) in targets.into_iter().enumerate() {
@@ -3428,20 +3430,40 @@ impl RawPickerApp {
                             open_raw_source(&src).map_err(|e| format!("read failed: {e}"))?;
                         let exif =
                             meta::parse_nikon_metadata(rawfile.buf()).unwrap_or_default();
-                        let mut exif_app1 = if include_exif {
-                            meta::extract_largest_jpeg(rawfile.buf())
-                                .and_then(|j| export_jpg::extract_exif_app1_from_jpeg(&j))
-                        } else {
-                            None
-                        };
-                        if exif.orientation != 1 {
-                            if let Some(ref mut app1) = exif_app1 {
-                                export_jpg::normalize_exif_app1_orientation(app1);
-                            }
-                        }
                         let decoded =
                             decode::decode_raw_pixels_from_source(&rawfile, bl_fix_enabled, None)
                                 .map_err(|e| format!("decode failed: {}", e.into_message()))?;
+                        let (crop_x, crop_y, crop_w, crop_h) = decoded
+                            .dev_params
+                            .crop_rect
+                            .unwrap_or((0, 0, decoded.width, decoded.height));
+                        let eff_w = crop_w.min(decoded.width.saturating_sub(crop_x));
+                        let eff_h = crop_h.min(decoded.height.saturating_sub(crop_y));
+                        let (rot_w, rot_h) = if matches!(exif.orientation, 5 | 6 | 7 | 8) {
+                            (eff_h, eff_w)
+                        } else {
+                            (eff_w, eff_h)
+                        };
+                        let (out_w, out_h) =
+                            export_jpg::compute_export_dimensions(rot_w, rot_h, export_long_edge);
+                        let exif_app1 = if include_exif {
+                            export_jpg::build_exif_app1_from_raw(
+                                rawfile.buf(),
+                                out_w as u32,
+                                out_h as u32,
+                                export_color_space,
+                            )
+                            .or_else(|| {
+                                let mut app1 = meta::extract_largest_jpeg(rawfile.buf())
+                                    .and_then(|j| export_jpg::extract_exif_app1_from_jpeg(&j))?;
+                                if exif.orientation != 1 {
+                                    export_jpg::normalize_exif_app1_orientation(&mut app1);
+                                }
+                                Some(app1)
+                            })
+                        } else {
+                            None
+                        };
                         Ok(ExportDecodedPayload {
                             decoded,
                             exif,
@@ -3524,6 +3546,7 @@ impl RawPickerApp {
                     gpu_out.width,
                     gpu_out.height,
                     options.quality,
+                    options.color_space,
                     options.include_exif,
                     payload.exif_app1.as_deref(),
                 ) {
@@ -6378,7 +6401,7 @@ impl RawPickerApp {
             ui::widgets::studio_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                // Row 1: Card Header ("Optics Performance" + Wet selector)
+                // Row 1: Card Header ("Optics Performance" + Diopter selector)
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Optics Performance")
@@ -6399,7 +6422,7 @@ impl RawPickerApp {
                                 }
                             });
                         ui.label(
-                            egui::RichText::new("Wet")
+                            egui::RichText::new("Diopter")
                                 .font(egui::FontId::proportional(10.5))
                                 .color(ui::theme::ON_SURFACE_VARIANT),
                         );
@@ -7006,6 +7029,183 @@ impl RawPickerApp {
             }
         });
 
+        // ── 6. Triage Action Row — Pick & Reject buttons below Tone card ──
+        let has_selection = self.selected_idx.is_some();
+        let current_mark = self
+            .selected_idx
+            .map(|i| self.mark_for_idx(i))
+            .unwrap_or(TriageMark::Unmarked);
+        let mut pick_clicked = false;
+        let mut reject_clicked = false;
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let gap = 8.0_f32;
+            ui.spacing_mut().item_spacing.x = gap;
+            let btn_w = ((ui.available_width() - gap) * 0.5).max(80.0);
+            let btn_h = 34.0_f32;
+            let sense = if has_selection {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+
+            let paint_triage_btn = |ui: &mut egui::Ui,
+                                    label: &str,
+                                    icon: ui::icons::Icon,
+                                    active: bool,
+                                    tooltip: &str,
+                                    is_pick: bool|
+             -> bool {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(btn_w, btn_h), sense);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        has_selection,
+                        active,
+                        label,
+                    )
+                });
+                let hovered = has_selection && resp.hovered();
+                if hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                let (bg, border, icon_col, text_col) = if !has_selection {
+                    (
+                        ui::theme::SURFACE_LOW,
+                        egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
+                        ui::theme::OUTLINE,
+                        ui::theme::OUTLINE,
+                    )
+                } else if is_pick {
+                    if active {
+                        (
+                            if hovered {
+                                ui::theme::PRIMARY_CONTAINER_HOVER
+                            } else {
+                                ui::theme::PRIMARY_CONTAINER
+                            },
+                            egui::Stroke::new(1.0_f32, ui::theme::PRIMARY),
+                            ui::theme::ON_PRIMARY_CONTAINER,
+                            ui::theme::ON_PRIMARY_CONTAINER,
+                        )
+                    } else {
+                        (
+                            if hovered {
+                                ui::theme::PRIMARY_TINT_BG
+                            } else {
+                                ui::theme::SURFACE_CONTAINER
+                            },
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if hovered {
+                                    ui::theme::PRIMARY_TINT_BORDER
+                                } else {
+                                    ui::theme::OUTLINE_VARIANT
+                                },
+                            ),
+                            ui::theme::PRIMARY,
+                            if hovered {
+                                ui::theme::PRIMARY
+                            } else {
+                                ui::theme::ON_SURFACE
+                            },
+                        )
+                    }
+                } else if active {
+                    let active_fg = egui::Color32::from_rgb(101, 9, 17);
+                    (
+                        if hovered {
+                            egui::Color32::from_rgb(255, 145, 142)
+                        } else {
+                            ui::theme::REJECT
+                        },
+                        egui::Stroke::new(1.0_f32, ui::theme::REJECT),
+                        active_fg,
+                        active_fg,
+                    )
+                } else {
+                    (
+                        if hovered {
+                            ui::theme::REJECT_TINT_BG
+                        } else {
+                            ui::theme::SURFACE_CONTAINER
+                        },
+                        egui::Stroke::new(
+                            1.0_f32,
+                            if hovered {
+                                ui::theme::REJECT_TINT_BORDER
+                            } else {
+                                ui::theme::OUTLINE_VARIANT
+                            },
+                        ),
+                        ui::theme::REJECT,
+                        if hovered {
+                            ui::theme::REJECT
+                        } else {
+                            ui::theme::ON_SURFACE
+                        },
+                    )
+                };
+
+                ui.painter().rect(
+                    rect,
+                    egui::CornerRadius::same(8),
+                    bg,
+                    border,
+                    egui::StrokeKind::Inside,
+                );
+
+                let icon_size = 14.0_f32;
+                let icon_gap = 6.0_f32;
+                let galley = ui.painter().layout_no_wrap(
+                    label.to_owned(),
+                    ui::theme::font_inter_semibold(12.5),
+                    text_col,
+                );
+                let content_w = icon_size + icon_gap + galley.size().x;
+                let start_x = rect.center().x - content_w * 0.5;
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(start_x + icon_size * 0.5, rect.center().y),
+                    egui::vec2(icon_size, icon_size),
+                );
+                ui::icons::paint_icon(ui.painter(), icon_rect, icon, icon_col);
+                ui.painter().galley(
+                    egui::pos2(
+                        start_x + icon_size + icon_gap,
+                        rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    text_col,
+                );
+
+                let resp = resp.on_hover_text(tooltip);
+                has_selection && resp.clicked()
+            };
+
+            if paint_triage_btn(
+                ui,
+                "Pick",
+                ui::icons::Icon::Check,
+                current_mark == TriageMark::Picked,
+                "Pick photo [P]",
+                true,
+            ) {
+                pick_clicked = true;
+            }
+            if paint_triage_btn(
+                ui,
+                "Reject",
+                ui::icons::Icon::Close,
+                current_mark == TriageMark::Rejected,
+                "Reject photo [X]",
+                false,
+            ) {
+                reject_clicked = true;
+            }
+        });
+
         self.tone_input_edit = next_edit;
 
         if reset_all_tone {
@@ -7098,6 +7298,12 @@ impl RawPickerApp {
 
         if export_clicked {
             self.start_export_dialog(ui.ctx(), &export_src_path, export_black_level);
+        }
+
+        if pick_clicked {
+            self.toggle_pick_selected();
+        } else if reject_clicked {
+            self.toggle_reject_selected();
         }
     }
 
@@ -11207,6 +11413,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_title("rawpicker — RAW Focus Culling")
+            .with_icon(Arc::new(ui::icons::app_window_icon()))
             .with_drag_and_drop(true),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(

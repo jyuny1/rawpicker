@@ -24,6 +24,7 @@ pub(crate) struct Cr3Parts<'a> {
     pub cmt1: Option<&'a [u8]>,
     pub cmt2: Option<&'a [u8]>,
     pub cmt3: Option<&'a [u8]>,
+    pub(crate) cmt4: Option<&'a [u8]>,
     pub thmb: Option<(usize, usize)>,
     pub prvw: Option<(usize, usize)>,
 }
@@ -182,7 +183,7 @@ fn parse_prvw_span(bytes: &[u8], payload_start: usize, uuid_box_end: usize) -> O
     None
 }
 
-/// Extracts TIFF EXIF boxes (`CMT1`/`CMT2`/`CMT3`) and preview/thumbnail spans (`PRVW`/`THMB`) from a CR3 buffer.
+/// Extracts TIFF EXIF boxes (`CMT1`/`CMT2`/`CMT3`/`CMT4`) and preview/thumbnail spans (`PRVW`/`THMB`) from a CR3 buffer.
 pub(crate) fn extract_cr3_parts<'a>(bytes: &'a [u8]) -> Option<Cr3Parts<'a>> {
     if !is_cr3(bytes) {
         return None;
@@ -205,6 +206,7 @@ pub(crate) fn extract_cr3_parts<'a>(bytes: &'a [u8]) -> Option<Cr3Parts<'a>> {
                                 b"CMT1" => parts.cmt1 = Some(slice),
                                 b"CMT2" => parts.cmt2 = Some(slice),
                                 b"CMT3" => parts.cmt3 = Some(slice),
+                                b"CMT4" => parts.cmt4 = Some(slice),
                                 b"THMB" => {
                                     parts.thmb =
                                         parse_thmb_span(bytes, meta_box.payload_start, meta_box.declared_end);
