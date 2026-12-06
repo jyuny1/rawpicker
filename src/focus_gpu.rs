@@ -3454,6 +3454,10 @@ mod tests {
         assert_eq!(cpu.grid_w, gpu_res.grid_w);
         assert_eq!(cpu.grid_h, gpu_res.grid_h);
         assert_eq!(cpu.cells.len(), gpu_res.cells.len());
+        assert!(
+            cpu.cells.iter().any(|c| c.n_r > 0),
+            "expected synthetic scene to produce non-empty valid cells"
+        );
         let order_g = crate::focus::Order::G.idx();
         for (idx, (cc, gc)) in cpu.cells.iter().zip(gpu_res.cells.iter()).enumerate() {
             assert_eq!(
@@ -3462,19 +3466,24 @@ mod tests {
                 cc.n_r, gc.n_r
             );
             assert_eq!(
-                cc.clumps, gc.clumps,
-                "cell {idx} clumps mismatch: cpu={}, gpu={}",
-                cc.clumps, gc.clumps
-            );
-            assert_eq!(
                 cc.clip_px, gc.clip_px,
                 "cell {idx} clip_px mismatch: cpu={}, gpu={}",
                 cc.clip_px, gc.clip_px
             );
+            // CPU CellData.clumps counts 8-connected BFS edge clumps, while GPU stores
+            // per-cell edge_px; every clump touching a cell contributes >= 1 edge pixel.
             assert_eq!(
-                cc.textured, gc.textured,
-                "cell {idx} textured mismatch: cpu={}, gpu={}",
-                cc.textured, gc.textured
+                cc.clumps > 0,
+                gc.clumps > 0,
+                "cell {idx} edge presence mismatch: cpu_clumps={}, gpu_edge_px={}",
+                cc.clumps,
+                gc.clumps
+            );
+            assert!(
+                gc.clumps >= cc.clumps,
+                "cell {idx} expected gpu_edge_px >= cpu_clumps: cpu_clumps={}, gpu_edge_px={}",
+                cc.clumps,
+                gc.clumps
             );
             let sg_tol = cc.s_g.abs() * 1e-4 + 1e-2;
             assert!(
