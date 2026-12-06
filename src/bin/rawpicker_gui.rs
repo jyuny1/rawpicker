@@ -14,9 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use rawler::decoders::RawDecodeParams;
 use rawler::rawsource::RawSource;
-use rawler::RawImageData;
 use rayon::prelude::*;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace as JpegColorSpace;
@@ -28,7 +26,7 @@ use rawpicker::cube_lut::{self, CubeLut};
 use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::decode::{self, DecodeOutcome, DecodePool, DecodePriority};
 use rawpicker::export_jpg::{self, ExportJpgOptions, ResizeLongEdge};
-use rawpicker::focus::{self, BayerLayout, FocusParams, Order, ReferenceStats};
+use rawpicker::focus::{self, FocusParams, Order, ReferenceStats};
 use rawpicker::focus_gpu::{DevelopColorMode, FocusGpuEngine, RawDevelopParams, ToneAdjustments};
 use rawpicker::gdrive::{
     execute_backup_plan, import_client_secret_file, load_client_config, load_saved_account_status,
@@ -10426,11 +10424,11 @@ fn worker_loop(
                                 {
                                     if bl_thresholds.iter().any(|&t| t > 0) {
                                         let mut tmp = (*dec.pixels).clone();
-                                        let _ = black_level_fix::fix_black_level_in_place(
+                                        apply_bl_thresholds_in_place(
                                             &mut tmp,
                                             dec.width,
                                             dec.height,
-                                            dec.black_level,
+                                            bl_thresholds,
                                         );
                                         Some(tmp)
                                     } else {
@@ -10470,11 +10468,11 @@ fn worker_loop(
                                     decoded.effective_bl_thresholds(black_level_fix_enabled);
                                 if bl_thresholds.iter().any(|&t| t > 0) {
                                     let mut tmp = (*decoded.pixels).clone();
-                                    let _ = black_level_fix::fix_black_level_in_place(
+                                    apply_bl_thresholds_in_place(
                                         &mut tmp,
                                         decoded.width,
                                         decoded.height,
-                                        decoded.black_level,
+                                        bl_thresholds,
                                     );
                                     focus::analyze_image(
                                         &tmp,
@@ -10968,92 +10966,45 @@ fn build_color_image_from_rgba(
     }
 }
 
-fn flat_matrix_to_3x3(flat: &[f32]) -> Option<[[f32; 3]; 3]> {
-    if flat.len() < 9 || !flat[..9].iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    Some([
-        [flat[0], flat[1], flat[2]],
-        [flat[3], flat[4], flat[5]],
-        [flat[6], flat[7], flat[8]],
-    ])
-}
-
-fn extract_xyz_to_cam(raw: &rawler::RawImage) -> [[f32; 3]; 3] {
-    use rawler::imgop::xyz::Illuminant;
-    if let Some((_, mat)) = raw.color_matrix_find_first([
-        Illuminant::D65,
-        Illuminant::D55,
-        Illuminant::D50,
-        Illuminant::Daylight,
-        Illuminant::FineWeather,
-        Illuminant::A,
-    ]) {
-        if let Some(m) = flat_matrix_to_3x3(&mat) {
-            return m;
-        }
-    }
-    if let Some(m) = raw
-        .color_matrix
-        .values()
-        .find_map(|mat| flat_matrix_to_3x3(mat))
-    {
-        return m;
-    }
-    [raw.xyz_to_cam[0], raw.xyz_to_cam[1], raw.xyz_to_cam[2]]
-}
-
 fn open_raw_source(path: &Path) -> Result<RawSource, String> {
-    match RawSource::new(path) {
-        Ok(src) => Ok(src),
-        Err(_) => {
-            let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
-            Ok(RawSource::new_from_shared_vec(Arc::new(bytes)).with_path(path))
-        }
-    }
+    decode::open_raw_source(path)
 }
 
-fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
-    if cfa.width != 2 || cfa.height != 2 {
-        return Err(format!(
-            "Unsupported CFA dimensions {}x{} (expected 2x2 Bayer)",
-            cfa.width, cfa.height
-        ));
+fn apply_bl_thresholds_in_place(
+    pixels: &mut [u16],
+    width: usize,
+    height: usize,
+    thresholds: [u32; 4],
+) {
+    let Some(total) = width.checked_mul(height) else {
+        return;
+    };
+    if width == 0 || height == 0 || pixels.len() < total || !thresholds.iter().any(|&t| t > 0) {
+        return;
     }
-
-    let mut r = None;
-    let mut b = None;
-    let mut g = Vec::with_capacity(2);
-
-    for dy in 0..2 {
-        for dx in 0..2 {
-            match cfa.color_at(dy, dx) {
-                0 => r = Some((dx, dy)),
-                1 => g.push((dx, dy)),
-                2 => b = Some((dx, dy)),
-                other => {
-                    return Err(format!(
-                        "Unsupported CFA color index {other} at ({dx},{dy}) in '{cfa}'"
-                    ));
+    let t_u16 = [
+        thresholds[0].min(u16::MAX as u32) as u16,
+        thresholds[1].min(u16::MAX as u32) as u16,
+        thresholds[2].min(u16::MAX as u32) as u16,
+        thresholds[3].min(u16::MAX as u32) as u16,
+    ];
+    pixels[..total]
+        .par_chunks_mut(width)
+        .enumerate()
+        .for_each(|(row, row_slice)| {
+            let row_bit = (row & 1) << 1;
+            let t0 = t_u16[row_bit];
+            let t1 = t_u16[row_bit | 1];
+            if t0 == 0 && t1 == 0 {
+                return;
+            }
+            for (col, v) in row_slice.iter_mut().enumerate() {
+                let t = if (col & 1) == 0 { t0 } else { t1 };
+                if t > 0 && *v <= t {
+                    *v = v.saturating_add(1);
                 }
             }
-        }
-    }
-
-    let r = r.ok_or_else(|| format!("CFA '{cfa}' is missing Red channel"))?;
-    let b = b.ok_or_else(|| format!("CFA '{cfa}' is missing Blue channel"))?;
-    if g.len() != 2 {
-        return Err(format!("CFA '{cfa}' expected 2 Green pixels, found {}", g.len()));
-    }
-
-    let layout = BayerLayout {
-        r,
-        g1: g[0],
-        g2: g[1],
-        b,
-    };
-    layout.validate()?;
-    Ok(layout)
+        });
 }
 
 struct DecodedRawForAnalysis {
@@ -11067,75 +11018,33 @@ fn decode_raw_from_source(
     rawfile: &RawSource,
     black_level_fix_enabled: bool,
 ) -> Result<DecodedRawForAnalysis, String> {
-    let decoder =
-        rawler::get_decoder(rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
-    let raw = decoder
-        .raw_image(rawfile, &RawDecodeParams::default(), false)
-        .map_err(|e| format!("RAW decode failed: {e}"))?;
+    let mut decoded =
+        decode::decode_raw_pixels_from_source(rawfile, black_level_fix_enabled, None)
+            .map_err(decode::DecodeSourceError::into_message)?;
 
-    let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
-    let xyz_to_cam = extract_xyz_to_cam(&raw);
-    let wb_coeffs = raw.wb_coeffs;
-    let width = raw.width;
-    let height = raw.height;
-    let cpp = raw.cpp;
-    if cpp != 1 {
-        return Err(format!(
-            "Unsupported RAW channel layout (cpp={cpp}); showing embedded JPEG"
-        ));
-    }
-    let clean_make = raw.camera.clean_make.clone();
-    let clean_model = raw.camera.clean_model.clone();
-    let layout = detect_bayer_layout(&raw.camera.cfa)?;
-    let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
-    let black_f32 = black_opt.unwrap_or([0.0; 4]);
-    if raw.whitelevel.0.is_empty() {
-        return Err("RAW metadata missing whitelevel".to_string());
-    }
-    let white_f32 = raw.whitelevel.as_bayer_array();
-    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
-
-    let mut data = match raw.data {
-        RawImageData::Integer(buf) => buf,
-        RawImageData::Float(_) => {
-            return Err("Expected RawImageData::Integer(u16), got Float".to_string());
+    if black_level_fix_enabled {
+        if let Some(ref bl) = decoded.bl_fix {
+            if bl.applied {
+                apply_bl_thresholds_in_place(
+                    &mut decoded.pixels,
+                    decoded.width,
+                    decoded.height,
+                    [
+                        bl.thresholds[0] as u32,
+                        bl.thresholds[1] as u32,
+                        bl.thresholds[2] as u32,
+                        bl.thresholds[3] as u32,
+                    ],
+                );
+            }
         }
-    };
-
-    let black_level =
-        black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
-    if black_level_fix_enabled
-        && rawpicker::meta::quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
-    {
-        let _ = black_level_fix::fix_black_level_in_place(&mut data, width, height, black_level);
     }
 
-    let black = [
-        black_f32[0] as f64,
-        black_f32[1] as f64,
-        black_f32[2] as f64,
-        black_f32[3] as f64,
-    ];
-    let white = [
-        white_f32[0] as f64,
-        white_f32[1] as f64,
-        white_f32[2] as f64,
-        white_f32[3] as f64,
-    ];
-    let dev_params = RawDevelopParams {
-        cam_to_xyz_norm,
-        xyz_to_cam,
-        wb_coeffs,
-        black_bayer: black,
-        white_bayer: white,
-        crop_rect: crop_area,
-        layout,
-    };
     Ok(DecodedRawForAnalysis {
-        data,
-        width,
-        height,
-        dev_params,
+        data: decoded.pixels,
+        width: decoded.width,
+        height: decoded.height,
+        dev_params: decoded.dev_params,
     })
 }
 
@@ -11832,7 +11741,7 @@ mod tests {
             0.8691f32, -0.2738, -0.0725, -0.4535, 1.2421, 0.2367, -0.0882, 0.1725, 0.6540,
         ];
         assert_eq!(
-            flat_matrix_to_3x3(&flat),
+            decode::flat_matrix_to_3x3(&flat),
             Some([
                 [0.8691, -0.2738, -0.0725],
                 [-0.4535, 1.2421, 0.2367],
@@ -11845,19 +11754,19 @@ mod tests {
             1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
         ];
         assert_eq!(
-            flat_matrix_to_3x3(&flat12),
+            decode::flat_matrix_to_3x3(&flat12),
             Some([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
         );
 
         // Reject short slices and non-finite entries
-        assert_eq!(flat_matrix_to_3x3(&flat[..8]), None);
-        assert_eq!(flat_matrix_to_3x3(&[]), None);
+        assert_eq!(decode::flat_matrix_to_3x3(&flat[..8]), None);
+        assert_eq!(decode::flat_matrix_to_3x3(&[]), None);
         let mut with_nan = flat;
         with_nan[4] = f32::NAN;
-        assert_eq!(flat_matrix_to_3x3(&with_nan), None);
+        assert_eq!(decode::flat_matrix_to_3x3(&with_nan), None);
         let mut with_inf = flat;
         with_inf[8] = f32::INFINITY;
-        assert_eq!(flat_matrix_to_3x3(&with_inf), None);
+        assert_eq!(decode::flat_matrix_to_3x3(&with_inf), None);
     }
 
     #[test]

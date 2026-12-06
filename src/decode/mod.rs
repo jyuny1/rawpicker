@@ -9,6 +9,8 @@
 //!   black-level notch detection (`black_level_fix::detect_black_level_4bin`) on supported
 //!   Nikon Z8/Z9 bodies so toggling BL-Fix ON/OFF never re-decodes from disk.
 
+pub mod fast_nef;
+
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -280,17 +282,82 @@ pub fn open_raw_source(path: &Path) -> Result<RawSource, String> {
     }
 }
 
-/// Decodes a RAW file from disk without mutating its 16-bit Bayer pixels.
-/// Runs non-mutating 4-bin black-level notch detection on Nikon Z8/Z9 bodies.
-pub fn decode_raw_file(path: &Path) -> Result<DecodedRawData, String> {
-    let t0 = Instant::now();
-    let rawfile = open_raw_source(path)?;
-    let exif = meta::parse_nikon_metadata(rawfile.buf())?;
-    let decoder =
-        rawler::get_decoder(&rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
-    let raw = decoder
-        .raw_image(&rawfile, &RawDecodeParams::default(), false)
-        .map_err(|e| format!("RAW decode failed: {e}"))?;
+/// Error from [`decode_raw_pixels_from_source`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeSourceError {
+    /// Decode was aborted early because the caller's generation advanced.
+    Cancelled,
+    /// Non-cancellation decode failure with a user-facing diagnostic message.
+    Failed(String),
+}
+
+impl DecodeSourceError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "RAW decode cancelled".to_string(),
+            Self::Failed(msg) => msg,
+        }
+    }
+}
+
+/// Decoded, unmutated 16-bit Bayer pixels and color/black-level metadata from a [`RawSource`].
+pub struct DecodedRawPixels {
+    pub pixels: Vec<u16>,
+    pub width: usize,
+    pub height: usize,
+    pub crop_area: Option<(usize, usize, usize, usize)>,
+    pub dev_params: RawDevelopParams,
+    pub black_level: u16,
+    pub bl_fix: Option<BlackLevelFixResult>,
+    pub bl_fix_ms: Option<f64>,
+}
+
+/// Shared RAW decode core used by both [`DecodePool`] and direct export paths.
+///
+/// Attempts the pure-Rust Nikon Lossless NEF fast path ([`fast_nef::try_decode_nikon_lossless`])
+/// with fused 4-bin black-level notch counting first, and falls back seamlessly to `rawler`
+/// for all other formats or unsupported Nikon variants. Never re-runs `detect_black_level_4bin`
+/// when the fast path already computed it.
+pub fn decode_raw_pixels_from_source(
+    rawfile: &RawSource,
+    detect_bl_fix: bool,
+    cancel: Option<fast_nef::DecodeCancel<'_>>,
+) -> Result<DecodedRawPixels, DecodeSourceError> {
+    if cancel.is_some_and(fast_nef::DecodeCancel::is_cancelled) {
+        return Err(DecodeSourceError::Cancelled);
+    }
+
+    let decoder = rawler::get_decoder(rawfile)
+        .map_err(|e| DecodeSourceError::Failed(format!("RAW decoder init failed: {e}")))?;
+
+    let (raw, pixels, fused_bl_fix, used_fast_path) =
+        match fast_nef::try_decode_nikon_lossless(rawfile, decoder.as_ref(), detect_bl_fix, cancel)
+        {
+            Ok(Some(fast_out)) => (fast_out.raw_image, fast_out.pixels, fast_out.bl_fix, true),
+            Err(fast_nef::FastNefError::Cancelled) => {
+                return Err(DecodeSourceError::Cancelled);
+            }
+            Ok(None) | Err(fast_nef::FastNefError::Fallback(_)) => {
+                if cancel.is_some_and(fast_nef::DecodeCancel::is_cancelled) {
+                    return Err(DecodeSourceError::Cancelled);
+                }
+                let mut raw = decoder
+                    .raw_image(rawfile, &RawDecodeParams::default(), false)
+                    .map_err(|e| DecodeSourceError::Failed(format!("RAW decode failed: {e}")))?;
+                let pixels = match std::mem::replace(
+                    &mut raw.data,
+                    RawImageData::Integer(Vec::new()),
+                ) {
+                    RawImageData::Integer(buf) => buf,
+                    RawImageData::Float(_) => {
+                        return Err(DecodeSourceError::Failed(
+                            "Expected RawImageData::Integer(u16), got Float".to_string(),
+                        ));
+                    }
+                };
+                (raw, pixels, None, false)
+            }
+        };
 
     let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
     let xyz_to_cam = extract_xyz_to_cam(&raw);
@@ -299,31 +366,30 @@ pub fn decode_raw_file(path: &Path) -> Result<DecodedRawData, String> {
     let height = raw.height;
     let cpp = raw.cpp;
     if cpp != 1 {
-        return Err(format!(
+        return Err(DecodeSourceError::Failed(format!(
             "Unsupported RAW channel layout (cpp={cpp}); showing embedded JPEG"
-        ));
+        )));
     }
     let clean_make = raw.camera.clean_make.clone();
     let clean_model = raw.camera.clean_model.clone();
-    let layout = detect_bayer_layout(&raw.camera.cfa)?;
+    let layout = detect_bayer_layout(&raw.camera.cfa).map_err(DecodeSourceError::Failed)?;
     let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
     let black_f32 = black_opt.unwrap_or([0.0; 4]);
     if raw.whitelevel.0.is_empty() {
-        return Err("RAW metadata missing whitelevel".to_string());
+        return Err(DecodeSourceError::Failed(
+            "RAW metadata missing whitelevel".to_string(),
+        ));
     }
     let white_f32 = raw.whitelevel.as_bayer_array();
     let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
 
-    let pixels = match raw.data {
-        RawImageData::Integer(buf) => buf,
-        RawImageData::Float(_) => {
-            return Err("Expected RawImageData::Integer(u16), got Float".to_string());
-        }
-    };
-
     let black_level =
         black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
-    let (bl_fix, bl_fix_ms) = if quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
+    let (bl_fix, bl_fix_ms) = if used_fast_path {
+        let ms = fused_bl_fix.as_ref().map(|_| 0.0);
+        (fused_bl_fix, ms)
+    } else if detect_bl_fix
+        && quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
     {
         let t_bl = Instant::now();
         let res = black_level_fix::detect_black_level_4bin(&pixels, width, height, black_level);
@@ -354,26 +420,64 @@ pub fn decode_raw_file(path: &Path) -> Result<DecodedRawData, String> {
         crop_rect: crop_area,
         layout,
     };
-    let crop_rect = crop_area.unwrap_or((0, 0, width, height));
-    let as_shot_kelvin = wb::as_shot_kelvin(wb_coeffs, xyz_to_cam);
+
+    Ok(DecodedRawPixels {
+        pixels,
+        width,
+        height,
+        crop_area,
+        dev_params,
+        black_level,
+        bl_fix,
+        bl_fix_ms,
+    })
+}
+
+fn decode_raw_file_with_cancel(
+    path: &Path,
+    cancel: Option<fast_nef::DecodeCancel<'_>>,
+) -> Result<DecodedRawData, DecodeSourceError> {
+    if cancel.is_some_and(fast_nef::DecodeCancel::is_cancelled) {
+        return Err(DecodeSourceError::Cancelled);
+    }
+    let t0 = Instant::now();
+    let rawfile = open_raw_source(path).map_err(DecodeSourceError::Failed)?;
+    if cancel.is_some_and(fast_nef::DecodeCancel::is_cancelled) {
+        return Err(DecodeSourceError::Cancelled);
+    }
+    let exif = meta::parse_nikon_metadata(rawfile.buf()).map_err(DecodeSourceError::Failed)?;
+    let decoded = decode_raw_pixels_from_source(&rawfile, true, cancel)?;
+
+    let crop_rect = decoded
+        .crop_area
+        .unwrap_or((0, 0, decoded.width, decoded.height));
+    let as_shot_kelvin =
+        wb::as_shot_kelvin(decoded.dev_params.wb_coeffs, decoded.dev_params.xyz_to_cam);
     let orientation = exif.orientation;
     let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     Ok(DecodedRawData {
         path: path.to_path_buf(),
-        pixels: Arc::new(pixels),
-        width,
-        height,
+        pixels: Arc::new(decoded.pixels),
+        width: decoded.width,
+        height: decoded.height,
         crop_rect,
-        dev_params,
+        dev_params: decoded.dev_params,
         exif,
-        black_level,
-        bl_fix,
-        bl_fix_ms,
+        black_level: decoded.black_level,
+        bl_fix: decoded.bl_fix,
+        bl_fix_ms: decoded.bl_fix_ms,
         as_shot_kelvin,
         orientation,
         decode_ms,
     })
+}
+
+/// Decodes a RAW file from disk without mutating its 16-bit Bayer pixels.
+/// Uses the pure-Rust Nikon Lossless NEF fast path (with fused 4-bin black-level notch
+/// detection on Nikon Z8/Z9 bodies) when eligible, falling back seamlessly to `rawler`.
+pub fn decode_raw_file(path: &Path) -> Result<DecodedRawData, String> {
+    decode_raw_file_with_cancel(path, None).map_err(DecodeSourceError::into_message)
 }
 
 /// Priority level for [`DecodePool`] jobs.
@@ -412,6 +516,11 @@ struct QueueState {
 }
 
 type DecoderFn = Arc<dyn Fn(&Path) -> Result<DecodedRawData, String> + Send + Sync>;
+type CancellableDecoderFn = Arc<
+    dyn Fn(&Path, Option<fast_nef::DecodeCancel<'_>>) -> Result<DecodedRawData, DecodeSourceError>
+        + Send
+        + Sync,
+>;
 
 /// Dedicated background RAW decode thread pool (2–4 threads) with strict High > Low
 /// priority, generation-based cancellation, Low concurrency throttling, and Tier 2 CPU LRU.
@@ -421,12 +530,13 @@ pub struct DecodePool {
     active_gen: Arc<AtomicU64>,
     prefetch_gen: Arc<AtomicU64>,
     max_low_concurrency: usize,
-    decoder: DecoderFn,
+    decoder: CancellableDecoderFn,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl DecodePool {
-    /// Creates a new isolated `DecodePool` using the default [`decode_raw_file`] decoder.
+    /// Creates a new isolated `DecodePool` using the default [`decode_raw_file`] decoder
+    /// with mid-decode atomic generation cancellation.
     pub fn new(
         cpu_lru_capacity: usize,
         out_tx: mpsc::Sender<DecodeOutcome>,
@@ -435,12 +545,12 @@ impl DecodePool {
         let num_threads = thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4))
             .unwrap_or(2);
-        Self::with_decoder(
+        Self::with_cancellable_decoder(
             num_threads,
             cpu_lru_capacity,
             out_tx,
             wake_fn,
-            Arc::new(decode_raw_file),
+            Arc::new(decode_raw_file_with_cancel),
         )
     }
 
@@ -451,6 +561,18 @@ impl DecodePool {
         out_tx: mpsc::Sender<DecodeOutcome>,
         wake_fn: Arc<dyn Fn() + Send + Sync>,
         decoder: DecoderFn,
+    ) -> Self {
+        let wrapped: CancellableDecoderFn =
+            Arc::new(move |p, _cancel| decoder(p).map_err(DecodeSourceError::Failed));
+        Self::with_cancellable_decoder(num_threads, cpu_lru_capacity, out_tx, wake_fn, wrapped)
+    }
+
+    fn with_cancellable_decoder(
+        num_threads: usize,
+        cpu_lru_capacity: usize,
+        out_tx: mpsc::Sender<DecodeOutcome>,
+        wake_fn: Arc<dyn Fn() + Send + Sync>,
+        decoder: CancellableDecoderFn,
     ) -> Self {
         let num_threads = num_threads.clamp(2, 4);
         // Reserve at least 1 thread strictly for High-priority active decodes.
@@ -558,7 +680,9 @@ impl DecodePool {
         if let Some(hit) = self.get_cached_cpu(path) {
             return Ok(hit);
         }
-        let decoded = Arc::new((self.decoder)(path)?);
+        let decoded = Arc::new(
+            (self.decoder)(path, None).map_err(DecodeSourceError::into_message)?,
+        );
         if let Ok(mut lru) = self.cpu_lru.lock() {
             lru.insert(path.to_path_buf(), Arc::clone(&decoded));
         }
@@ -628,7 +752,7 @@ fn decode_worker_loop(
     max_low_concurrency: usize,
     out_tx: mpsc::Sender<DecodeOutcome>,
     wake_fn: Arc<dyn Fn() + Send + Sync>,
-    decoder: DecoderFn,
+    decoder: CancellableDecoderFn,
 ) {
     let (lock, cv) = &*queue;
     loop {
@@ -681,16 +805,22 @@ fn decode_worker_loop(
         let (from_cpu_lru, result) = if let Some(hit) = cached {
             (true, Ok(hit))
         } else {
-            // Re-check staleness right before disk I/O
-            let stale = match job.priority {
-                DecodePriority::High => active_gen.load(Ordering::Acquire) != job.generation,
-                DecodePriority::Low => prefetch_gen.load(Ordering::Acquire) != job.generation,
+            // Re-check staleness right before disk I/O and pass cancellation token into fast decode.
+            let cancel = match job.priority {
+                DecodePriority::High => fast_nef::DecodeCancel {
+                    current_gen: &active_gen,
+                    expected_gen: job.generation,
+                },
+                DecodePriority::Low => fast_nef::DecodeCancel {
+                    current_gen: &prefetch_gen,
+                    expected_gen: job.generation,
+                },
             };
-            if stale {
+            if cancel.is_cancelled() {
                 finish_in_flight(&queue, &job);
                 continue;
             }
-            match decoder(&job.path) {
+            match decoder(&job.path, Some(cancel)) {
                 Ok(decoded) => {
                     let arc = Arc::new(decoded);
                     if let Ok(mut lru) = cpu_lru.lock() {
@@ -698,7 +828,11 @@ fn decode_worker_loop(
                     }
                     (false, Ok(arc))
                 }
-                Err(e) => (false, Err(e)),
+                Err(DecodeSourceError::Cancelled) => {
+                    finish_in_flight(&queue, &job);
+                    continue;
+                }
+                Err(DecodeSourceError::Failed(e)) => (false, Err(e)),
             }
         };
 
