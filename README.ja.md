@@ -10,9 +10,21 @@
 
 👉 **[最新版をダウンロード（Windows / macOS）](https://github.com/jyuny1/rawpicker/releases/latest)** · [お使いのカメラは対応していますか？](#お使いのカメラは対応していますか) · [よく使うショートカット](#よく使うショートカット)
 
-> **3ステップで数千枚から残す写真だけを厳選**：`1.` 写真フォルダをウィンドウへドラッグ＆ドロップ → `2.` `Space`キーでピント位置を等倍（100%）で確認し、`P`で採用・`X`で除外 → `3.` `Move Picked`で採用したRAWだけを`_Picked_RAWs/`へまとめ、そのフォルダだけLightroomへ読み込み
-
 ![rawpicker ビュー画面](docs/images/detail-view.png)
+
+### 3ステップで数千枚から残す写真だけを厳選
+
+**1. 写真フォルダをウィンドウへドラッグ＆ドロップしてすぐ開く**
+
+![Welcome画面（RAWフォルダを開く・ドラッグ＆ドロップ）](docs/images/welcome.png)
+
+**2. `Space`キーでピント位置を等倍（100%）で確認し、`P`で採用・`X`で除外**
+
+![ピント位置の100%等倍確認とPick／Rejectマーク](docs/images/focus-zoom-100.png)
+
+**3. `Move Picked`で採用したRAWだけを`_Picked_RAWs/`へまとめ、そのフォルダだけLightroomへ読み込み**
+
+![採用RAWを_Picked_RAWs/へ整理](docs/images/move-picked.png)
 
 ---
 

@@ -10,9 +10,21 @@ Back from a dive trip with 300+ RAWs a day—or 3,300+ across a liveaboard? With
 
 **[Download Latest Release (Windows / macOS)](https://github.com/jyuny1/rawpicker/releases/latest)** · [Is My Camera Supported?](#is-my-camera-supported) · [Keyboard Shortcuts](#keyboard-shortcuts)
 
-> **From Thousands of RAWs to Keepers in 3 Steps**: `1.` Drop your dive folder into the window → `2.` Hit `Space` to snap to 100% on the focus point, then `P` to Pick or `X` to Reject → `3.` Click `Move Picked` to gather keepers into `_Picked_RAWs/` and import only that folder into Lightroom.
-
 ![rawpicker Detail View](docs/images/detail-view.png)
+
+### From Thousands of RAWs to Keepers in 3 Steps
+
+**1. Drop your dive folder into the window to browse immediately**
+
+![Welcome screen—open or drop a RAW folder](docs/images/welcome.png)
+
+**2. Hit `Space` to snap to 100% on the focus point, then press `P` to Pick or `X` to Reject**
+
+![100% focus-point pixel peep with Pick and Reject marks](docs/images/focus-zoom-100.png)
+
+**3. Click `Move Picked` to gather keepers into `_Picked_RAWs/` and import only that folder into Lightroom**
+
+![Move Picked RAWs into _Picked_RAWs/](docs/images/move-picked.png)
 
 ---
 

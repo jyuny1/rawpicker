@@ -10,9 +10,21 @@
 
 👉 **[立即下載最新版（Windows / macOS）](https://github.com/jyuny1/rawpicker/releases/latest)** · [我的相機支援嗎？](#我的相機支援嗎) · [常用快速鍵](#常用快速鍵)
 
-> **3 步驟把幾千張篩成精華**：`1.` 把相片資料夾直接拖進視窗開看 → `2.` 按 `Space` 秒跳對焦點 100% 確認有沒有糊，按 `P` 保留、`X` 淘汰 → `3.` 按一下 `Move Picked` 把挑好的照片集中到 `_Picked_RAWs/`，只把這一包匯入 Lightroom 修圖。
-
 ![rawpicker 檢視介面](docs/images/detail-view.png)
+
+### 3 步驟把幾千張篩成精華
+
+**1. 把相片資料夾直接拖進視窗開看**
+
+![開啟或拖放 RAW 資料夾（Welcome 畫面）](docs/images/welcome.png)
+
+**2. 按 `Space` 秒跳對焦點 100% 確認有沒有糊，按 `P` 保留、`X` 淘汰**
+
+![對焦點 100% 檢視與 Pick / Reject 標記](docs/images/focus-zoom-100.png)
+
+**3. 按一下 `Move Picked` 把挑好的照片集中到 `_Picked_RAWs/`，只把這一包匯入 Lightroom 修圖**
+
+![整理入選 RAW 至 _Picked_RAWs/](docs/images/move-picked.png)
 
 ---
 

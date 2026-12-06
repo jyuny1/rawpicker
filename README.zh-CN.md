@@ -10,9 +10,21 @@
 
 **[立即下载最新版（Windows / macOS）](https://github.com/jyuny1/rawpicker/releases/latest)** · [我的相机支持吗？](#我的相机支持吗) · [常用快捷键](#常用快捷键)
 
-> **3 步从几千张中筛出精选**：`1.` 把照片文件夹直接拖进窗口即可浏览 → `2.` 按 `Space` 秒切对焦点 100% 放大查清晰度，按 `P` 保留、`X` 淘汰 → `3.` 点击 `Move Picked` 将选中的照片集中到 `_Picked_RAWs/`，只需把这一个文件夹导入 Lightroom 修图。
-
 ![rawpicker 视图界面](docs/images/detail-view.png)
+
+### 3 步从几千张中筛出精选
+
+**1. 把照片文件夹直接拖进窗口即可浏览**
+
+![打开或拖放 RAW 文件夹（Welcome 欢迎页）](docs/images/welcome.png)
+
+**2. 按 `Space` 秒切对焦点 100% 放大查清晰度，按 `P` 保留、`X` 淘汰**
+
+![对焦点 100% 放大查清晰度与 Pick / Reject 标记](docs/images/focus-zoom-100.png)
+
+**3. 点击 `Move Picked` 将选中的照片集中到 `_Picked_RAWs/`，只需把这一个文件夹导入 Lightroom 修图**
+
+![整理入选 RAW 至 _Picked_RAWs/](docs/images/move-picked.png)
 
 ---
 
