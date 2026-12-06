@@ -26,9 +26,11 @@ use crate::dcp::DcpProfile;
 use crate::focus_gpu::{srgb_to_dst_matrix, DevelopColorMode, RawDevelopParams, ToneAdjustments};
 use crate::wb;
 
+pub mod export;
+
 const SHADER_SOURCE: &str = include_str!("shaders.wgsl");
-const MAX_MIP_LEVELS: usize = 5;
-const TONE_CURVE_LEN: usize = 1024;
+pub(crate) const MAX_MIP_LEVELS: usize = 5;
+pub(crate) const TONE_CURVE_LEN: usize = 1024;
 const ROI_MARGIN_PX: u32 = 64;
 const MIN_GPU_RAW_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
 const MIN_GPU_RAW_WORKGROUP_STORAGE_BYTES: u32 = 6400;
@@ -509,7 +511,7 @@ pub fn decide_slot_ring_action(
     }
 }
 
-fn compute_mip_sizes(half_w: u32, half_h: u32) -> Vec<(u32, u32)> {
+pub(crate) fn compute_mip_sizes(half_w: u32, half_h: u32) -> Vec<(u32, u32)> {
     let mut sizes = Vec::with_capacity(MAX_MIP_LEVELS);
     let mut w = half_w.max(1);
     let mut h = half_h.max(1);
@@ -522,7 +524,200 @@ fn compute_mip_sizes(half_w: u32, half_h: u32) -> Vec<(u32, u32)> {
     sizes
 }
 
-fn build_demosaic_uniform(
+pub(crate) struct ResolvedColorParams {
+    pub wb_r: f32,
+    pub wb_g: f32,
+    pub wb_b: f32,
+    pub exposure_scale: f32,
+    pub m0: [f32; 4],
+    pub m1: [f32; 4],
+    pub m2: [f32; 4],
+    pub p0: [f32; 4],
+    pub p1: [f32; 4],
+    pub p2: [f32; 4],
+    pub s2d0: [f32; 4],
+    pub s2d1: [f32; 4],
+    pub s2d2: [f32; 4],
+    pub use_cube_lut: u32,
+    pub cube_size: u32,
+    pub dst_is_srgb: u32,
+    pub oetf_mode: u32,
+    pub cube_shaper_inv_gamma: f32,
+    pub use_dcp: u32,
+    pub look_h_divs: u32,
+    pub look_s_divs: u32,
+    pub look_v_divs: u32,
+    pub look_encoding: u32,
+    pub has_tone_curve: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_color_params(
+    dev_params: &RawDevelopParams,
+    wb_temp_kelvin: Option<f32>,
+    exposure_ev: f32,
+    dst_color_space: ColorSpace,
+    color_mode: DevelopColorMode,
+    valid_cube: Option<(&CubeLut, u32)>,
+    valid_dcp: Option<(&DcpProfile, usize, bool)>,
+) -> ResolvedColorParams {
+    let effective_wb = wb::wb_coeffs_for_kelvin(
+        dev_params.wb_coeffs,
+        dev_params.xyz_to_cam,
+        wb_temp_kelvin,
+    );
+    let wb_g_norm = if effective_wb[1].is_finite() && effective_wb[1] > 0.0 {
+        effective_wb[1]
+    } else {
+        1.0
+    };
+    let wb_r = if effective_wb[0].is_finite() && effective_wb[0] > 0.0 {
+        effective_wb[0] / wb_g_norm
+    } else {
+        1.0
+    };
+    let wb_g = 1.0f32;
+    let wb_b = if effective_wb[2].is_finite() && effective_wb[2] > 0.0 {
+        effective_wb[2] / wb_g_norm
+    } else {
+        1.0
+    };
+
+    let base_ev = if exposure_ev.is_finite() {
+        exposure_ev
+    } else {
+        0.0
+    };
+    let oetf_mode = match dst_color_space {
+        ColorSpace::AdobeRgb => 1u32,
+        ColorSpace::Srgb | ColorSpace::DisplayP3 => 0u32,
+    };
+
+    let use_cube_opt = match color_mode {
+        DevelopColorMode::Auto | DevelopColorMode::CubeLut => valid_cube,
+        DevelopColorMode::Dcp | DevelopColorMode::Linear => None,
+    };
+    let dcp_opt = if use_cube_opt.is_none()
+        && matches!(color_mode, DevelopColorMode::Auto | DevelopColorMode::Dcp)
+    {
+        valid_dcp
+    } else {
+        None
+    };
+
+    if let Some((cube, c_size)) = use_cube_opt {
+        let ev = base_ev.clamp(-10.0, 10.0);
+        let exposure_scale = 2.0f32.powf(ev);
+        let s2d = srgb_to_dst_matrix(dst_color_space);
+        ResolvedColorParams {
+            wb_r,
+            wb_g,
+            wb_b,
+            exposure_scale,
+            m0: [1.0, 0.0, 0.0, 0.0],
+            m1: [0.0, 1.0, 0.0, 0.0],
+            m2: [0.0, 0.0, 1.0, 0.0],
+            p0: [1.0, 0.0, 0.0, 0.0],
+            p1: [0.0, 1.0, 0.0, 0.0],
+            p2: [0.0, 0.0, 1.0, 0.0],
+            s2d0: [s2d[0][0], s2d[0][1], s2d[0][2], 0.0],
+            s2d1: [s2d[1][0], s2d[1][1], s2d[1][2], 0.0],
+            s2d2: [s2d[2][0], s2d[2][1], s2d[2][2], 0.0],
+            use_cube_lut: 1u32,
+            cube_size: c_size,
+            dst_is_srgb: u32::from(dst_color_space == ColorSpace::Srgb),
+            oetf_mode,
+            cube_shaper_inv_gamma: 1.0 / cube.shaper_gamma,
+            use_dcp: 0u32,
+            look_h_divs: 0u32,
+            look_s_divs: 0u32,
+            look_v_divs: 0u32,
+            look_encoding: 0u32,
+            has_tone_curve: 0u32,
+        }
+    } else if let Some((dcp, look_cap, has_tc_buf)) = dcp_opt {
+        let resolved = dcp.compute_dcp_matrices(effective_wb, dst_color_space);
+        let offset_ev = if dcp.baseline_exposure_offset.is_finite() {
+            dcp.baseline_exposure_offset
+        } else {
+            0.0
+        };
+        let ev = (base_ev + offset_ev).clamp(-10.0, 10.0);
+        let exposure_scale = 2.0f32.powf(ev);
+
+        let has_look = !dcp.look_table_data.is_empty()
+            && dcp.look_table_dims[0] > 0
+            && dcp.look_table_dims[1] > 0
+            && dcp.look_table_dims[2] > 0
+            && dcp.look_table_data.len() <= look_cap;
+        let [look_h_divs, look_s_divs, look_v_divs] = if has_look {
+            dcp.look_table_dims
+        } else {
+            [0, 0, 0]
+        };
+        let cm = resolved.cam_to_prophoto;
+        let pm = resolved.prophoto_to_dst;
+        ResolvedColorParams {
+            wb_r,
+            wb_g,
+            wb_b,
+            exposure_scale,
+            m0: [cm[0][0], cm[0][1], cm[0][2], 0.0],
+            m1: [cm[1][0], cm[1][1], cm[1][2], 0.0],
+            m2: [cm[2][0], cm[2][1], cm[2][2], 0.0],
+            p0: [pm[0][0], pm[0][1], pm[0][2], 0.0],
+            p1: [pm[1][0], pm[1][1], pm[1][2], 0.0],
+            p2: [pm[2][0], pm[2][1], pm[2][2], 0.0],
+            s2d0: [1.0, 0.0, 0.0, 0.0],
+            s2d1: [0.0, 1.0, 0.0, 0.0],
+            s2d2: [0.0, 0.0, 1.0, 0.0],
+            use_cube_lut: 0u32,
+            cube_size: 0u32,
+            dst_is_srgb: 0u32,
+            oetf_mode,
+            cube_shaper_inv_gamma: 0.0f32,
+            use_dcp: 1u32,
+            look_h_divs,
+            look_s_divs,
+            look_v_divs,
+            look_encoding: dcp.look_table_encoding,
+            has_tone_curve: u32::from(has_tc_buf),
+        }
+    } else {
+        let ev = base_ev.clamp(-10.0, 10.0);
+        let exposure_scale = 2.0f32.powf(ev);
+        let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, dst_color_space);
+        ResolvedColorParams {
+            wb_r,
+            wb_g,
+            wb_b,
+            exposure_scale,
+            m0: [mat[0][0], mat[0][1], mat[0][2], 0.0],
+            m1: [mat[1][0], mat[1][1], mat[1][2], 0.0],
+            m2: [mat[2][0], mat[2][1], mat[2][2], 0.0],
+            p0: [1.0, 0.0, 0.0, 0.0],
+            p1: [0.0, 1.0, 0.0, 0.0],
+            p2: [0.0, 0.0, 1.0, 0.0],
+            s2d0: [1.0, 0.0, 0.0, 0.0],
+            s2d1: [0.0, 1.0, 0.0, 0.0],
+            s2d2: [0.0, 0.0, 1.0, 0.0],
+            use_cube_lut: 0u32,
+            cube_size: 0u32,
+            dst_is_srgb: 0u32,
+            oetf_mode,
+            cube_shaper_inv_gamma: 0.0f32,
+            use_dcp: 0u32,
+            look_h_divs: 0u32,
+            look_s_divs: 0u32,
+            look_v_divs: 0u32,
+            look_encoding: 0u32,
+            has_tone_curve: 0u32,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_demosaic_uniform(
     width: u32,
     height: u32,
     crop_x: u32,
@@ -1933,181 +2128,28 @@ impl egui_wgpu::CallbackTrait for GpuRawPaintCallback {
             }
         }
 
-        // Compute WB, Exposure, and Color Mode matrices (matching focus_gpu.rs)
-        let effective_wb = wb::wb_coeffs_for_kelvin(
-            dev_params.wb_coeffs,
-            dev_params.xyz_to_cam,
-            self.wb_temp_kelvin,
-        );
-        let wb_g_norm = if effective_wb[1].is_finite() && effective_wb[1] > 0.0 {
-            effective_wb[1]
-        } else {
-            1.0
-        };
-        let wb_r = if effective_wb[0].is_finite() && effective_wb[0] > 0.0 {
-            effective_wb[0] / wb_g_norm
-        } else {
-            1.0
-        };
-        let wb_g = 1.0f32;
-        let wb_b = if effective_wb[2].is_finite() && effective_wb[2] > 0.0 {
-            effective_wb[2] / wb_g_norm
-        } else {
-            1.0
-        };
-
-        let base_ev = if self.exposure_ev.is_finite() {
-            self.exposure_ev
-        } else {
-            0.0
-        };
-        let oetf_mode = match self.dst_color_space {
-            ColorSpace::AdobeRgb => 1u32,
-            ColorSpace::Srgb | ColorSpace::DisplayP3 => 0u32,
-        };
-
+        // Compute WB, Exposure, and Color Mode matrices (shared with GPU export)
         let valid_cube = self.cube_lut.as_ref().and_then(|arc| {
             g.cube_cache
                 .as_ref()
                 .filter(|c| Arc::ptr_eq(&c.source, arc) && c.size >= 2)
                 .map(|c| (arc.as_ref(), c.size))
         });
-
-        let use_cube_opt = match self.color_mode {
-            DevelopColorMode::Auto | DevelopColorMode::CubeLut => valid_cube,
-            DevelopColorMode::Dcp | DevelopColorMode::Linear => None,
-        };
-        let dcp_opt = if use_cube_opt.is_none()
-            && matches!(self.color_mode, DevelopColorMode::Auto | DevelopColorMode::Dcp)
-        {
-            self.dcp_profile.as_ref().and_then(|arc| {
-                g.dcp_cache
-                    .as_ref()
-                    .filter(|c| Arc::ptr_eq(&c.source, arc))
-                    .map(|c| (arc.as_ref(), c.look_cap_floats, c.has_tone_curve))
-            })
-        } else {
-            None
-        };
-
-        let (
-            exposure_scale,
-            m0,
-            m1,
-            m2,
-            use_dcp,
-            look_h_divs,
-            look_s_divs,
-            look_v_divs,
-            look_encoding,
-            has_tone_curve,
-            use_cube_lut,
-            cube_size,
-            dst_is_srgb,
-            cube_shaper_inv_gamma,
-            p0,
-            p1,
-            p2,
-            s2d0,
-            s2d1,
-            s2d2,
-        ) = if let Some((cube, c_size)) = use_cube_opt {
-            let ev = base_ev.clamp(-10.0, 10.0);
-            let exp_scale = 2.0f32.powf(ev);
-            let s2d = srgb_to_dst_matrix(self.dst_color_space);
-            (
-                exp_scale,
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                1u32,
-                c_size,
-                u32::from(self.dst_color_space == ColorSpace::Srgb),
-                1.0 / cube.shaper_gamma,
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [s2d[0][0], s2d[0][1], s2d[0][2], 0.0],
-                [s2d[1][0], s2d[1][1], s2d[1][2], 0.0],
-                [s2d[2][0], s2d[2][1], s2d[2][2], 0.0],
-            )
-        } else if let Some((dcp, look_cap, has_tc_buf)) = dcp_opt {
-            let resolved = dcp.compute_dcp_matrices(effective_wb, self.dst_color_space);
-            let offset_ev = if dcp.baseline_exposure_offset.is_finite() {
-                dcp.baseline_exposure_offset
-            } else {
-                0.0
-            };
-            let ev = (base_ev + offset_ev).clamp(-10.0, 10.0);
-            let exp_scale = 2.0f32.powf(ev);
-
-            let has_look = !dcp.look_table_data.is_empty()
-                && dcp.look_table_dims[0] > 0
-                && dcp.look_table_dims[1] > 0
-                && dcp.look_table_dims[2] > 0
-                && dcp.look_table_data.len() <= look_cap;
-            let [lh, ls, lv] = if has_look {
-                dcp.look_table_dims
-            } else {
-                [0, 0, 0]
-            };
-            let cm = resolved.cam_to_prophoto;
-            let pm = resolved.prophoto_to_dst;
-            (
-                exp_scale,
-                [cm[0][0], cm[0][1], cm[0][2], 0.0],
-                [cm[1][0], cm[1][1], cm[1][2], 0.0],
-                [cm[2][0], cm[2][1], cm[2][2], 0.0],
-                1u32,
-                lh,
-                ls,
-                lv,
-                dcp.look_table_encoding,
-                u32::from(has_tc_buf),
-                0u32,
-                0u32,
-                0u32,
-                0.0f32,
-                [pm[0][0], pm[0][1], pm[0][2], 0.0],
-                [pm[1][0], pm[1][1], pm[1][2], 0.0],
-                [pm[2][0], pm[2][1], pm[2][2], 0.0],
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            )
-        } else {
-            let ev = base_ev.clamp(-10.0, 10.0);
-            let exp_scale = 2.0f32.powf(ev);
-            let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, self.dst_color_space);
-            (
-                exp_scale,
-                [mat[0][0], mat[0][1], mat[0][2], 0.0],
-                [mat[1][0], mat[1][1], mat[1][2], 0.0],
-                [mat[2][0], mat[2][1], mat[2][2], 0.0],
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0u32,
-                0.0f32,
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            )
-        };
+        let valid_dcp = self.dcp_profile.as_ref().and_then(|arc| {
+            g.dcp_cache
+                .as_ref()
+                .filter(|c| Arc::ptr_eq(&c.source, arc))
+                .map(|c| (arc.as_ref(), c.look_cap_floats, c.has_tone_curve))
+        });
+        let color = resolve_color_params(
+            &dev_params,
+            self.wb_temp_kelvin,
+            self.exposure_ev,
+            self.dst_color_space,
+            self.color_mode,
+            valid_cube,
+            valid_dcp,
+        );
 
         let mip_level = choose_mip_level(self.zoom_phys, mip_sizes.len());
         let (mip_w, mip_h) = mip_sizes
@@ -2143,32 +2185,32 @@ impl egui_wgpu::CallbackTrait for GpuRawPaintCallback {
             _pad_dim0: 0,
             _pad_dim1: 0,
             zoom_phys: self.zoom_phys,
-            exposure_scale,
-            cube_shaper_inv_gamma,
+            exposure_scale: color.exposure_scale,
+            cube_shaper_inv_gamma: color.cube_shaper_inv_gamma,
             _pad_z: 0.0,
-            wb_r,
-            wb_g,
-            wb_b,
+            wb_r: color.wb_r,
+            wb_g: color.wb_g,
+            wb_b: color.wb_b,
             _pad_wb: 0.0,
-            m0,
-            m1,
-            m2,
-            p0,
-            p1,
-            p2,
-            s2d0,
-            s2d1,
-            s2d2,
-            use_cube_lut,
-            cube_size,
-            dst_is_srgb,
-            oetf_mode,
-            use_dcp,
-            look_h_divs,
-            look_s_divs,
-            look_v_divs,
-            look_encoding,
-            has_tone_curve,
+            m0: color.m0,
+            m1: color.m1,
+            m2: color.m2,
+            p0: color.p0,
+            p1: color.p1,
+            p2: color.p2,
+            s2d0: color.s2d0,
+            s2d1: color.s2d1,
+            s2d2: color.s2d2,
+            use_cube_lut: color.use_cube_lut,
+            cube_size: color.cube_size,
+            dst_is_srgb: color.dst_is_srgb,
+            oetf_mode: color.oetf_mode,
+            use_dcp: color.use_dcp,
+            look_h_divs: color.look_h_divs,
+            look_s_divs: color.look_s_divs,
+            look_v_divs: color.look_v_divs,
+            look_encoding: color.look_encoding,
+            has_tone_curve: color.has_tone_curve,
             show_clip: u32::from(self.show_clip),
             _pad_flags: 0,
             tone_contrast: tone.contrast,
@@ -2188,7 +2230,7 @@ impl egui_wgpu::CallbackTrait for GpuRawPaintCallback {
             .as_ref()
             .map(|r| &r.view)
             .unwrap_or(&gpu_raw.pipelines.dummy_roi_view);
-        let cube_view = if use_cube_lut != 0 {
+        let cube_view = if color.use_cube_lut != 0 {
             g.cube_cache
                 .as_ref()
                 .map(|c| &c.view)
@@ -2196,7 +2238,7 @@ impl egui_wgpu::CallbackTrait for GpuRawPaintCallback {
         } else {
             &gpu_raw.pipelines.dummy_cube_view
         };
-        let look_buf = if use_dcp != 0 {
+        let look_buf = if color.use_dcp != 0 {
             g.dcp_cache
                 .as_ref()
                 .and_then(|c| c.look_buf.as_ref())
@@ -2204,7 +2246,7 @@ impl egui_wgpu::CallbackTrait for GpuRawPaintCallback {
         } else {
             &gpu_raw.pipelines.dummy_look_buf
         };
-        let tc_buf = if use_dcp != 0 && has_tone_curve != 0 {
+        let tc_buf = if color.use_dcp != 0 && color.has_tone_curve != 0 {
             g.dcp_cache
                 .as_ref()
                 .and_then(|c| c.tone_curve_buf.as_ref())

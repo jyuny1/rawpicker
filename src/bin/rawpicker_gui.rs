@@ -27,12 +27,13 @@ use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::decode::{self, DecodeOutcome, DecodePool, DecodePriority};
 use rawpicker::export_jpg::{self, ExportJpgOptions, ResizeLongEdge};
 use rawpicker::focus::{self, FocusParams, Order, ReferenceStats};
-use rawpicker::focus_gpu::{DevelopColorMode, FocusGpuEngine, RawDevelopParams, ToneAdjustments};
+use rawpicker::focus_gpu::{DevelopColorMode, FocusGpuEngine, ToneAdjustments};
 use rawpicker::gdrive::{
     execute_backup_plan, import_client_secret_file, load_client_config, load_saved_account_status,
     run_installed_app_oauth, run_preflight, AccountStatus, BackupPlan, BackupPlanRequest,
     BackupRunSummary, BackupScope, GDriveClient, GDriveWorkerEvent,
 };
+use rawpicker::gpu_raw::export::{GpuExportEngine, GpuExportRequest};
 use rawpicker::gpu_raw::{GpuRawPaintCallback, GpuRawShared};
 use rawpicker::nef_writer::{self, NefExportReport};
 use rawpicker::optics::{self, Medium as OpticsMedium};
@@ -3405,6 +3406,7 @@ impl RawPickerApp {
         let wb_temp_by_path = self.raw_wb_temp_by_path.clone();
         let color_mode = self.effective_color_mode();
         let bl_fix_enabled = self.black_level_fix_enabled;
+        let dcp_choices = self.dcp_choice_by_model.clone();
 
         let (tx, rx) = mpsc::channel::<ExportJpgEvent>();
         self.jpg_export_dialog.rx = Some(rx);
@@ -3424,91 +3426,149 @@ impl RawPickerApp {
                 ctx_clone.request_repaint();
                 return;
             }
-            let mut gpu = match FocusGpuEngine::new() {
+            let mut gpu = match GpuExportEngine::new() {
                 Ok(e) => e,
                 Err(err) => {
                     let _ = tx.send(ExportJpgEvent::Finished {
                         exported: 0,
-                        errors: vec![format!("GPU init failed: {err}")],
+                        errors: vec![format!("GPU export init failed: {err}")],
                     }); // ignore if UI closed
                     ctx_clone.request_repaint();
                     return;
                 }
             };
+
+            struct ExportDecodedPayload {
+                decoded: decode::DecodedRawPixels,
+                exif: NikonExifSummary,
+                exif_app1: Option<Vec<u8>>,
+            }
+            struct ExportDecodedItem {
+                idx: usize,
+                src: PathBuf,
+                basename: String,
+                result: Result<ExportDecodedPayload, String>,
+            }
+
             let total = targets.len();
+            let include_exif = options.include_exif;
+            let (dec_tx, dec_rx) = mpsc::sync_channel::<ExportDecodedItem>(2);
+            let decode_handle = thread::spawn(move || {
+                for (idx, src) in targets.into_iter().enumerate() {
+                    let basename = file_basename(&src).unwrap_or_else(|| "photo".to_string());
+                    let result = (|| -> Result<ExportDecodedPayload, String> {
+                        let rawfile =
+                            open_raw_source(&src).map_err(|e| format!("read failed: {e}"))?;
+                        let exif =
+                            meta::parse_nikon_metadata(rawfile.buf()).unwrap_or_default();
+                        let mut exif_app1 = if include_exif {
+                            meta::extract_largest_jpeg(rawfile.buf())
+                                .and_then(|j| export_jpg::extract_exif_app1_from_jpeg(&j))
+                        } else {
+                            None
+                        };
+                        if exif.orientation != 1 {
+                            if let Some(ref mut app1) = exif_app1 {
+                                export_jpg::normalize_exif_app1_orientation(app1);
+                            }
+                        }
+                        let decoded =
+                            decode::decode_raw_pixels_from_source(&rawfile, bl_fix_enabled, None)
+                                .map_err(|e| format!("decode failed: {}", e.into_message()))?;
+                        Ok(ExportDecodedPayload {
+                            decoded,
+                            exif,
+                            exif_app1,
+                        })
+                    })();
+                    if dec_tx
+                        .send(ExportDecodedItem {
+                            idx,
+                            src,
+                            basename,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let mut cube_cache = CubeResolveCache::new();
+            let mut dcp_cache = DcpResolveCache::new();
             let mut exported = 0usize;
             let mut errors = Vec::new();
-            for (idx, src) in targets.into_iter().enumerate() {
-                let basename = file_basename(&src).unwrap_or_else(|| "photo".to_string());
+
+            for item in dec_rx {
                 let _ = tx.send(ExportJpgEvent::Progress {
-                    done: idx + 1,
+                    done: item.idx + 1,
                     total,
-                    current: basename.clone(),
+                    current: item.basename.clone(),
                 }); // ignore if UI closed
                 ctx_clone.request_repaint();
 
-                let rawfile = match open_raw_source(&src) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        errors.push(format!("{basename}: read failed: {e}"));
+                let payload = match item.result {
+                    Ok(p) => p,
+                    Err(err_msg) => {
+                        errors.push(format!("{}: {err_msg}", item.basename));
                         continue;
                     }
                 };
-                let exif_app1 = if options.include_exif {
-                    meta::extract_largest_jpeg(rawfile.buf())
-                        .and_then(|j| export_jpg::extract_exif_app1_from_jpeg(&j))
-                } else {
-                    None
-                };
-                let decoded = match decode_raw_from_source(&rawfile, bl_fix_enabled) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        errors.push(format!("{basename}: decode failed: {e}"));
-                        continue;
-                    }
-                };
-                if let Err(e) = gpu.upload_raw_for_develop(
-                    &decoded.data,
-                    decoded.width,
-                    decoded.height,
-                    decoded.dev_params,
-                ) {
-                    errors.push(format!("{basename}: GPU upload failed: {e}"));
-                    continue;
-                }
+
+                let cube_lut = cube_cache.resolve_for_exif(&payload.exif);
+                let manual_dcp = selected_dcp_for_exif(&payload.exif, &dcp_choices);
+                let resolved_dcp =
+                    dcp_cache.resolve_for_exif(&payload.exif, manual_dcp.as_deref());
+                let bl_thresholds =
+                    effective_bl_thresholds_from_opt(payload.decoded.bl_fix.as_ref(), bl_fix_enabled);
                 let wb_temp_kelvin = if options.apply_tone {
-                    wb_temp_by_path.get(&src).copied()
+                    wb_temp_by_path.get(&item.src).copied()
                 } else {
                     None
                 };
-                let dev_out = match gpu.develop_resident_raw_with_tone(
+
+                let gpu_out = match gpu.export_photo(&GpuExportRequest {
+                    raw_pixels: &payload.decoded.pixels,
+                    width: payload.decoded.width,
+                    height: payload.decoded.height,
+                    orientation: payload.exif.orientation,
+                    dev_params: payload.decoded.dev_params,
+                    bl_thresholds,
                     exposure_ev,
                     tone,
                     wb_temp_kelvin,
-                    options.color_space,
-                    false,
+                    dst_color_space: options.color_space,
                     color_mode,
-                ) {
+                    cube_lut,
+                    dcp_profile: resolved_dcp.profile,
+                    long_edge: options.long_edge,
+                    sharpen_for_screen: options.sharpen_for_screen,
+                }) {
                     Ok(o) => o,
                     Err(e) => {
-                        errors.push(format!("{basename}: GPU develop failed: {e}"));
+                        errors.push(format!("{}: GPU export failed: {e}", item.basename));
                         continue;
                     }
                 };
-                let jpg_bytes = match export_jpg::encode_rgba_to_jpeg(
-                    &dev_out.rgba,
-                    dev_out.width,
-                    dev_out.height,
-                    &options,
-                    exif_app1.as_deref(),
+
+                let jpg_bytes = match export_jpg::encode_pregraded_rgba_to_jpeg(
+                    &gpu_out.rgba,
+                    gpu_out.width,
+                    gpu_out.height,
+                    options.quality,
+                    options.include_exif,
+                    payload.exif_app1.as_deref(),
                 ) {
                     Ok(b) => b,
                     Err(e) => {
-                        errors.push(format!("{basename}: JPEG encode failed: {e}"));
+                        errors.push(format!("{}: JPEG encode failed: {e}", item.basename));
                         continue;
                     }
                 };
-                let stem = src
+
+                let stem = item
+                    .src
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .filter(|s| !s.is_empty())
@@ -3516,9 +3576,12 @@ impl RawPickerApp {
                 let out_path = out_dir.join(format!("{stem}.jpg"));
                 match export_jpg::write_exported_jpeg(&out_path, &jpg_bytes) {
                     Ok(()) => exported += 1,
-                    Err(e) => errors.push(format!("{basename}: write failed: {e}")),
+                    Err(e) => errors.push(format!("{}: write failed: {e}", item.basename)),
                 }
             }
+
+            let _ = decode_handle.join();
+            drop(gpu);
             let _ = tx.send(ExportJpgEvent::Finished { exported, errors }); // ignore if UI closed
             ctx_clone.request_repaint();
         });
@@ -11005,47 +11068,6 @@ fn apply_bl_thresholds_in_place(
                 }
             }
         });
-}
-
-struct DecodedRawForAnalysis {
-    data: Vec<u16>,
-    width: usize,
-    height: usize,
-    dev_params: RawDevelopParams,
-}
-
-fn decode_raw_from_source(
-    rawfile: &RawSource,
-    black_level_fix_enabled: bool,
-) -> Result<DecodedRawForAnalysis, String> {
-    let mut decoded =
-        decode::decode_raw_pixels_from_source(rawfile, black_level_fix_enabled, None)
-            .map_err(decode::DecodeSourceError::into_message)?;
-
-    if black_level_fix_enabled {
-        if let Some(ref bl) = decoded.bl_fix {
-            if bl.applied {
-                apply_bl_thresholds_in_place(
-                    &mut decoded.pixels,
-                    decoded.width,
-                    decoded.height,
-                    [
-                        bl.thresholds[0] as u32,
-                        bl.thresholds[1] as u32,
-                        bl.thresholds[2] as u32,
-                        bl.thresholds[3] as u32,
-                    ],
-                );
-            }
-        }
-    }
-
-    Ok(DecodedRawForAnalysis {
-        data: decoded.pixels,
-        width: decoded.width,
-        height: decoded.height,
-        dev_params: decoded.dev_params,
-    })
 }
 
 fn build_focus_af_box(
