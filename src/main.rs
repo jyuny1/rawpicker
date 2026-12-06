@@ -20,6 +20,9 @@ use zune_jpeg::zune_core::colorspace::ColorSpace as JpegColorSpace;
 use zune_jpeg::JpegDecoder;
 
 use rawpicker::black_level_fix::{self, BlackLevelFixResult};
+use rawpicker::cache_policy::{
+    self, CacheBudgetPolicy, PrefetchTarget, DEFAULT_TYPICAL_GPU_SLOT_BYTES,
+};
 use rawpicker::color::{self, ColorSpace};
 use rawpicker::cube_lut::{self, CubeLut};
 use rawpicker::dcp::{self, DcpProfile};
@@ -53,7 +56,6 @@ use rawpicker::triage::{load_folder_triage, save_folder_triage, FolderTriageStat
 use rawpicker::viewer;
 use rawpicker::wb;
 
-const CACHE_CAPACITY: usize = 8;
 const SIDE_PANEL_WIDTH: f32 = ui::theme::INSPECTOR_WIDTH;
 const BOTTOM_PANEL_HEIGHT: f32 = ui::theme::FILMSTRIP_HEIGHT;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
@@ -145,7 +147,9 @@ enum WorkerCmd {
         job_id: u64,
         path: PathBuf,
         black_level_fix_enabled: bool,
+        exif: Option<NikonExifSummary>,
     },
+    ReleaseFocusScratch,
     LoadEmbeddedJpeg {
         job_id: u64,
         path: PathBuf,
@@ -989,6 +993,7 @@ struct RawPickerApp {
     prefetch_job_id: u64,
     prefetch_failed: HashSet<PathBuf>,
     gpu_raw: Option<Arc<GpuRawShared>>,
+    cache_policy: CacheBudgetPolicy,
     decode_pool: Arc<DecodePool>,
     decode_meta: Arc<Mutex<HashMap<u64, DecodeJobMeta>>>,
     next_decode_tag: u64,
@@ -1206,31 +1211,38 @@ impl RawPickerApp {
             .filter(|&v| v > 0)
             .unwrap_or(8192);
 
-        let (gpu_raw, shared_adapter, device_type) = if let Some(rs) = cc.wgpu_render_state.as_ref()
-        {
-            let dt = rs.adapter.get_info().device_type;
-            match GpuRawShared::new(
+        let system_ram_bytes = cache_policy::detect_total_system_ram_bytes();
+        let adapter_device_type = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|rs| rs.adapter.get_info().device_type)
+            .unwrap_or(eframe::wgpu::DeviceType::Other);
+        let cache_policy = CacheBudgetPolicy::for_adapter(adapter_device_type, system_ram_bytes);
+
+        let (gpu_raw, shared_adapter) = if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            match GpuRawShared::new_with_policy(
                 rs.device.clone(),
                 rs.queue.clone(),
                 &rs.adapter,
                 rs.target_format,
+                cache_policy,
             ) {
                 Ok(shared) => {
                     rs.renderer
                         .write()
                         .callback_resources
                         .insert(Arc::clone(&shared));
-                    (Some(shared), Some(rs.adapter.clone()), dt)
+                    (Some(shared), Some(rs.adapter.clone()))
                 }
                 Err(err) => {
                     eprintln!(
                         "GPU RAW pipeline unavailable on this adapter ({err}); falling back to Embedded JPEG."
                     );
-                    (None, None, dt)
+                    (None, None)
                 }
             }
         } else {
-            (None, None, eframe::wgpu::DeviceType::Other)
+            (None, None)
         };
         let initial_display_source = if gpu_raw.is_some() {
             DisplaySource::GpuRaw
@@ -1242,9 +1254,13 @@ impl RawPickerApp {
         let (req_tx, req_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
 
-        let cpu_lru_cap = decode::default_cpu_lru_capacity(device_type);
         let (decode_out_tx, decode_out_rx) = mpsc::channel::<DecodeOutcome>();
-        let decode_pool = Arc::new(DecodePool::new(cpu_lru_cap, decode_out_tx, Arc::new(|| {})));
+        let decode_pool = Arc::new(DecodePool::new_with_budget(
+            cache_policy.cpu_max_entries,
+            cache_policy.cpu_max_bytes,
+            decode_out_tx,
+            Arc::new(|| {}),
+        ));
         let decode_meta: Arc<Mutex<HashMap<u64, DecodeJobMeta>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -1256,6 +1272,7 @@ impl RawPickerApp {
             let up_evt_tx = evt_tx.clone();
             let up_latest_job = Arc::clone(&latest_job_id);
             let up_ctx = cc.egui_ctx.clone();
+            let dedup_cpu_on_gpu_upload = cache_policy.dedup_cpu_on_gpu_upload;
             thread::Builder::new()
                 .name("rawpicker-gpu-upload".to_string())
                 .spawn(move || {
@@ -1268,6 +1285,7 @@ impl RawPickerApp {
                         up_latest_job,
                         up_ctx,
                         max_texture_side,
+                        dedup_cpu_on_gpu_upload,
                     );
                 })
                 .expect("failed to spawn gpu upload thread");
@@ -1315,7 +1333,7 @@ impl RawPickerApp {
             scroll_filmstrip_to_selected: false,
             scroll_grid_to_selected: false,
             grid_cols: 1,
-            cache: VecDeque::with_capacity(CACHE_CAPACITY),
+            cache: VecDeque::with_capacity(cache_policy.ui_cache_capacity()),
             active_job_id: 0,
             latest_job_id,
             in_flight_path: None,
@@ -1327,6 +1345,7 @@ impl RawPickerApp {
             prefetch_job_id: 0,
             prefetch_failed: HashSet::new(),
             gpu_raw,
+            cache_policy,
             decode_pool,
             decode_meta,
             next_decode_tag: 1,
@@ -1449,6 +1468,7 @@ impl RawPickerApp {
                 if let Some(ref gpu_raw) = self.gpu_raw {
                     gpu_raw.clear_slots();
                 }
+                let _ = self.req_tx.send(WorkerCmd::ReleaseFocusScratch);
                 if let Ok(mut dm) = self.decode_meta.lock() {
                     dm.clear();
                 }
@@ -1797,25 +1817,14 @@ impl RawPickerApp {
     }
 
     fn evict_farthest_if_full(&mut self) {
-        while self.cache.len() >= CACHE_CAPACITY {
-            let sel = self.selected_idx;
-            let victim_pos = self
-                .cache
-                .iter()
-                .enumerate()
-                .max_by_key(|(cache_pos, entry)| {
-                    let file_idx = self.files.iter().position(|p| p == &entry.path);
-                    match (file_idx, sel) {
-                        (None, _) => (true, true, usize::MAX, *cache_pos),
-                        (Some(e_idx), Some(s_idx)) => {
-                            let diff = e_idx as isize - s_idx as isize;
-                            let is_protected = (-1..=2).contains(&diff);
-                            (false, !is_protected, diff.unsigned_abs(), *cache_pos)
-                        }
-                        (Some(_), None) => (false, true, 0, *cache_pos),
-                    }
-                })
-                .map(|(pos, _)| pos);
+        let ui_cap = self.cache_policy.ui_cache_capacity();
+        while self.cache.len() >= ui_cap {
+            let cached_paths: Vec<&Path> = self.cache.iter().map(|e| e.path.as_path()).collect();
+            let gpu_raw = self.gpu_raw.as_ref();
+            let victim_pos =
+                pick_ui_cache_victim(&cached_paths, &self.files, self.selected_idx, |p| {
+                    gpu_raw.is_some_and(|g| g.has_slot(p))
+                });
             if let Some(pos) = victim_pos {
                 self.cache.remove(pos);
             } else {
@@ -2306,13 +2315,15 @@ impl RawPickerApp {
         let Some(path) = self.files.get(idx).cloned() else {
             return;
         };
-        if let Some(photo) = self.cache.iter().find(|c| c.path == path) {
+        let cached_photo = self.cache.iter().find(|c| c.path == path);
+        if let Some(photo) = cached_photo {
             if photo.analysis.as_ref().is_some_and(|a| {
                 a.focus_computed && a.black_level_fix_enabled == self.black_level_fix_enabled
             }) {
                 return;
             }
         }
+        let exif = cached_photo.map(|p| p.exif.clone());
         let req_key = (
             self.active_job_id,
             path.clone(),
@@ -2326,6 +2337,7 @@ impl RawPickerApp {
             job_id: self.active_job_id,
             path,
             black_level_fix_enabled: self.black_level_fix_enabled,
+            exif,
         });
     }
 
@@ -2966,16 +2978,22 @@ impl RawPickerApp {
         {
             return;
         }
-        let Some(ref gpu_raw) = self.gpu_raw else {
-            return;
-        };
-        let gpu_max_slots = gpu_raw.max_slots();
         let Some(sel) = self.selected_idx else {
             return;
         };
         if sel >= self.files.len() {
             return;
         }
+        let effective_gpu_slots = {
+            let Some(ref gpu_raw) = self.gpu_raw else {
+                return;
+            };
+            let current_path = &self.files[sel];
+            let estimated_slot_bytes = gpu_raw
+                .slot_bytes_for_path(current_path)
+                .unwrap_or(DEFAULT_TYPICAL_GPU_SLOT_BYTES);
+            gpu_raw.effective_slot_capacity(estimated_slot_bytes)
+        };
         let visible = self.visible_indices();
         let Some(pos) = visible.iter().position(|&i| i == sel) else {
             return;
@@ -3010,13 +3028,20 @@ impl RawPickerApp {
             return;
         }
 
-        let candidate_positions =
-            decode::prefetch_candidates(pos, visible.len(), self.last_nav_dir);
-        let gpu_neighbor_budget = gpu_max_slots.saturating_sub(1);
+        let plan = cache_policy::prefetch_plan(
+            pos,
+            visible.len(),
+            self.last_nav_dir,
+            effective_gpu_slots,
+        );
         let prefetch_gen = self.decode_pool.prefetch_gen();
         let job_id = self.prefetch_job_id;
 
-        for (rank, vis_pos) in candidate_positions.into_iter().enumerate() {
+        for PrefetchTarget {
+            index: vis_pos,
+            want_gpu,
+        } in plan
+        {
             if self.prefetch_in_flight.len() >= max_in_flight {
                 break;
             }
@@ -3032,7 +3057,6 @@ impl RawPickerApp {
                 continue;
             }
 
-            let want_gpu = rank < gpu_neighbor_budget;
             let already_gpu = self
                 .gpu_raw
                 .as_ref()
@@ -12424,30 +12448,65 @@ fn send_embedded_jpeg_fallback(
     true
 }
 
-fn cmd_job_id(cmd: &WorkerCmd) -> u64 {
+fn pick_ui_cache_victim<F>(
+    cached_paths: &[&Path],
+    files: &[PathBuf],
+    selected_idx: Option<usize>,
+    is_in_gpu: F,
+) -> Option<usize>
+where
+    F: Fn(&Path) -> bool,
+{
+    cached_paths
+        .iter()
+        .enumerate()
+        .max_by_key(|(cache_pos, entry_path)| {
+            let in_gpu = is_in_gpu(entry_path);
+            let file_idx = files.iter().position(|p| p.as_path() == **entry_path);
+            match (file_idx, selected_idx) {
+                (None, _) => (!in_gpu, true, usize::MAX, *cache_pos),
+                (Some(e_idx), Some(s_idx)) => {
+                    let diff = e_idx as isize - s_idx as isize;
+                    let is_protected = (-1..=2).contains(&diff);
+                    (!in_gpu, !is_protected, diff.unsigned_abs(), *cache_pos)
+                }
+                (Some(_), None) => (!in_gpu, true, 0, *cache_pos),
+            }
+        })
+        .map(|(pos, _)| pos)
+}
+
+fn cmd_job_id(cmd: &WorkerCmd) -> Option<u64> {
     match cmd {
         WorkerCmd::ComputeFocusHeatmap { job_id, .. }
         | WorkerCmd::LoadEmbeddedJpeg { job_id, .. }
         | WorkerCmd::RequestPyramidLevels { job_id, .. }
-        | WorkerCmd::BuildExactScale { job_id, .. } => *job_id,
+        | WorkerCmd::BuildExactScale { job_id, .. } => Some(*job_id),
+        WorkerCmd::ReleaseFocusScratch => None,
     }
 }
 
 fn enqueue_worker_cmd(pending: &mut VecDeque<WorkerCmd>, newer: WorkerCmd) {
     match newer {
+        WorkerCmd::ReleaseFocusScratch => {
+            pending.clear();
+            pending.push_back(newer);
+        }
         WorkerCmd::ComputeFocusHeatmap { .. } => {
             pending.retain(|c| !matches!(c, WorkerCmd::ComputeFocusHeatmap { .. }));
             pending.push_back(newer);
         }
         WorkerCmd::LoadEmbeddedJpeg { job_id: new_id, .. } => {
-            pending.retain(
-                |c| matches!(c, WorkerCmd::ComputeFocusHeatmap { job_id, .. } if *job_id == new_id),
-            );
+            pending.retain(|c| {
+                matches!(c, WorkerCmd::ReleaseFocusScratch)
+                    || matches!(c, WorkerCmd::ComputeFocusHeatmap { job_id, .. } if *job_id == new_id)
+            });
             pending.push_back(newer);
         }
         WorkerCmd::BuildExactScale { job_id: new_id, .. } => {
             pending.retain(|c| {
-                cmd_job_id(c) == new_id && !matches!(c, WorkerCmd::BuildExactScale { .. })
+                (matches!(c, WorkerCmd::ReleaseFocusScratch) || cmd_job_id(c) == Some(new_id))
+                    && !matches!(c, WorkerCmd::BuildExactScale { .. })
             });
             pending.push_back(newer);
         }
@@ -12457,7 +12516,9 @@ fn enqueue_worker_cmd(pending: &mut VecDeque<WorkerCmd>, newer: WorkerCmd) {
             display_source: new_src,
             min_level: new_min,
         } => {
-            pending.retain(|c| cmd_job_id(c) == new_id);
+            pending.retain(|c| {
+                matches!(c, WorkerCmd::ReleaseFocusScratch) || cmd_job_id(c) == Some(new_id)
+            });
             let mut merged = false;
             for c in pending.iter_mut() {
                 if let WorkerCmd::RequestPyramidLevels {
@@ -12529,6 +12590,17 @@ fn focus_results_from_analysis(
     (af.aggregate.ln_r, af.af_clipped_warn, af.low_snr, cells)
 }
 
+fn pop_next_decode_outcome(pending: &mut VecDeque<DecodeOutcome>) -> Option<DecodeOutcome> {
+    if let Some(high_idx) = pending
+        .iter()
+        .position(|o| o.priority == DecodePriority::High)
+    {
+        pending.remove(high_idx)
+    } else {
+        pending.pop_front()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gpu_upload_loop(
     decode_out_rx: mpsc::Receiver<DecodeOutcome>,
@@ -12539,11 +12611,26 @@ fn gpu_upload_loop(
     latest_job_id: Arc<AtomicU64>,
     egui_ctx: egui::Context,
     max_texture_side: usize,
+    dedup_cpu_on_gpu_upload: bool,
 ) {
     let mut cube_cache = CubeResolveCache::new();
     let mut dcp_cache = DcpResolveCache::new();
+    let mut pending: VecDeque<DecodeOutcome> = VecDeque::new();
 
-    while let Ok(outcome) = decode_out_rx.recv() {
+    loop {
+        if pending.is_empty() {
+            match decode_out_rx.recv() {
+                Ok(first) => pending.push_back(first),
+                Err(_) => break,
+            }
+        }
+        while let Ok(more) = decode_out_rx.try_recv() {
+            pending.push_back(more);
+        }
+        let Some(outcome) = pop_next_decode_outcome(&mut pending) else {
+            continue;
+        };
+
         let meta = decode_meta
             .lock()
             .ok()
@@ -12591,6 +12678,9 @@ fn gpu_upload_loop(
                             meta.pin,
                         ) {
                             Ok(up) => {
+                                if dedup_cpu_on_gpu_upload && !up.skipped_pinned {
+                                    decode_pool.remove_cached_cpu(&outcome.path);
+                                }
                                 if latest_job_id.load(Ordering::Relaxed) != meta.job_id {
                                     continue;
                                 }
@@ -12737,6 +12827,9 @@ fn gpu_upload_loop(
                             false,
                         ) {
                             Ok(up) if !up.skipped_pinned => {
+                                if dedup_cpu_on_gpu_upload {
+                                    decode_pool.remove_cached_cpu(&outcome.path);
+                                }
                                 let active_cube = cube_cache.resolve_for_exif(&decoded.exif);
                                 let cube_lut_name = cube_display_name(active_cube.as_deref());
                                 let manual_dcp =
@@ -12846,6 +12939,7 @@ fn worker_loop(
                     job_id,
                     path,
                     black_level_fix_enabled,
+                    exif: passed_exif,
                 } => {
                     if latest_job_id.load(Ordering::Relaxed) != job_id {
                         continue;
@@ -12889,6 +12983,8 @@ fn worker_loop(
                     {
                         let exif_res = if let Some(ref dec) = cached_cpu {
                             Ok(dec.exif.clone())
+                        } else if let Some(exif) = passed_exif {
+                            Ok(exif)
                         } else {
                             open_raw_source(&path)
                                 .and_then(|rf| meta::parse_nikon_metadata(rf.buf()))
@@ -12903,10 +12999,13 @@ fn worker_loop(
                                 ));
                                 let focus_af_box = build_focus_af_box(&exif, crop_rect);
                                 let bl_thresholds = if black_level_fix_enabled {
-                                    cached_cpu
-                                        .as_ref()
-                                        .map(|d| d.effective_bl_thresholds(true))
-                                        .unwrap_or(slot.bl_thresholds_applied)
+                                    if let Some(ref bl) = slot.bl_fix_result {
+                                        effective_bl_thresholds_from_opt(Some(bl), true)
+                                    } else if let Some(ref dec) = cached_cpu {
+                                        dec.effective_bl_thresholds(true)
+                                    } else {
+                                        slot.bl_thresholds_applied
+                                    }
                                 } else {
                                     [0; 4]
                                 };
@@ -13186,6 +13285,11 @@ fn worker_loop(
                                 egui_ctx.request_repaint();
                             }
                         }
+                    }
+                }
+                WorkerCmd::ReleaseFocusScratch => {
+                    if let Some(ref mut engine) = focus_engine {
+                        engine.release_focus_scratch();
                     }
                 }
             }
@@ -14510,5 +14614,66 @@ mod tests {
             modal.error_message.as_deref(),
             Some("DCP worker stopped unexpectedly.")
         );
+    }
+
+    #[test]
+    fn pop_next_decode_outcome_preempts_queued_low_items() {
+        let make_outcome = |name: &str, priority: DecodePriority, tag: u64| DecodeOutcome {
+            path: PathBuf::from(name),
+            priority,
+            generation: 1,
+            tag,
+            from_cpu_lru: false,
+            result: Err("stub".to_string()),
+        };
+
+        let mut pending = VecDeque::new();
+        pending.push_back(make_outcome("low1.nef", DecodePriority::Low, 1));
+        pending.push_back(make_outcome("low2.nef", DecodePriority::Low, 2));
+        pending.push_back(make_outcome("high1.nef", DecodePriority::High, 3));
+        pending.push_back(make_outcome("low3.nef", DecodePriority::Low, 4));
+        pending.push_back(make_outcome("high2.nef", DecodePriority::High, 5));
+
+        let first = pop_next_decode_outcome(&mut pending).unwrap();
+        assert_eq!(first.tag, 3);
+        assert_eq!(first.priority, DecodePriority::High);
+
+        let second = pop_next_decode_outcome(&mut pending).unwrap();
+        assert_eq!(second.tag, 5);
+        assert_eq!(second.priority, DecodePriority::High);
+
+        let third = pop_next_decode_outcome(&mut pending).unwrap();
+        assert_eq!(third.tag, 1);
+        assert_eq!(third.priority, DecodePriority::Low);
+
+        let fourth = pop_next_decode_outcome(&mut pending).unwrap();
+        assert_eq!(fourth.tag, 2);
+
+        let fifth = pop_next_decode_outcome(&mut pending).unwrap();
+        assert_eq!(fifth.tag, 4);
+
+        assert!(pop_next_decode_outcome(&mut pending).is_none());
+    }
+
+    #[test]
+    fn pick_ui_cache_victim_protects_gpu_resident_slots() {
+        let files: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("img_{i}.nef")))
+            .collect();
+        let selected_idx = Some(5);
+
+        // Even though index 0 is much farther from selected (5) than index 4 (which is in [-1..=2]),
+        // index 0 is GPU-resident and must be protected ahead of non-GPU index 4.
+        let cached = vec![files[0].as_path(), files[4].as_path(), files[9].as_path()];
+        let victim = pick_ui_cache_victim(&cached, &files, selected_idx, |p| {
+            p == files[0].as_path() || p == files[9].as_path()
+        });
+        assert_eq!(victim, Some(1));
+
+        // When no GPU-resident distinction separates non-GPU entries, evict the farthest unprotected one.
+        let victim_non_gpu = pick_ui_cache_victim(&cached, &files, selected_idx, |p| {
+            p == files[0].as_path()
+        });
+        assert_eq!(victim_non_gpu, Some(2));
     }
 }

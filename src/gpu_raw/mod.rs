@@ -20,6 +20,7 @@ use eframe::egui;
 use eframe::egui_wgpu;
 
 use crate::black_level_fix::BlackLevelFixResult;
+use crate::cache_policy::{detect_total_system_ram_bytes, CacheBudgetPolicy};
 use crate::color::{cam_to_dst_rgb_matrix, ColorSpace};
 use crate::cube_lut::CubeLut;
 use crate::dcp::DcpProfile;
@@ -509,6 +510,108 @@ pub fn decide_slot_ring_action(
     } else {
         SlotRingAction::SkipPinned
     }
+}
+
+/// Byte-budgeted slot ring insertion/multi-eviction plan (pure function for unit testing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotRingPlan {
+    /// Replace existing slot at `replace_idx`, plus any additional unpinned slots to trim.
+    Replace {
+        replace_idx: usize,
+        extra_evict_indices: Vec<usize>,
+    },
+    /// Evict listed unpinned victim indices (oldest first) and append the incoming slot.
+    Insert { evict_indices: Vec<usize> },
+    /// Skip insertion because pinned slot(s) prevent fitting an incoming non-pinned slot.
+    SkipPinned,
+}
+
+pub fn decide_slot_ring_evictions(
+    slots: &[(&Path, u64, u64)],
+    policy: &CacheBudgetPolicy,
+    target_path: &Path,
+    incoming_bytes: u64,
+    pinned_path: Option<&Path>,
+    pin_incoming: bool,
+) -> SlotRingPlan {
+    let max_slots = policy.gpu_max_slots.max(1);
+    let min_slots = policy.gpu_min_slots.min(max_slots).max(1);
+
+    if let Some(replace_idx) = slots.iter().position(|(p, _, _)| *p == target_path) {
+        let mut remaining_slots = slots.len();
+        let old_bytes = slots[replace_idx].2;
+        let mut remaining_bytes = slots
+            .iter()
+            .map(|(_, _, b)| *b)
+            .sum::<u64>()
+            .saturating_sub(old_bytes)
+            .saturating_add(incoming_bytes);
+        let mut extra_evict_indices = Vec::new();
+        while remaining_slots > max_slots
+            || (remaining_bytes > policy.gpu_max_bytes && remaining_slots > min_slots)
+        {
+            let victim = slots
+                .iter()
+                .enumerate()
+                .filter(|(idx, (p, _, _))| {
+                    *idx != replace_idx
+                        && pinned_path != Some(*p)
+                        && !extra_evict_indices.contains(idx)
+                })
+                .min_by_key(|(_, (_, seq, _))| *seq)
+                .map(|(i, _)| i);
+            let Some(v_idx) = victim else {
+                break;
+            };
+            extra_evict_indices.push(v_idx);
+            remaining_slots = remaining_slots.saturating_sub(1);
+            remaining_bytes = remaining_bytes.saturating_sub(slots[v_idx].2);
+        }
+        return SlotRingPlan::Replace {
+            replace_idx,
+            extra_evict_indices,
+        };
+    }
+
+    let mut remaining_slots = slots.len();
+    let mut remaining_bytes: u64 = slots.iter().map(|(_, _, b)| *b).sum();
+    let mut evict_indices = Vec::new();
+
+    while (remaining_slots + 1) > max_slots
+        || (remaining_bytes.saturating_add(incoming_bytes) > policy.gpu_max_bytes
+            && (remaining_slots + 1) > min_slots)
+    {
+        let victim = slots
+            .iter()
+            .enumerate()
+            .filter(|(idx, (p, _, _))| pinned_path != Some(*p) && !evict_indices.contains(idx))
+            .min_by_key(|(_, (_, seq, _))| *seq)
+            .map(|(i, _)| i);
+        let Some(v_idx) = victim else {
+            break;
+        };
+        evict_indices.push(v_idx);
+        remaining_slots = remaining_slots.saturating_sub(1);
+        remaining_bytes = remaining_bytes.saturating_sub(slots[v_idx].2);
+    }
+
+    if (remaining_slots + 1) > max_slots {
+        if pin_incoming {
+            if let Some(oldest) = slots
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !evict_indices.contains(idx))
+                .min_by_key(|(_, (_, seq, _))| *seq)
+                .map(|(i, _)| i)
+            {
+                evict_indices.push(oldest);
+            }
+            return SlotRingPlan::Insert { evict_indices };
+        }
+        return SlotRingPlan::SkipPinned;
+    }
+
+    SlotRingPlan::Insert { evict_indices }
 }
 
 pub(crate) fn compute_mip_sizes(half_w: u32, half_h: u32) -> Vec<(u32, u32)> {
@@ -1320,6 +1423,7 @@ pub struct GpuRawSlot {
     pub dev_params: RawDevelopParams,
     pub bl_fix_result: Option<BlackLevelFixResult>,
     pub bl_thresholds_applied: [u32; 4],
+    pub gpu_bytes: u64,
     pub raw_buf: Arc<wgpu::Buffer>,
     pub linear_mip_tex: wgpu::Texture,
     pub linear_mip_full_view: wgpu::TextureView,
@@ -1335,6 +1439,7 @@ pub struct SlotRawRef {
     pub width: u32,
     pub height: u32,
     pub dev_params: RawDevelopParams,
+    pub bl_fix_result: Option<BlackLevelFixResult>,
     pub bl_thresholds_applied: [u32; 4],
 }
 
@@ -1346,6 +1451,7 @@ pub struct UploadSlotOutcome {
     pub out_w: u32,
     pub out_h: u32,
     pub evicted_path: Option<PathBuf>,
+    pub evicted_paths: Vec<PathBuf>,
     pub skipped_pinned: bool,
 }
 
@@ -1381,6 +1487,7 @@ struct DcpGpuCache {
 struct GpuRawMutable {
     slots: Vec<GpuRawSlot>,
     max_slots: usize,
+    policy: CacheBudgetPolicy,
     pinned_path: Option<PathBuf>,
     next_slot_id: u64,
     lru_seq: u64,
@@ -1413,8 +1520,20 @@ impl GpuRawShared {
         adapter: &wgpu::Adapter,
         target_format: wgpu::TextureFormat,
     ) -> Result<Arc<Self>, String> {
+        let device_type = adapter.get_info().device_type;
+        let policy = CacheBudgetPolicy::for_adapter(device_type, detect_total_system_ram_bytes());
+        Self::new_with_policy(device, queue, adapter, target_format, policy)
+    }
+
+    pub fn new_with_policy(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter: &wgpu::Adapter,
+        target_format: wgpu::TextureFormat,
+        policy: CacheBudgetPolicy,
+    ) -> Result<Arc<Self>, String> {
         let pipelines = Arc::new(GpuRawPipelines::new(device, queue, adapter, target_format)?);
-        let max_slots = default_slot_capacity(pipelines.device_type, pipelines.max_buffer_size);
+        let max_slots = policy.gpu_max_slots.max(1);
 
         let roi_demosaic_buf = pipelines.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_raw_roi_demosaic_uniform"),
@@ -1434,6 +1553,7 @@ impl GpuRawShared {
             inner: Mutex::new(GpuRawMutable {
                 slots: Vec::with_capacity(max_slots),
                 max_slots,
+                policy,
                 pinned_path: None,
                 next_slot_id: 1,
                 lru_seq: 1,
@@ -1446,6 +1566,31 @@ impl GpuRawShared {
                 prepared_bg: None,
             }),
         }))
+    }
+
+    pub fn policy(&self) -> CacheBudgetPolicy {
+        self.inner.lock().map(|g| g.policy).unwrap_or_else(|_| {
+            CacheBudgetPolicy::for_adapter(
+                self.pipelines.device_type,
+                crate::cache_policy::DEFAULT_FALLBACK_RAM_BYTES,
+            )
+        })
+    }
+
+    pub fn effective_slot_capacity(&self, estimated_slot_bytes: u64) -> usize {
+        self.policy().effective_gpu_slots(estimated_slot_bytes)
+    }
+
+    pub fn total_gpu_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .map(|g| g.slots.iter().map(|s| s.gpu_bytes).sum())
+            .unwrap_or(0)
+    }
+
+    pub fn slot_bytes_for_path(&self, path: &Path) -> Option<u64> {
+        let g = self.inner.lock().ok()?;
+        g.slots.iter().find(|s| s.path == path).map(|s| s.gpu_bytes)
     }
 
     pub fn max_slots(&self) -> usize {
@@ -1477,12 +1622,16 @@ impl GpuRawShared {
     }
 
     pub fn clear_slots(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.slots.clear();
+        let dropped = if let Ok(mut g) = self.inner.lock() {
+            let old = std::mem::take(&mut g.slots);
             g.pinned_path = None;
             g.roi_cache = None;
             g.prepared_bg = None;
-        }
+            old
+        } else {
+            Vec::new()
+        };
+        drop(dropped);
     }
 
     /// Returns a lock-free `Arc<wgpu::Buffer>` snapshot of a resident slot for Focus Analysis.
@@ -1494,6 +1643,7 @@ impl GpuRawShared {
             width: slot.width,
             height: slot.height,
             dev_params: slot.dev_params,
+            bl_fix_result: slot.bl_fix_result.clone(),
             bl_thresholds_applied: slot.bl_thresholds_applied,
         })
     }
@@ -1529,34 +1679,6 @@ impl GpuRawShared {
             ));
         }
 
-        // Fast check: if non-pinned prefetch and all slots are pinned, skip work upfront.
-        if !pin {
-            if let Ok(g) = self.inner.lock() {
-                let meta: Vec<(&Path, u64)> =
-                    g.slots.iter().map(|s| (s.path.as_path(), s.last_used_seq)).collect();
-                if decide_slot_ring_action(
-                    &meta,
-                    g.max_slots,
-                    &path,
-                    g.pinned_path.as_deref(),
-                    false,
-                ) == SlotRingAction::SkipPinned
-                {
-                    let (cx, cy, cw, ch) = dev_params.crop_rect.unwrap_or((0, 0, width, height));
-                    let out_w = cw.min(width.saturating_sub(cx)) as u32;
-                    let out_h = ch.min(height.saturating_sub(cy)) as u32;
-                    return Ok(UploadSlotOutcome {
-                        slot_id: 0,
-                        upload_ms: 0.0,
-                        out_w,
-                        out_h,
-                        evicted_path: None,
-                        skipped_pinned: true,
-                    });
-                }
-            }
-        }
-
         let (crop_x, crop_y, crop_w, crop_h) = dev_params.crop_rect.unwrap_or((0, 0, width, height));
         let out_w = crop_w.min(width.saturating_sub(crop_x));
         let out_h = crop_h.min(height.saturating_sub(crop_y));
@@ -1588,6 +1710,66 @@ impl GpuRawShared {
             ));
         }
 
+        let mip_sizes = compute_mip_sizes(half_w, half_h);
+        let mip_bytes: u64 = mip_sizes
+            .iter()
+            .map(|&(w, h)| (w as u64).saturating_mul(h as u64).saturating_mul(8))
+            .sum();
+        let gpu_bytes = raw_byte_size.saturating_add(mip_bytes);
+
+        // Guardrail 1 & 2: Check pin/replace/evict plan under short lock, and pre-evict excess
+        // unpinned slots (dropping GPU objects OUTSIDE the mutex before allocating new buffers),
+        // while NEVER pre-evicting on `Replace` or `SkipPinned`.
+        let mut all_evicted_paths = Vec::new();
+        let pre_evicted_slots: Vec<GpuRawSlot> = {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| "GpuRawShared mutex poisoned".to_string())?;
+            let effective_pin = effective_upload_pin(pin, &path, g.pinned_path.as_deref());
+            let meta: Vec<(&Path, u64, u64)> = g
+                .slots
+                .iter()
+                .map(|s| (s.path.as_path(), s.last_used_seq, s.gpu_bytes))
+                .collect();
+            match decide_slot_ring_evictions(
+                &meta,
+                &g.policy,
+                &path,
+                gpu_bytes,
+                g.pinned_path.as_deref(),
+                effective_pin,
+            ) {
+                SlotRingPlan::SkipPinned => {
+                    return Ok(UploadSlotOutcome {
+                        slot_id: 0,
+                        upload_ms: 0.0,
+                        out_w: out_w as u32,
+                        out_h: out_h as u32,
+                        evicted_path: None,
+                        evicted_paths: Vec::new(),
+                        skipped_pinned: true,
+                    });
+                }
+                SlotRingPlan::Replace { .. } => Vec::new(),
+                SlotRingPlan::Insert { mut evict_indices } => {
+                    evict_indices.sort_unstable_by(|a, b| b.cmp(a));
+                    evict_indices.dedup();
+                    let mut evicted = Vec::with_capacity(evict_indices.len());
+                    for idx in evict_indices {
+                        let old = g.slots.remove(idx);
+                        if g.roi_cache.is_some_and(|c| c.slot_id == old.slot_id) {
+                            g.roi_cache = None;
+                        }
+                        all_evicted_paths.push(old.path.clone());
+                        evicted.push(old);
+                    }
+                    evicted
+                }
+            }
+        };
+        drop(pre_evicted_slots);
+
         // Allocate & upload RAW buffer OUTSIDE the mutex so UI paint never stalls on memcpy.
         let raw_buf = Arc::new(self.pipelines.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_raw_slot_packed"),
@@ -1612,7 +1794,6 @@ impl GpuRawShared {
                 .write_buffer(&raw_buf, 0, bytemuck::cast_slice(&padded));
         }
 
-        let mip_sizes = compute_mip_sizes(half_w, half_h);
         let mip_level_count = mip_sizes.len() as u32;
         let linear_mip_tex = self.pipelines.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gpu_raw_linear_mip_tex"),
@@ -1668,86 +1849,118 @@ impl GpuRawShared {
 
         let upload_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        // Brief mutex lock strictly to commit the slot into the ring.
-        let mut g = self
-            .inner
-            .lock()
-            .map_err(|_| "GpuRawShared mutex poisoned".to_string())?;
-        let slot_id = g.next_slot_id;
-        g.next_slot_id = g.next_slot_id.wrapping_add(1).max(1);
-        let seq = g.lru_seq.wrapping_add(1);
-        g.lru_seq = seq;
-
-        let effective_pin = effective_upload_pin(pin, &path, g.pinned_path.as_deref());
-        let meta: Vec<(&Path, u64)> = g
-            .slots
-            .iter()
-            .map(|s| (s.path.as_path(), s.last_used_seq))
-            .collect();
-        let action = decide_slot_ring_action(
-            &meta,
-            g.max_slots,
-            &path,
-            g.pinned_path.as_deref(),
-            effective_pin,
-        );
-
-        let new_slot = GpuRawSlot {
-            slot_id,
-            path: path.clone(),
-            width: width as u32,
-            height: height as u32,
-            crop_x: crop_x as u32,
-            crop_y: crop_y as u32,
-            out_w: out_w as u32,
-            out_h: out_h as u32,
-            orientation,
-            dev_params,
-            bl_fix_result,
-            bl_thresholds_applied: bl_thresholds,
-            raw_buf,
-            linear_mip_tex,
-            linear_mip_full_view,
-            linear_mip_level_views,
-            mip_sizes,
-            last_used_seq: seq,
-        };
-
-        let mut evicted_path = None;
+        // Guardrail 3: Re-acquire mutex briefly to re-verify pin & budget on commit, dropping
+        // any displaced/aborted GPU slots OUTSIDE the mutex.
+        let mut commit_evicted_slots: Vec<GpuRawSlot> = Vec::new();
+        let mut aborted_new_slot: Option<GpuRawSlot> = None;
         let mut skipped_pinned = false;
-        match action {
-            SlotRingAction::Replace(idx) => {
-                let old_id = g.slots[idx].slot_id;
-                g.slots[idx] = new_slot;
-                if g.roi_cache.is_some_and(|c| c.slot_id == old_id) {
-                    g.roi_cache = None;
+        let mut committed_slot_id: u64 = 0;
+        {
+            let mut g = self
+                .inner
+                .lock()
+                .map_err(|_| "GpuRawShared mutex poisoned".to_string())?;
+            let slot_id = g.next_slot_id;
+            g.next_slot_id = g.next_slot_id.wrapping_add(1).max(1);
+            let seq = g.lru_seq.wrapping_add(1);
+            g.lru_seq = seq;
+
+            let effective_pin = effective_upload_pin(pin, &path, g.pinned_path.as_deref());
+            let meta: Vec<(&Path, u64, u64)> = g
+                .slots
+                .iter()
+                .map(|s| (s.path.as_path(), s.last_used_seq, s.gpu_bytes))
+                .collect();
+            let plan = decide_slot_ring_evictions(
+                &meta,
+                &g.policy,
+                &path,
+                gpu_bytes,
+                g.pinned_path.as_deref(),
+                effective_pin,
+            );
+
+            let new_slot = GpuRawSlot {
+                slot_id,
+                path: path.clone(),
+                width: width as u32,
+                height: height as u32,
+                crop_x: crop_x as u32,
+                crop_y: crop_y as u32,
+                out_w: out_w as u32,
+                out_h: out_h as u32,
+                orientation,
+                dev_params,
+                bl_fix_result,
+                bl_thresholds_applied: bl_thresholds,
+                gpu_bytes,
+                raw_buf,
+                linear_mip_tex,
+                linear_mip_full_view,
+                linear_mip_level_views,
+                mip_sizes,
+                last_used_seq: seq,
+            };
+
+            match plan {
+                SlotRingPlan::Replace {
+                    replace_idx,
+                    mut extra_evict_indices,
+                } => {
+                    committed_slot_id = slot_id;
+                    let old = std::mem::replace(&mut g.slots[replace_idx], new_slot);
+                    if g.roi_cache.is_some_and(|c| c.slot_id == old.slot_id) {
+                        g.roi_cache = None;
+                    }
+                    commit_evicted_slots.push(old);
+                    extra_evict_indices.sort_unstable_by(|a, b| b.cmp(a));
+                    extra_evict_indices.dedup();
+                    for idx in extra_evict_indices {
+                        if idx != replace_idx && idx < g.slots.len() {
+                            let extra = g.slots.remove(idx);
+                            if g.roi_cache.is_some_and(|c| c.slot_id == extra.slot_id) {
+                                g.roi_cache = None;
+                            }
+                            all_evicted_paths.push(extra.path.clone());
+                            commit_evicted_slots.push(extra);
+                        }
+                    }
+                }
+                SlotRingPlan::Insert { mut evict_indices } => {
+                    committed_slot_id = slot_id;
+                    evict_indices.sort_unstable_by(|a, b| b.cmp(a));
+                    evict_indices.dedup();
+                    for idx in evict_indices {
+                        let old = g.slots.remove(idx);
+                        if g.roi_cache.is_some_and(|c| c.slot_id == old.slot_id) {
+                            g.roi_cache = None;
+                        }
+                        all_evicted_paths.push(old.path.clone());
+                        commit_evicted_slots.push(old);
+                    }
+                    g.slots.push(new_slot);
+                }
+                SlotRingPlan::SkipPinned => {
+                    skipped_pinned = true;
+                    aborted_new_slot = Some(new_slot);
                 }
             }
-            SlotRingAction::PushNew => {
-                g.slots.push(new_slot);
-            }
-            SlotRingAction::Evict(idx) => {
-                let old = std::mem::replace(&mut g.slots[idx], new_slot);
-                if g.roi_cache.is_some_and(|c| c.slot_id == old.slot_id) {
-                    g.roi_cache = None;
-                }
-                evicted_path = Some(old.path);
-            }
-            SlotRingAction::SkipPinned => {
-                skipped_pinned = true;
+
+            if effective_pin && !skipped_pinned {
+                g.pinned_path = Some(path);
             }
         }
+        drop(commit_evicted_slots);
+        drop(aborted_new_slot);
 
-        if effective_pin && !skipped_pinned {
-            g.pinned_path = Some(path);
-        }
-
+        let evicted_path = all_evicted_paths.first().cloned();
         Ok(UploadSlotOutcome {
-            slot_id,
+            slot_id: committed_slot_id,
             upload_ms,
             out_w: out_w as u32,
             out_h: out_h as u32,
             evicted_path,
+            evicted_paths: all_evicted_paths,
             skipped_pinned,
         })
     }
@@ -2562,5 +2775,194 @@ mod tests {
         validator
             .validate(&module)
             .expect("shaders.wgsl failed naga validation");
+    }
+
+    #[test]
+    fn slot_ring_evictions_multi_evicts_by_byte_budget_and_respects_pinned() {
+        let a = Path::new("A.NEF");
+        let b = Path::new("B.NEF");
+        let c = Path::new("C.NEF");
+        let d = Path::new("D.NEF");
+        let e = Path::new("E.NEF");
+        let mib = 1024 * 1024;
+        let policy = CacheBudgetPolicy::for_adapter(
+            wgpu::DeviceType::IntegratedGpu,
+            8 * 1024 * 1024 * 1024,
+        );
+        // 8 GiB UMA: gpu_max_bytes = 650 MiB, min=2, max=4
+        // Slots: A(pinned, 150 MiB), B(seq 2, 200 MiB), C(seq 3, 200 MiB). Incoming D(300 MiB).
+        // Total with D = 850 MiB > 650 MiB -> must evict both B (seq 2) and C (seq 3) to fit A+D (450 MiB),
+        // skipping pinned A even though seq(A)=1 is oldest.
+        let plan = decide_slot_ring_evictions(
+            &[(a, 1, 150 * mib), (b, 2, 200 * mib), (c, 3, 200 * mib)],
+            &policy,
+            d,
+            300 * mib,
+            Some(a),
+            false,
+        );
+        assert_eq!(
+            plan,
+            SlotRingPlan::Insert {
+                evict_indices: vec![1, 2],
+            }
+        );
+
+        // When under both slot cap (4) and byte cap (650 MiB), no eviction occurs.
+        let plan_under = decide_slot_ring_evictions(
+            &[(a, 1, 100 * mib), (b, 2, 100 * mib)],
+            &policy,
+            e,
+            100 * mib,
+            Some(a),
+            false,
+        );
+        assert_eq!(
+            plan_under,
+            SlotRingPlan::Insert {
+                evict_indices: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn slot_ring_evictions_honors_min_slots_floor_and_max_slots_cap() {
+        let a = Path::new("A.NEF");
+        let b = Path::new("B.NEF");
+        let c = Path::new("C.NEF");
+        let d = Path::new("D.NEF");
+        let e = Path::new("E.NEF");
+        let mib = 1024 * 1024;
+        let policy = CacheBudgetPolicy::for_adapter(
+            wgpu::DeviceType::IntegratedGpu,
+            8 * 1024 * 1024 * 1024,
+        );
+        // 100 MP (~475 MiB/slot) on 8 GiB UMA (650 MiB, min=2, max=4):
+        // With A(475 MiB) resident, inserting B(475 MiB) yields 950 MiB > 650 MiB,
+        // but remaining_slots + 1 == 2 == gpu_min_slots, so A is NOT evicted (keeps 2 slots).
+        assert_eq!(
+            decide_slot_ring_evictions(
+                &[(a, 1, 475 * mib)],
+                &policy,
+                b,
+                475 * mib,
+                Some(a),
+                false,
+            ),
+            SlotRingPlan::Insert {
+                evict_indices: Vec::new(),
+            }
+        );
+        // Inserting C(475 MiB) when A and B are resident brings remaining_slots + 1 == 3 > min=2,
+        // so oldest unpinned slot B is evicted, keeping 2 slots (A and C).
+        assert_eq!(
+            decide_slot_ring_evictions(
+                &[(a, 1, 475 * mib), (b, 2, 475 * mib)],
+                &policy,
+                c,
+                475 * mib,
+                Some(a),
+                false,
+            ),
+            SlotRingPlan::Insert {
+                evict_indices: vec![1],
+            }
+        );
+
+        // Tiny 24 MP or small slots still stop at gpu_max_slots = 4.
+        assert_eq!(
+            decide_slot_ring_evictions(
+                &[
+                    (a, 1, 50 * mib),
+                    (b, 2, 50 * mib),
+                    (c, 3, 50 * mib),
+                    (d, 4, 50 * mib),
+                ],
+                &policy,
+                e,
+                50 * mib,
+                Some(d),
+                false,
+            ),
+            SlotRingPlan::Insert {
+                evict_indices: vec![0],
+            }
+        );
+    }
+
+    #[test]
+    fn slot_ring_evictions_handles_pinned_at_cap_one_and_replace_in_place() {
+        let a = Path::new("A.NEF");
+        let b = Path::new("B.NEF");
+        let c = Path::new("C.NEF");
+        let mib = 1024 * 1024;
+        let single_slot_policy = CacheBudgetPolicy {
+            gpu_max_bytes: 512 * mib,
+            gpu_min_slots: 1,
+            gpu_max_slots: 1,
+            cpu_max_bytes: 256 * mib,
+            cpu_max_entries: 4,
+            dedup_cpu_on_gpu_upload: false,
+        };
+        // Non-pinned incoming with max_slots = 1 holding pinned A must SkipPinned.
+        assert_eq!(
+            decide_slot_ring_evictions(
+                &[(a, 1, 100 * mib)],
+                &single_slot_policy,
+                b,
+                100 * mib,
+                Some(a),
+                false,
+            ),
+            SlotRingPlan::SkipPinned
+        );
+        // Pinned incoming with max_slots = 1 replaces pinned A.
+        assert_eq!(
+            decide_slot_ring_evictions(
+                &[(a, 1, 100 * mib)],
+                &single_slot_policy,
+                b,
+                100 * mib,
+                Some(a),
+                true,
+            ),
+            SlotRingPlan::Insert {
+                evict_indices: vec![0],
+            }
+        );
+
+        // Replace preserves target slot in place and only trims extra unpinned slots if over budget.
+        let p8 = CacheBudgetPolicy::for_adapter(
+            wgpu::DeviceType::IntegratedGpu,
+            8 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(
+            decide_slot_ring_evictions(
+                &[(a, 1, 200 * mib), (b, 2, 200 * mib), (c, 3, 200 * mib)],
+                &p8,
+                b,
+                200 * mib,
+                Some(b),
+                true,
+            ),
+            SlotRingPlan::Replace {
+                replace_idx: 1,
+                extra_evict_indices: Vec::new(),
+            }
+        );
+        assert_eq!(
+            decide_slot_ring_evictions(
+                &[(a, 1, 200 * mib), (b, 2, 200 * mib), (c, 3, 200 * mib)],
+                &p8,
+                b,
+                300 * mib,
+                Some(b),
+                true,
+            ),
+            SlotRingPlan::Replace {
+                replace_idx: 1,
+                extra_evict_indices: vec![0],
+            }
+        );
     }
 }

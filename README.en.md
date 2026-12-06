@@ -179,7 +179,7 @@ Once you're back on resort or boat Wi-Fi, open `··· → Backup to Google Driv
 Download prebuilt binaries from **[GitHub Releases (Latest)](https://github.com/jyuny1/rawpicker/releases/latest)**—ready to run out of the box:
 
 - **Windows (64-bit)**: Download and extract `rawpicker-windows-x86_64.zip`, then run `rawpicker.exe`. Requires a GPU driver with Vulkan or DirectX 12 support.
-- **macOS (Apple Silicon & Intel Universal)**: Download `rawpicker-macos-universal.dmg` and drag `rawpicker.app` to Applications.
+- **macOS**: For Apple Silicon (M1+), download the smaller `rawpicker-macos-arm64.dmg` (recommended); for Intel Macs or Universal compatibility, download `rawpicker-macos-universal.dmg` (Apple Silicon & Intel Universal). Open the `.dmg` and drag `rawpicker.app` to Applications.
   - **First-launch note**: If macOS Gatekeeper prompts on first launch, allow it in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/rawpicker.app`. Do not modify files inside `rawpicker.app` (doing so breaks the code signature).
 - **Linux**: Build from source via the developer section below.
 

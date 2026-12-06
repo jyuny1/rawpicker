@@ -2,6 +2,7 @@
 //! pipeline and synthetic validation harness.
 
 pub mod black_level_fix;
+pub mod cache_policy;
 pub mod color;
 pub mod cube_lut;
 pub mod dcp;

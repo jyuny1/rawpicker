@@ -2307,6 +2307,10 @@ impl FocusGpuEngine {
         )
     }
 
+    pub fn release_focus_scratch(&mut self) {
+        self.focus_scratch = None;
+    }
+
     pub fn set_last_develop_params(&mut self, dev_params: RawDevelopParams) {
         if let Some(slot_idx) = self.active_slot_idx {
             if let Some(slot) = self.raw_slots.get_mut(slot_idx) {
@@ -3508,6 +3512,642 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[ignore]
+    #[test]
+    fn windows_uma_cache_and_focus_readback_benchmark() {
+        use crate::cache_policy::{
+            detect_total_system_ram_bytes, estimate_gpu_slot_bytes, prefetch_plan,
+            CacheBudgetPolicy, DEFAULT_TYPICAL_GPU_SLOT_BYTES,
+        };
+        use crate::decode::{decode_raw_file, prefetch_candidates};
+        use crate::focus::compute_reference_stats;
+        use crate::gpu_raw::{decide_slot_ring_evictions, SlotRingPlan};
+        use std::path::Path;
+
+        fn collect_raw_files(dir: &std::path::Path) -> Vec<(PathBuf, u64)> {
+            let exts = [
+                "nef", "nrw", "arw", "cr2", "cr3", "orf", "dng", "raf", "rw2",
+            ];
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            let mut files = Vec::new();
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ok_ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|k| k.eq_ignore_ascii_case(e)));
+                if ok_ext {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    files.push((path, size));
+                }
+            }
+            files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            files
+        }
+
+        fn summarize_metrics(an: &FocusAnalysis) -> (f64, f64, f64) {
+            let oi = Order::G.idx();
+            let af_median = an.af[oi].aggregate.ln_r.unwrap_or(0.0);
+            let mut vals: Vec<f64> = an.frame[oi]
+                .cell_frame_ln_r
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|v| v.is_finite())
+                .collect();
+            vals.sort_by(|a, b| b.total_cmp(a));
+            let top10_median = if vals.is_empty() {
+                0.0
+            } else {
+                let n = (vals.len() / 10).max(1);
+                let top = &vals[..n];
+                if top.len() % 2 == 1 {
+                    top[top.len() / 2]
+                } else {
+                    0.5 * (top[top.len() / 2 - 1] + top[top.len() / 2])
+                }
+            };
+            let valid_cells = an.frame[oi].cell_frame_ln_r.iter().flatten().count().max(1);
+            let sharp_fraction = an.frame[oi].in_focus_cells as f64 / valid_cells as f64;
+            (top10_median, af_median, sharp_fraction)
+        }
+
+        #[derive(Clone)]
+        struct SimPhoto {
+            path: PathBuf,
+            cpu_bytes: u64,
+            gpu_bytes: u64,
+        }
+
+        #[derive(Debug)]
+        struct SimStats {
+            label: &'static str,
+            gpu_hits: usize,
+            cpu_hits: usize,
+            disk_decodes: usize,
+            peak_combined_bytes: u64,
+            orphan_ui_entries: usize,
+        }
+
+        impl SimStats {
+            fn gpu_hit_rate(&self, steps: usize) -> f64 {
+                self.gpu_hits as f64 / steps.max(1) as f64
+            }
+            fn cpu_hit_rate(&self, steps: usize) -> f64 {
+                self.cpu_hits as f64 / steps.max(1) as f64
+            }
+        }
+
+        fn simulate_culling_trace(
+            label: &'static str,
+            photos: &[SimPhoto],
+            trace: &[usize],
+            policy: CacheBudgetPolicy,
+            ui_cap: usize,
+            use_new_prefetch: bool,
+        ) -> SimStats {
+            struct GpuSlotSim {
+                path: PathBuf,
+                seq: u64,
+                bytes: u64,
+            }
+            struct CpuEntrySim {
+                path: PathBuf,
+                seq: u64,
+                bytes: u64,
+            }
+            struct UiEntrySim {
+                idx: usize,
+                path: PathBuf,
+            }
+
+            let mut gpu_slots: Vec<GpuSlotSim> = Vec::new();
+            let mut cpu_entries: Vec<CpuEntrySim> = Vec::new();
+            let mut ui_entries: Vec<UiEntrySim> = Vec::new();
+            let mut seq: u64 = 1;
+            let mut gpu_hits = 0usize;
+            let mut cpu_hits = 0usize;
+            let mut disk_decodes = 0usize;
+            let mut peak_combined_bytes = 0u64;
+            let mut orphan_ui_entries = 0usize;
+            let mut prev_pos: Option<usize> = None;
+            let mut last_dir: i8 = 1;
+
+            let mut record_peak = |g: &[GpuSlotSim], c: &[CpuEntrySim]| {
+                let gb: u64 = g.iter().map(|s| s.bytes).sum();
+                let cb: u64 = c.iter().map(|e| e.bytes).sum();
+                peak_combined_bytes = peak_combined_bytes.max(gb + cb);
+            };
+
+            let touch_ui = |ui: &mut Vec<UiEntrySim>,
+                            gpu: &[GpuSlotSim],
+                            cur: usize,
+                            target_idx: usize,
+                            path: &Path| {
+                if !ui.iter().any(|u| u.path == path) {
+                    if ui.len() >= ui_cap {
+                        if let Some((v_idx, _)) = ui.iter().enumerate().max_by_key(|(_, u)| {
+                            let in_gpu = gpu.iter().any(|g| g.path == u.path);
+                            (u8::from(!in_gpu), u.idx.abs_diff(cur))
+                        }) {
+                            ui.remove(v_idx);
+                        }
+                    }
+                    ui.push(UiEntrySim {
+                        idx: target_idx,
+                        path: path.to_path_buf(),
+                    });
+                }
+            };
+
+            let insert_cpu = |cpu: &mut Vec<CpuEntrySim>,
+                              seq: &mut u64,
+                              path: &Path,
+                              bytes: u64,
+                              pinned: Option<&Path>| {
+                *seq += 1;
+                if let Some(e) = cpu.iter_mut().find(|e| e.path == path) {
+                    e.seq = *seq;
+                    e.bytes = bytes;
+                    return;
+                }
+                while cpu.len() >= policy.cpu_max_entries.max(1)
+                    || (cpu.iter().map(|e| e.bytes).sum::<u64>() + bytes > policy.cpu_max_bytes
+                        && !cpu.is_empty())
+                {
+                    let victim = cpu
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| pinned != Some(e.path.as_path()))
+                        .min_by_key(|(_, e)| e.seq)
+                        .map(|(i, _)| i);
+                    let Some(v) = victim else {
+                        break;
+                    };
+                    cpu.remove(v);
+                }
+                if cpu.len() < policy.cpu_max_entries.max(1)
+                    && (cpu.iter().map(|e| e.bytes).sum::<u64>() + bytes <= policy.cpu_max_bytes
+                        || cpu.is_empty())
+                {
+                    cpu.push(CpuEntrySim {
+                        path: path.to_path_buf(),
+                        seq: *seq,
+                        bytes,
+                    });
+                }
+            };
+
+            let insert_gpu = |gpu: &mut Vec<GpuSlotSim>,
+                              cpu: &mut Vec<CpuEntrySim>,
+                              seq: &mut u64,
+                              path: &Path,
+                              bytes: u64,
+                              pinned: Option<&Path>,
+                              pin_incoming: bool| {
+                *seq += 1;
+                let meta: Vec<(&Path, u64, u64)> = gpu
+                    .iter()
+                    .map(|s| (s.path.as_path(), s.seq, s.bytes))
+                    .collect();
+                match decide_slot_ring_evictions(
+                    &meta,
+                    &policy,
+                    path,
+                    bytes,
+                    pinned,
+                    pin_incoming,
+                ) {
+                    SlotRingPlan::SkipPinned => {}
+                    SlotRingPlan::Replace {
+                        replace_idx,
+                        mut extra_evict_indices,
+                    } => {
+                        gpu[replace_idx].seq = *seq;
+                        gpu[replace_idx].bytes = bytes;
+                        extra_evict_indices.sort_unstable_by(|a, b| b.cmp(a));
+                        extra_evict_indices.dedup();
+                        for idx in extra_evict_indices {
+                            if idx != replace_idx && idx < gpu.len() {
+                                gpu.remove(idx);
+                            }
+                        }
+                        if policy.dedup_cpu_on_gpu_upload {
+                            cpu.retain(|e| e.path != path);
+                        }
+                    }
+                    SlotRingPlan::Insert { mut evict_indices } => {
+                        evict_indices.sort_unstable_by(|a, b| b.cmp(a));
+                        evict_indices.dedup();
+                        for idx in evict_indices {
+                            gpu.remove(idx);
+                        }
+                        gpu.push(GpuSlotSim {
+                            path: path.to_path_buf(),
+                            seq: *seq,
+                            bytes,
+                        });
+                        if policy.dedup_cpu_on_gpu_upload {
+                            cpu.retain(|e| e.path != path);
+                        }
+                    }
+                }
+            };
+
+            for &pos in trace {
+                if let Some(prev) = prev_pos {
+                    if pos > prev {
+                        last_dir = 1;
+                    } else if pos < prev {
+                        last_dir = -1;
+                    }
+                }
+                prev_pos = Some(pos);
+                let cur_photo = &photos[pos];
+                touch_ui(&mut ui_entries, &gpu_slots, pos, pos, &cur_photo.path);
+
+                // 1. Access active photo
+                if let Some(slot) = gpu_slots.iter_mut().find(|s| s.path == cur_photo.path) {
+                    seq += 1;
+                    slot.seq = seq;
+                    gpu_hits += 1;
+                } else if let Some(c_idx) =
+                    cpu_entries.iter().position(|e| e.path == cur_photo.path)
+                {
+                    cpu_hits += 1;
+                    seq += 1;
+                    cpu_entries[c_idx].seq = seq;
+                    insert_gpu(
+                        &mut gpu_slots,
+                        &mut cpu_entries,
+                        &mut seq,
+                        &cur_photo.path,
+                        cur_photo.gpu_bytes,
+                        Some(&cur_photo.path),
+                        true,
+                    );
+                } else {
+                    disk_decodes += 1;
+                    insert_cpu(
+                        &mut cpu_entries,
+                        &mut seq,
+                        &cur_photo.path,
+                        cur_photo.cpu_bytes,
+                        Some(&cur_photo.path),
+                    );
+                    insert_gpu(
+                        &mut gpu_slots,
+                        &mut cpu_entries,
+                        &mut seq,
+                        &cur_photo.path,
+                        cur_photo.gpu_bytes,
+                        Some(&cur_photo.path),
+                        true,
+                    );
+                }
+                record_peak(&gpu_slots, &cpu_entries);
+
+                // 2. Run prefetch plan
+                let targets: Vec<(usize, bool)> = if use_new_prefetch {
+                    let eff = policy.effective_gpu_slots(cur_photo.gpu_bytes);
+                    prefetch_plan(pos, photos.len(), last_dir, eff)
+                        .into_iter()
+                        .map(|t| (t.index, t.want_gpu))
+                        .collect()
+                } else {
+                    prefetch_candidates(pos, photos.len(), last_dir)
+                        .into_iter()
+                        .map(|idx| (idx, true))
+                        .collect()
+                };
+
+                for (t_idx, want_gpu) in targets {
+                    let tp = &photos[t_idx];
+                    touch_ui(&mut ui_entries, &gpu_slots, pos, t_idx, &tp.path);
+                    let in_gpu = gpu_slots.iter().any(|s| s.path == tp.path);
+                    let in_cpu = cpu_entries.iter().any(|e| e.path == tp.path);
+                    if in_gpu {
+                        continue;
+                    }
+                    if !in_cpu {
+                        disk_decodes += 1;
+                        insert_cpu(
+                            &mut cpu_entries,
+                            &mut seq,
+                            &tp.path,
+                            tp.cpu_bytes,
+                            Some(&cur_photo.path),
+                        );
+                    }
+                    if want_gpu {
+                        insert_gpu(
+                            &mut gpu_slots,
+                            &mut cpu_entries,
+                            &mut seq,
+                            &tp.path,
+                            tp.gpu_bytes,
+                            Some(&cur_photo.path),
+                            false,
+                        );
+                    }
+                    record_peak(&gpu_slots, &cpu_entries);
+                }
+
+                for g in &gpu_slots {
+                    if !ui_entries.iter().any(|u| u.path == g.path) {
+                        orphan_ui_entries += 1;
+                    }
+                }
+            }
+
+            SimStats {
+                label,
+                gpu_hits,
+                cpu_hits,
+                disk_decodes,
+                peak_combined_bytes,
+                orphan_ui_entries,
+            }
+        }
+
+        let total_ram = detect_total_system_ram_bytes();
+        let default_dir = if cfg!(windows) {
+            r"E:\rawpicker\sample_raw"
+        } else {
+            "/mnt/e/rawpicker/sample_raw"
+        };
+        let bench_dir = std::env::var_os("RAWPICKER_BENCH_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(default_dir));
+
+        println!("=== UMA Cache & Focus Readback Benchmark ===");
+        println!(
+            "Detected System RAM: {} bytes ({:.2} GiB)",
+            total_ram,
+            total_ram as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+
+        let raw_files = collect_raw_files(&bench_dir);
+        let mut sample_dims: Vec<(u64, u64)> = Vec::new();
+
+        if let Ok(mut engine) = FocusGpuEngine::new() {
+            let policy = CacheBudgetPolicy::for_adapter(engine.adapter_device_type, total_ram);
+            println!("Active wgpu Adapter: {}", engine.adapter_info());
+            println!("Resolved Policy: {:?}", policy);
+
+            if !raw_files.is_empty() {
+                let ref_stats = compute_reference_stats(&FocusParams::default())
+                    .expect("compute_reference_stats");
+                let focus_params = FocusParams::default();
+                for (path, size) in raw_files.iter().take(3) {
+                    let dec = decode_raw_file(path)
+                        .unwrap_or_else(|e| panic!("failed to decode {}: {e}", path.display()));
+                    let pixel_count = dec.width * dec.height;
+                    let cpu_bytes = (pixel_count as u64) * 2;
+                    let gpu_bytes = estimate_gpu_slot_bytes(
+                        dec.width as u32,
+                        dec.height as u32,
+                        dec.crop_rect.2 as u32,
+                        dec.crop_rect.3 as u32,
+                        5,
+                    );
+                    sample_dims.push((cpu_bytes, gpu_bytes));
+
+                    let raw_u32_words = pixel_count.div_ceil(2);
+                    let raw_byte_size = (raw_u32_words * size_of::<u32>()) as u64;
+                    let raw_buf = engine.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("bench_external_raw_buf"),
+                        size: raw_byte_size,
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    });
+                    if pixel_count % 2 == 0 {
+                        engine
+                            .queue
+                            .write_buffer(&raw_buf, 0, bytemuck::cast_slice(&dec.pixels));
+                    } else {
+                        let mut padded = Vec::with_capacity(pixel_count + 1);
+                        padded.extend_from_slice(&dec.pixels);
+                        padded.push(0);
+                        engine
+                            .queue
+                            .write_buffer(&raw_buf, 0, bytemuck::cast_slice(&padded));
+                    }
+
+                    for bl_on in [false, true] {
+                        let bl_thresholds = dec.effective_bl_thresholds(bl_on);
+                        let bl_active = bl_thresholds.iter().any(|&t| t > 0);
+                        let mut cpu_bl_buf;
+                        let cpu_slice: &[u16] = if bl_active {
+                            cpu_bl_buf = (*dec.pixels).clone();
+                            apply_bl_thresholds_in_place(
+                                &mut cpu_bl_buf,
+                                dec.width,
+                                dec.height,
+                                bl_thresholds,
+                            );
+                            &cpu_bl_buf
+                        } else {
+                            &dec.pixels
+                        };
+
+                        let t_some = Instant::now();
+                        let (an_some, tm_some) = engine
+                            .analyze_external_raw_buf(
+                                &raw_buf,
+                                dec.width as u32,
+                                dec.height as u32,
+                                &dec.dev_params,
+                                Some(cpu_slice),
+                                bl_thresholds,
+                                None,
+                                &ref_stats,
+                                &focus_params,
+                            )
+                            .expect("analyze_external_raw_buf(Some)");
+                        let ms_some = t_some.elapsed().as_secs_f64() * 1000.0;
+
+                        let t_none = Instant::now();
+                        let (an_none, tm_none) = engine
+                            .analyze_external_raw_buf(
+                                &raw_buf,
+                                dec.width as u32,
+                                dec.height as u32,
+                                &dec.dev_params,
+                                None,
+                                bl_thresholds,
+                                None,
+                                &ref_stats,
+                                &focus_params,
+                            )
+                            .expect("analyze_external_raw_buf(None)");
+                        let ms_none = t_none.elapsed().as_secs_f64() * 1000.0;
+
+                        let (t10_s, af_s, sh_s) = summarize_metrics(&an_some);
+                        let (t10_n, af_n, sh_n) = summarize_metrics(&an_none);
+                        assert!(
+                            (t10_s - t10_n).abs() <= 1e-5,
+                            "top10_median mismatch: some={t10_s} none={t10_n}"
+                        );
+                        assert!(
+                            (af_s - af_n).abs() <= 1e-5,
+                            "af_median mismatch: some={af_s} none={af_n}"
+                        );
+                        assert!(
+                            (sh_s - sh_n).abs() <= 1e-5,
+                            "sharp_fraction mismatch: some={sh_s} none={sh_n}"
+                        );
+
+                        println!(
+                            "RAW {} ({} KB, {}x{}, BL-Fix={}): Some(cpu)={:.2}ms (noise={:.2}ms) | None(readback)={:.2}ms (noise={:.2}ms) | top10={:.4} af={:.4} sharp={:.4}",
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                            size / 1024,
+                            dec.width,
+                            dec.height,
+                            if bl_on { "ON" } else { "OFF" },
+                            ms_some,
+                            tm_some.noise_fit_ms,
+                            ms_none,
+                            tm_none.noise_fit_ms,
+                            t10_n,
+                            af_n,
+                            sh_n,
+                        );
+                    }
+                }
+            } else {
+                println!(
+                    "No RAW files found in {} — skipping live GPU readback timing; running 20-step policy trace simulation.",
+                    bench_dir.display()
+                );
+            }
+        } else {
+            println!("No suitable wgpu adapter — running 20-step policy trace simulation only.");
+        }
+
+        if sample_dims.is_empty() {
+            // Fall back to 45.7 MP sensor footprint (~91 MB CPU, ~202 MB GPU slot)
+            sample_dims.push((90_882_048, DEFAULT_TYPICAL_GPU_SLOT_BYTES));
+        }
+
+        let photos: Vec<SimPhoto> = (0..20)
+            .map(|i| {
+                let (cpu_bytes, gpu_bytes) = sample_dims[i % sample_dims.len()];
+                SimPhoto {
+                    path: PathBuf::from(format!("SIM_{i:04}.NEF")),
+                    cpu_bytes,
+                    gpu_bytes,
+                }
+            })
+            .collect();
+        let trace = [
+            0, 1, 2, 3, 4, 5, 6, 5, 6, 7, 6, 5, 4, 5, 6, 7, 8, 15, 14, 15,
+        ];
+        assert_eq!(trace.len(), 20);
+
+        let gib = 1024 * 1024 * 1024;
+        let mib = 1024 * 1024;
+        let old_uma = CacheBudgetPolicy {
+            gpu_max_bytes: u64::MAX,
+            gpu_min_slots: 2,
+            gpu_max_slots: 2,
+            cpu_max_bytes: u64::MAX,
+            cpu_max_entries: 4,
+            dedup_cpu_on_gpu_upload: false,
+        };
+        let old_dgpu = CacheBudgetPolicy {
+            gpu_max_bytes: u64::MAX,
+            gpu_min_slots: 4,
+            gpu_max_slots: 4,
+            cpu_max_bytes: u64::MAX,
+            cpu_max_entries: 4,
+            dedup_cpu_on_gpu_upload: false,
+        };
+        let new_uma_8 = CacheBudgetPolicy::for_adapter(wgpu::DeviceType::IntegratedGpu, 8 * gib);
+        let new_uma_16 = CacheBudgetPolicy::for_adapter(wgpu::DeviceType::IntegratedGpu, 16 * gib);
+        let new_uma_32 = CacheBudgetPolicy::for_adapter(wgpu::DeviceType::IntegratedGpu, 32 * gib);
+        let new_dgpu = CacheBudgetPolicy::for_adapter(wgpu::DeviceType::DiscreteGpu, 16 * gib);
+
+        let res_old_uma = simulate_culling_trace("Old UMA (2 slots)", &photos, &trace, old_uma, 8, false);
+        let res_old_dgpu = simulate_culling_trace("Old dGPU (4 slots)", &photos, &trace, old_dgpu, 8, false);
+        let res_new_8 = simulate_culling_trace(
+            "New UMA 8 GiB",
+            &photos,
+            &trace,
+            new_uma_8,
+            new_uma_8.ui_cache_capacity(),
+            true,
+        );
+        let res_new_16 = simulate_culling_trace(
+            "New UMA 16 GiB",
+            &photos,
+            &trace,
+            new_uma_16,
+            new_uma_16.ui_cache_capacity(),
+            true,
+        );
+        let res_new_32 = simulate_culling_trace(
+            "New UMA 32 GiB",
+            &photos,
+            &trace,
+            new_uma_32,
+            new_uma_32.ui_cache_capacity(),
+            true,
+        );
+        let res_new_dgpu = simulate_culling_trace(
+            "New dGPU 16 GiB",
+            &photos,
+            &trace,
+            new_dgpu,
+            new_dgpu.ui_cache_capacity(),
+            true,
+        );
+
+        for r in [
+            &res_old_uma,
+            &res_old_dgpu,
+            &res_new_8,
+            &res_new_16,
+            &res_new_32,
+            &res_new_dgpu,
+        ] {
+            println!(
+                "{:<18} | GPU hit={:.1}% ({}/{}) | CPU hit={:.1}% ({}/{}) | disk_decodes={} | peak_bytes={:.1} MiB | orphan_ui={}",
+                r.label,
+                r.gpu_hit_rate(trace.len()) * 100.0,
+                r.gpu_hits,
+                trace.len(),
+                r.cpu_hit_rate(trace.len()) * 100.0,
+                r.cpu_hits,
+                trace.len(),
+                r.disk_decodes,
+                r.peak_combined_bytes as f64 / mib as f64,
+                r.orphan_ui_entries,
+            );
+            assert_eq!(r.orphan_ui_entries, 0, "{} produced orphan UI cache entries", r.label);
+        }
+
+        assert!(
+            res_new_16.gpu_hits > res_old_uma.gpu_hits,
+            "expected New UMA 16 GiB GPU hits ({}) > Old UMA 2-slot ({})",
+            res_new_16.gpu_hits,
+            res_old_uma.gpu_hits
+        );
+        assert!(
+            res_new_32.gpu_hits > res_old_uma.gpu_hits,
+            "expected New UMA 32 GiB GPU hits ({}) > Old UMA 2-slot ({})",
+            res_new_32.gpu_hits,
+            res_old_uma.gpu_hits
+        );
     }
 }
 

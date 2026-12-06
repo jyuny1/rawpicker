@@ -111,17 +111,29 @@ pub fn prefetch_candidates(current_pos: usize, len: usize, last_dir: i8) -> Vec<
 
 /// Tier 2 CPU decoded-RAW LRU cache keyed by file path (independent of BL-Fix toggle).
 pub struct DecodedRawLru {
-    capacity: usize,
+    max_entries: usize,
+    max_bytes: u64,
+    total_bytes: u64,
     entries: Vec<(PathBuf, Arc<DecodedRawData>, u64)>,
     pinned: Option<PathBuf>,
     seq: u64,
 }
 
 impl DecodedRawLru {
+    fn entry_bytes(data: &DecodedRawData) -> u64 {
+        (data.pixels.len() as u64).saturating_mul(2)
+    }
+
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
+        Self::new_with_budget(capacity, u64::MAX)
+    }
+
+    pub fn new_with_budget(max_entries: usize, max_bytes: u64) -> Self {
+        let cap = max_entries.max(1);
         Self {
-            capacity: cap,
+            max_entries: cap,
+            max_bytes,
+            total_bytes: 0,
             entries: Vec::with_capacity(cap),
             pinned: None,
             seq: 1,
@@ -129,7 +141,15 @@ impl DecodedRawLru {
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.max_entries
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
     }
 
     pub fn len(&self) -> usize {
@@ -166,34 +186,82 @@ impl DecodedRawLru {
     pub fn insert(&mut self, path: PathBuf, data: Arc<DecodedRawData>) {
         let next_seq = self.seq.wrapping_add(1);
         self.seq = next_seq;
-        if let Some(existing) = self.entries.iter_mut().find(|(p, _, _)| *p == path) {
-            existing.1 = data;
-            existing.2 = next_seq;
-            return;
-        }
-        if self.entries.len() < self.capacity {
-            self.entries.push((path, data, next_seq));
-            return;
-        }
-        // Evict the oldest unpinned entry.
-        let victim = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, (p, _, _))| self.pinned.as_ref() != Some(p))
-            .min_by_key(|(_, (_, _, s))| *s)
-            .map(|(i, _)| i);
-        if let Some(idx) = victim {
-            self.entries[idx] = (path, data, next_seq);
-        } else if self.pinned.as_ref() == Some(&path) {
-            if let Some(first) = self.entries.first_mut() {
-                *first = (path, data, next_seq);
+        let incoming_bytes = Self::entry_bytes(&data);
+
+        if let Some(idx) = self.entries.iter().position(|(p, _, _)| *p == path) {
+            let old_bytes = Self::entry_bytes(&self.entries[idx].1);
+            self.entries[idx].1 = data;
+            self.entries[idx].2 = next_seq;
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(incoming_bytes);
+            while self.entries.len() > self.max_entries
+                || (self.total_bytes > self.max_bytes && self.entries.len() > 1)
+            {
+                let victim = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (p, _, _))| p != &path && self.pinned.as_ref() != Some(p))
+                    .min_by_key(|(_, (_, _, s))| *s)
+                    .map(|(i, _)| i);
+                let Some(v_idx) = victim else {
+                    break;
+                };
+                let removed = self.entries.remove(v_idx);
+                self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&removed.1));
             }
+            return;
+        }
+
+        while self.entries.len() >= self.max_entries
+            || (self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes
+                && !self.entries.is_empty())
+        {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, (p, _, _))| self.pinned.as_ref() != Some(p))
+                .min_by_key(|(_, (_, _, s))| *s)
+                .map(|(i, _)| i);
+            if let Some(v_idx) = victim {
+                let removed = self.entries.remove(v_idx);
+                self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&removed.1));
+            } else if self.pinned.as_ref() == Some(&path) && !self.entries.is_empty() {
+                if let Some(v_idx) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, _, s))| *s)
+                    .map(|(i, _)| i)
+                {
+                    let removed = self.entries.remove(v_idx);
+                    self.total_bytes =
+                        self.total_bytes.saturating_sub(Self::entry_bytes(&removed.1));
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let fits_entries = self.entries.len() < self.max_entries;
+        let fits_bytes = self.total_bytes.saturating_add(incoming_bytes) <= self.max_bytes
+            || self.entries.is_empty();
+        if fits_entries && (fits_bytes || self.pinned.as_ref() == Some(&path)) {
+            self.total_bytes = self.total_bytes.saturating_add(incoming_bytes);
+            self.entries.push((path, data, next_seq));
         }
     }
 
     pub fn remove(&mut self, path: &Path) {
-        self.entries.retain(|(p, _, _)| p != path);
+        while let Some(idx) = self.entries.iter().position(|(p, _, _)| p == path) {
+            let removed = self.entries.remove(idx);
+            self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&removed.1));
+        }
         if self.pinned.as_deref() == Some(path) {
             self.pinned = None;
         }
@@ -201,6 +269,7 @@ impl DecodedRawLru {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.total_bytes = 0;
         self.pinned = None;
     }
 }
@@ -661,12 +730,24 @@ impl DecodePool {
         out_tx: mpsc::Sender<DecodeOutcome>,
         wake_fn: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::new_with_budget(cpu_lru_capacity, u64::MAX, out_tx, wake_fn)
+    }
+
+    /// Creates a new isolated `DecodePool` with both entry-count and byte-budget limits
+    /// on the Tier 2 CPU decoded-RAW LRU cache.
+    pub fn new_with_budget(
+        max_entries: usize,
+        max_bytes: u64,
+        out_tx: mpsc::Sender<DecodeOutcome>,
+        wake_fn: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let num_threads = thread::available_parallelism()
             .map(|n| n.get().clamp(2, 4))
             .unwrap_or(2);
         Self::with_cancellable_decoder(
             num_threads,
-            cpu_lru_capacity,
+            max_entries,
+            max_bytes,
             out_tx,
             wake_fn,
             Arc::new(decode_raw_file_with_cancel),
@@ -683,12 +764,20 @@ impl DecodePool {
     ) -> Self {
         let wrapped: CancellableDecoderFn =
             Arc::new(move |p, _cancel| decoder(p).map_err(DecodeSourceError::Failed));
-        Self::with_cancellable_decoder(num_threads, cpu_lru_capacity, out_tx, wake_fn, wrapped)
+        Self::with_cancellable_decoder(
+            num_threads,
+            cpu_lru_capacity,
+            u64::MAX,
+            out_tx,
+            wake_fn,
+            wrapped,
+        )
     }
 
     fn with_cancellable_decoder(
         num_threads: usize,
         cpu_lru_capacity: usize,
+        cpu_lru_max_bytes: u64,
         out_tx: mpsc::Sender<DecodeOutcome>,
         wake_fn: Arc<dyn Fn() + Send + Sync>,
         decoder: CancellableDecoderFn,
@@ -707,7 +796,10 @@ impl DecodePool {
             }),
             Condvar::new(),
         ));
-        let cpu_lru = Arc::new(Mutex::new(DecodedRawLru::new(cpu_lru_capacity)));
+        let cpu_lru = Arc::new(Mutex::new(DecodedRawLru::new_with_budget(
+            cpu_lru_capacity,
+            cpu_lru_max_bytes,
+        )));
         let active_gen = Arc::new(AtomicU64::new(1));
         let prefetch_gen = Arc::new(AtomicU64::new(1));
 
@@ -792,6 +884,19 @@ impl DecodePool {
 
     pub fn get_cached_cpu(&self, path: &Path) -> Option<Arc<DecodedRawData>> {
         self.cpu_lru.lock().ok()?.get(path)
+    }
+
+    pub fn remove_cached_cpu(&self, path: &Path) {
+        if let Ok(mut lru) = self.cpu_lru.lock() {
+            lru.remove(path);
+        }
+    }
+
+    pub fn cpu_lru_bytes(&self) -> u64 {
+        self.cpu_lru
+            .lock()
+            .map(|lru| lru.total_bytes())
+            .unwrap_or(0)
     }
 
     /// Synchronously retrieves a decoded frame from Tier 2 CPU LRU or decodes it on demand.
@@ -1344,5 +1449,78 @@ mod tests {
         });
 
         assert!(pool.wait_until_paths_idle(&target_set, Duration::from_secs(2)));
+    }
+
+    fn make_stub_decoded_with_len(path: &Path, pixel_len: usize) -> DecodedRawData {
+        let mut stub = make_stub_decoded(path);
+        stub.pixels = Arc::new(vec![1008u16; pixel_len]);
+        stub
+    }
+
+    #[test]
+    fn cpu_lru_byte_budget_multi_evicts_and_tracks_total_bytes() {
+        // 4 entries max, 100 bytes max (each u16 = 2 bytes).
+        let mut lru = DecodedRawLru::new_with_budget(4, 100);
+        assert_eq!(lru.total_bytes(), 0);
+
+        let a = PathBuf::from("a.NEF");
+        let b = PathBuf::from("b.NEF");
+        let c = PathBuf::from("c.NEF");
+        let d = PathBuf::from("d.NEF");
+
+        // a = 30 bytes, b = 30 bytes, c = 30 bytes -> total 90 bytes
+        lru.insert(a.clone(), Arc::new(make_stub_decoded_with_len(&a, 15)));
+        lru.pin(Some(a.clone()));
+        lru.insert(b.clone(), Arc::new(make_stub_decoded_with_len(&b, 15)));
+        lru.insert(c.clone(), Arc::new(make_stub_decoded_with_len(&c, 15)));
+        assert_eq!(lru.total_bytes(), 90);
+        assert_eq!(lru.len(), 3);
+
+        // Insert d = 60 bytes -> 90 + 60 = 150 > 100, must evict both unpinned b and c while keeping pinned a!
+        lru.insert(d.clone(), Arc::new(make_stub_decoded_with_len(&d, 30)));
+        assert!(lru.contains(&a));
+        assert!(!lru.contains(&b));
+        assert!(!lru.contains(&c));
+        assert!(lru.contains(&d));
+        assert_eq!(lru.total_bytes(), 90); // 30 + 60
+        assert_eq!(lru.len(), 2);
+
+        // Replace d with 40 bytes -> total_bytes updates to 30 + 40 = 70
+        lru.insert(d.clone(), Arc::new(make_stub_decoded_with_len(&d, 20)));
+        assert_eq!(lru.total_bytes(), 70);
+
+        // Remove d -> total_bytes updates to 30
+        lru.remove(&d);
+        assert!(!lru.contains(&d));
+        assert_eq!(lru.total_bytes(), 30);
+
+        // Clear resets total_bytes to 0
+        lru.clear();
+        assert!(lru.is_empty());
+        assert_eq!(lru.total_bytes(), 0);
+    }
+
+    #[test]
+    fn decode_pool_remove_cached_cpu_frees_entry_and_bytes() {
+        let (tx, rx) = mpsc::channel();
+        let pool = DecodePool::with_decoder(
+            2,
+            4,
+            tx,
+            Arc::new(|| {}),
+            Arc::new(|p: &Path| Ok(make_stub_decoded_with_len(p, 64))),
+        );
+
+        let p1 = PathBuf::from("dedup_1.NEF");
+        let ag = pool.active_gen();
+        pool.submit_high(p1.clone(), ag, 1);
+        let out = rx.recv_timeout(Duration::from_secs(2)).expect("decode");
+        assert!(out.result.is_ok());
+        assert!(pool.has_cached_cpu(&p1));
+        assert_eq!(pool.cpu_lru_bytes(), 128);
+
+        pool.remove_cached_cpu(&p1);
+        assert!(!pool.has_cached_cpu(&p1));
+        assert_eq!(pool.cpu_lru_bytes(), 0);
     }
 }
