@@ -18,13 +18,13 @@ pub mod fast_orf;
 
 pub use fast_nef::DecodeCancel;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rawler::decoders::{FormatHint, RawDecodeParams};
 use rawler::rawsource::RawSource;
@@ -189,6 +189,13 @@ impl DecodedRawLru {
             if let Some(first) = self.entries.first_mut() {
                 *first = (path, data, next_seq);
             }
+        }
+    }
+
+    pub fn remove(&mut self, path: &Path) {
+        self.entries.retain(|(p, _, _)| p != path);
+        if self.pinned.as_deref() == Some(path) {
+            self.pinned = None;
         }
     }
 
@@ -838,6 +845,58 @@ impl DecodePool {
         cv.notify_one();
         true
     }
+
+    /// Removes `paths` from queued High/Low jobs and evicts them from the Tier 2 CPU LRU.
+    pub fn cancel_and_remove_paths(&self, paths: &HashSet<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut qs) = self.queue.0.lock() {
+            qs.high_queue.retain(|j| !paths.contains(&j.path));
+            qs.low_queue.retain(|j| !paths.contains(&j.path));
+        }
+        if let Ok(mut lru) = self.cpu_lru.lock() {
+            for p in paths {
+                lru.remove(p);
+            }
+        }
+    }
+
+    /// Waits up to `timeout` until none of `paths` remain active in `in_flight_paths`.
+    /// Returns `true` if all target paths are idle, `false` on timeout or lock failure.
+    pub fn wait_until_paths_idle(&self, paths: &HashSet<PathBuf>, timeout: Duration) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        let (lock, cv) = &*self.queue;
+        let Ok(mut qs) = lock.lock() else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let any_in_flight = paths.iter().any(|p| qs.in_flight_paths.contains_key(p));
+            if !any_in_flight {
+                return true;
+            }
+            if qs.shutdown {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match cv.wait_timeout(qs, remaining) {
+                Ok((guard, wait_res)) => {
+                    qs = guard;
+                    if wait_res.timed_out() {
+                        return !paths.iter().any(|p| qs.in_flight_paths.contains_key(p));
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
 }
 
 impl Drop for DecodePool {
@@ -971,16 +1030,21 @@ fn decode_worker_loop(
 fn finish_in_flight(queue: &Arc<(Mutex<QueueState>, Condvar)>, job: &DecodeJob) {
     let (lock, cv) = &**queue;
     if let Ok(mut qs) = lock.lock() {
+        let mut updated = false;
         if let Some(cnt) = qs.in_flight_paths.get_mut(&job.path) {
             if *cnt <= 1 {
                 qs.in_flight_paths.remove(&job.path);
             } else {
                 *cnt -= 1;
             }
+            updated = true;
         }
         if job.priority == DecodePriority::Low {
             qs.low_in_flight = qs.low_in_flight.saturating_sub(1);
-            cv.notify_one();
+            updated = true;
+        }
+        if updated {
+            cv.notify_all();
         }
     }
 }
@@ -989,7 +1053,6 @@ fn finish_in_flight(queue: &Arc<(Mutex<QueueState>, Condvar)>, job: &DecodeJob) 
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
 
     fn make_stub_decoded(path: &Path) -> DecodedRawData {
         DecodedRawData {
@@ -1146,5 +1209,138 @@ mod tests {
     fn default_cpu_lru_capacity_matches_device_types() {
         assert_eq!(default_cpu_lru_capacity(wgpu::DeviceType::DiscreteGpu), 4);
         assert_eq!(default_cpu_lru_capacity(wgpu::DeviceType::IntegratedGpu), 4);
+    }
+
+    #[test]
+    fn cancel_and_remove_paths_purges_queues_and_cpu_lru() {
+        let (tx, rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_c = Arc::clone(&gate);
+        let cancelled_calls = Arc::new(AtomicUsize::new(0));
+        let cancelled_calls_c = Arc::clone(&cancelled_calls);
+
+        let pool = DecodePool::with_decoder(
+            2,
+            4,
+            tx,
+            Arc::new(|| {}),
+            Arc::new(move |p: &Path| {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with("hold_") {
+                    let _ = started_tx.send(()); // Ignore if test already dropped receiver.
+                    let (lk, cv) = &*gate_c;
+                    let mut open = lk.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                } else if name == "cancel_me.NEF" {
+                    cancelled_calls_c.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(make_stub_decoded(p))
+            }),
+        );
+
+        let cached_path = PathBuf::from("cached.NEF");
+        let ag = pool.active_gen();
+        pool.submit_high(cached_path.clone(), ag, 1);
+        let out = rx.recv_timeout(Duration::from_secs(2)).expect("cached decode");
+        assert_eq!(out.tag, 1);
+        assert!(pool.has_cached_cpu(&cached_path));
+
+        // Occupy both worker threads with High jobs held at the gate.
+        pool.submit_high(PathBuf::from("hold_1.NEF"), ag, 2);
+        pool.submit_high(PathBuf::from("hold_2.NEF"), ag, 3);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first hold started");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second hold started");
+
+        // Enqueue target paths into both High and Low queues while workers are busy.
+        let target_q = PathBuf::from("cancel_me.NEF");
+        let keep_q = PathBuf::from("keep_me.NEF");
+        pool.submit_high(target_q.clone(), ag, 4);
+        let pg = pool.prefetch_gen();
+        assert!(pool.submit_low(target_q.clone(), pg, 5));
+        assert!(pool.submit_low(keep_q.clone(), pg, 6));
+
+        let mut remove_set = HashSet::new();
+        remove_set.insert(cached_path.clone());
+        remove_set.insert(target_q);
+        pool.cancel_and_remove_paths(&remove_set);
+
+        assert!(!pool.has_cached_cpu(&cached_path));
+
+        // Release workers and wait for remaining queued jobs to finish.
+        {
+            let (lk, cv) = &*gate;
+            let mut open = lk.lock().unwrap();
+            *open = true;
+            cv.notify_all();
+        }
+
+        let mut saw_keep = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(item) = rx.recv_timeout(Duration::from_millis(100)) {
+                if item.path == keep_q {
+                    saw_keep = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_keep);
+        assert_eq!(cancelled_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wait_until_paths_idle_waits_for_high_in_flight_and_respects_timeout() {
+        let (tx, _rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_c = Arc::clone(&gate);
+
+        let pool = DecodePool::with_decoder(
+            2,
+            2,
+            tx,
+            Arc::new(|| {}),
+            Arc::new(move |p: &Path| {
+                let _ = started_tx.send(()); // Ignore if test finished.
+                let (lk, cv) = &*gate_c;
+                let mut open = lk.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                Ok(make_stub_decoded(p))
+            }),
+        );
+
+        let target = PathBuf::from("in_flight_high.NEF");
+        let mut target_set = HashSet::new();
+        target_set.insert(target.clone());
+
+        let ag = pool.active_gen();
+        pool.submit_high(target, ag, 1);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered decoder");
+
+        // While High job is active, short timeout must return false.
+        assert!(!pool.wait_until_paths_idle(&target_set, Duration::from_millis(15)));
+
+        // Spawn a releaser thread to verify wait_until_paths_idle wakes on High finish.
+        let gate_rel = Arc::clone(&gate);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            let (lk, cv) = &*gate_rel;
+            let mut open = lk.lock().unwrap();
+            *open = true;
+            cv.notify_all();
+        });
+
+        assert!(pool.wait_until_paths_idle(&target_set, Duration::from_secs(2)));
     }
 }

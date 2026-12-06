@@ -35,8 +35,15 @@ use rawpicker::gdrive::{
 };
 use rawpicker::gpu_raw::export::{GpuExportEngine, GpuExportRequest};
 use rawpicker::gpu_raw::{GpuRawPaintCallback, GpuRawShared};
+use rawpicker::move_picked::{
+    execute_move_picked, execute_undo_batch, is_already_picked_subfolder,
+    open_folder_in_file_manager, scan_companions, BatchMoveManifest, CompanionScan,
+    MoveBatchSummary, MoveConfig, MoveProgress, PickedCandidate, UndoResult,
+    PICKED_SUBFOLDER_NAME,
+};
 use rawpicker::nef_writer::{self, NefExportReport};
 use rawpicker::optics::{self, Medium as OpticsMedium};
+use rawpicker::prefs::{load_prefs, save_prefs, CollisionPolicy, MoveMode, UserPrefs};
 use rawpicker::triage::{
     load_folder_triage, save_folder_triage, FolderTriageState, TriageMark,
 };
@@ -111,7 +118,8 @@ struct PhotoBadge {
 
 struct ThumbBatchRequest {
     batch_gen: u64,
-    paths: Vec<PathBuf>,
+    items: Vec<(usize, PathBuf)>,
+    compute_folder_size: bool,
 }
 
 struct ThumbSource {
@@ -421,6 +429,70 @@ enum ExportEvent {
     Finished(Result<NefExportReport, String>),
 }
 
+enum MovePickedScanEvent {
+    Finished {
+        gen_id: u64,
+        mode: MoveMode,
+        scan: Result<CompanionScan, String>,
+        gdrive_secret_present: bool,
+    },
+}
+
+enum MovePickedWorkerEvent {
+    Progress(MoveProgress),
+    Finished(MoveBatchSummary),
+}
+
+enum UndoMoveEvent {
+    Finished(UndoResult),
+}
+
+struct MovePickedDialogState {
+    open: bool,
+    prescan_gen: u64,
+    prescan_in_flight: bool,
+    prescan_rx: Option<mpsc::Receiver<MovePickedScanEvent>>,
+    companions: CompanionScan,
+    prescan_error: Option<String>,
+    gdrive_secret_present: bool,
+    running: bool,
+    cancel_flag: Arc<AtomicBool>,
+    progress: Option<MoveProgress>,
+    errors: Vec<String>,
+    rx: Option<mpsc::Receiver<MovePickedWorkerEvent>>,
+}
+
+impl Default for MovePickedDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            prescan_gen: 0,
+            prescan_in_flight: false,
+            prescan_rx: None,
+            companions: CompanionScan::default(),
+            prescan_error: None,
+            gdrive_secret_present: false,
+            running: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            progress: None,
+            errors: Vec::new(),
+            rx: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MoveResultBanner {
+    folder: PathBuf,
+    dest_folder: PathBuf,
+    moved_raw_count: usize,
+    bl_fixed_exported_count: usize,
+    summary_line: String,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    completion_card_eligible: bool,
+}
+
 /// Default Drive folder name for the backup root.
 const GDRIVE_DEFAULT_ROOT_NAME: &str = "rawpicker-backup";
 
@@ -689,6 +761,7 @@ struct RawPickerApp {
     thumbs: Vec<Option<egui::TextureHandle>>,
     thumb_sources: Vec<Option<ThumbSource>>,
     thumb_dirty: Vec<bool>,
+    thumb_attempted: Vec<bool>,
     thumbs_done: usize,
     active_thumb_gen: u64,
     thumb_gen: Arc<AtomicU64>,
@@ -744,8 +817,14 @@ struct RawPickerApp {
     export_evt_tx: mpsc::Sender<ExportEvent>,
     export_evt_rx: mpsc::Receiver<ExportEvent>,
 
+    prefs: UserPrefs,
     bl_export_dialog: BatchBlExportDialogState,
     jpg_export_dialog: ExportJpgDialogState,
+    move_picked_dialog: MovePickedDialogState,
+    last_move_manifest: Option<BatchMoveManifest>,
+    move_result_banner: Option<MoveResultBanner>,
+    undo_in_progress: bool,
+    undo_rx: Option<mpsc::Receiver<UndoMoveEvent>>,
     gdrive: GDriveDialogState,
     overflow_popover_open: bool,
     #[cfg(feature = "mcp")]
@@ -1015,6 +1094,7 @@ impl RawPickerApp {
             thumbs: Vec::new(),
             thumb_sources: Vec::new(),
             thumb_dirty: Vec::new(),
+            thumb_attempted: Vec::new(),
             thumbs_done: 0,
             active_thumb_gen: 0,
             thumb_gen,
@@ -1065,8 +1145,14 @@ impl RawPickerApp {
             export_status: None,
             export_evt_tx,
             export_evt_rx,
+            prefs: load_prefs(),
             bl_export_dialog: BatchBlExportDialogState::default(),
             jpg_export_dialog: ExportJpgDialogState::default(),
+            move_picked_dialog: MovePickedDialogState::default(),
+            last_move_manifest: None,
+            move_result_banner: None,
+            undo_in_progress: false,
+            undo_rx: None,
             gdrive: GDriveDialogState::default(),
             overflow_popover_open: false,
             #[cfg(feature = "mcp")]
@@ -1083,9 +1169,22 @@ impl RawPickerApp {
     }
 
     fn load_folder(&mut self, folder: PathBuf, select_file: Option<&Path>) {
+        self.load_folder_inner(folder, select_file, false);
+    }
+
+    fn load_folder_inner(
+        &mut self,
+        folder: PathBuf,
+        select_file: Option<&Path>,
+        preserve_move_feedback: bool,
+    ) {
         self.status_error = None;
         if self.folder.is_some() {
             self.save_current_triage();
+        }
+        if !preserve_move_feedback {
+            self.last_move_manifest = None;
+            self.move_result_banner = None;
         }
         self.folder_total_bytes = 0;
         match scan_raw_files(&folder) {
@@ -1139,6 +1238,7 @@ impl RawPickerApp {
                 self.thumbs = vec![None; self.files.len()];
                 self.thumb_sources = (0..self.files.len()).map(|_| None).collect();
                 self.thumb_dirty = vec![false; self.files.len()];
+                self.thumb_attempted = vec![false; self.files.len()];
                 self.header_tags = vec![None; self.files.len()];
                 self.file_caps = vec![None; self.files.len()];
                 self.file_capture_raw = vec![None; self.files.len()];
@@ -1156,9 +1256,10 @@ impl RawPickerApp {
                     return;
                 }
 
-                let _ = self.thumb_req_tx.send(ThumbBatchRequest {
+                let _ = self.thumb_req_tx.send(ThumbBatchRequest { // Ignore if thumbnail worker disconnected on shutdown.
                     batch_gen: self.active_thumb_gen,
-                    paths: self.files.clone(),
+                    items: self.files.iter().cloned().enumerate().collect(),
+                    compute_folder_size: true,
                 });
 
                 let idx = if let Some(target) = select_file {
@@ -2089,7 +2190,10 @@ impl RawPickerApp {
                     if batch_gen != self.active_thumb_gen {
                         continue;
                     }
-                    self.thumbs_done = (self.thumbs_done + 1).min(self.files.len());
+                    if index < self.thumb_attempted.len() {
+                        self.thumb_attempted[index] = true;
+                    }
+                    self.thumbs_done = self.thumb_attempted.iter().filter(|&&done| done).count();
                     if index < self.thumb_sources.len() {
                         self.thumb_dirty[index] = source.is_some();
                         self.thumb_sources[index] = source;
@@ -2706,8 +2810,8 @@ impl RawPickerApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        // Single-key shortcuts must not fire while typing or while the Google Drive window is open.
-        if self.gdrive.open || ctx.wants_keyboard_input() {
+        // Single-key shortcuts must not fire while typing or while a modal dialog is open.
+        if self.has_modal_dialog_open() || ctx.wants_keyboard_input() {
             return;
         }
 
@@ -3778,6 +3882,991 @@ impl RawPickerApp {
 }
 
 impl RawPickerApp {
+    fn any_batch_op_running(&self) -> bool {
+        self.bl_export_dialog.running
+            || self.jpg_export_dialog.running
+            || self.gdrive_busy()
+            || self.move_picked_dialog.running
+            || self.undo_in_progress
+    }
+
+    fn has_active_move_banner_for_folder(&self) -> bool {
+        self.move_result_banner
+            .as_ref()
+            .is_some_and(|b| self.folder.as_ref() == Some(&b.folder))
+    }
+
+    fn persist_prefs_async(&self) {
+        let prefs = self.prefs.clone();
+        thread::spawn(move || {
+            if let Err(err) = save_prefs(&prefs) {
+                eprintln!("Failed to save user preferences: {err}");
+            }
+        });
+    }
+
+    fn picked_items_and_bl_stats(&self) -> (Vec<PickedCandidate>, usize, usize) {
+        let mut candidates = Vec::new();
+        let mut confirmed_bl = 0usize;
+        let mut unchecked_z8_z9 = 0usize;
+
+        for (i, path) in self.files.iter().enumerate() {
+            if self.mark_for_idx(i) != TriageMark::Picked {
+                continue;
+            }
+            let already_bl_fixed = self.is_bl_fixed_path(path);
+            let known_z8_z9 = self
+                .file_caps
+                .get(i)
+                .and_then(|c| c.as_ref())
+                .map(|c| c.black_level_notch_fix);
+
+            let is_nef = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nef"));
+            if is_nef && !already_bl_fixed {
+                if self.has_bl_issue_path(path) {
+                    confirmed_bl += 1;
+                } else if self.analyzed_badges.get(path).is_none()
+                    && known_z8_z9 != Some(false)
+                {
+                    unchecked_z8_z9 += 1;
+                }
+            }
+
+            candidates.push(PickedCandidate {
+                path: path.clone(),
+                file_bytes: 0,
+                already_bl_fixed,
+                known_z8_z9,
+            });
+        }
+
+        (candidates, confirmed_bl, unchecked_z8_z9)
+    }
+
+    fn open_move_picked_dialog(&mut self, ctx: &egui::Context) {
+        self.move_picked_dialog.open = true;
+        self.move_picked_dialog.errors.clear();
+        self.move_picked_dialog.progress = None;
+        self.move_picked_dialog.prescan_error = None;
+        self.start_move_picked_prescan(ctx);
+    }
+
+    fn start_move_picked_prescan(&mut self, ctx: &egui::Context) {
+        let Some(source_folder) = self.folder.clone() else {
+            return;
+        };
+        let picked_raws: Vec<PathBuf> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.mark_for_idx(*i) == TriageMark::Picked)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let mode = self.prefs.move_mode;
+        self.move_picked_dialog.prescan_gen =
+            self.move_picked_dialog.prescan_gen.saturating_add(1);
+        let gen_id = self.move_picked_dialog.prescan_gen;
+        self.move_picked_dialog.prescan_in_flight = true;
+        self.move_picked_dialog.prescan_error = None;
+
+        let (tx, rx) = mpsc::channel();
+        self.move_picked_dialog.prescan_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let scan = scan_companions(&source_folder, &picked_raws, mode);
+            let gdrive_secret_present =
+                rawpicker::gdrive::client_secret_path().is_ok_and(|p| p.exists());
+            let _ = tx.send(MovePickedScanEvent::Finished { // Ignore if UI closed before pre-scan completed.
+                gen_id,
+                mode,
+                scan,
+                gdrive_secret_present,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn drain_move_picked_events(&mut self, ctx: &egui::Context) {
+        if let Some(ref rx) = self.move_picked_dialog.prescan_rx {
+            let mut finished = false;
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    MovePickedScanEvent::Finished {
+                        gen_id,
+                        mode,
+                        scan,
+                        gdrive_secret_present,
+                    } => {
+                        if gen_id == self.move_picked_dialog.prescan_gen
+                            && mode == self.prefs.move_mode
+                        {
+                            self.move_picked_dialog.prescan_in_flight = false;
+                            self.move_picked_dialog.gdrive_secret_present = gdrive_secret_present;
+                            match scan {
+                                Ok(s) => {
+                                    self.move_picked_dialog.companions = s;
+                                    self.move_picked_dialog.prescan_error = None;
+                                }
+                                Err(err) => {
+                                    self.move_picked_dialog.companions = CompanionScan::default();
+                                    self.move_picked_dialog.prescan_error = Some(err);
+                                }
+                            }
+                            finished = true;
+                        }
+                    }
+                }
+            }
+            if finished {
+                self.move_picked_dialog.prescan_rx = None;
+            }
+        }
+
+        let mut finished_summary: Option<MoveBatchSummary> = None;
+        if let Some(ref rx) = self.move_picked_dialog.rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    MovePickedWorkerEvent::Progress(p) => {
+                        self.move_picked_dialog.progress = Some(p);
+                    }
+                    MovePickedWorkerEvent::Finished(summary) => {
+                        self.move_picked_dialog.running = false;
+                        self.move_picked_dialog.progress = None;
+                        finished_summary = Some(summary);
+                    }
+                }
+            }
+        }
+
+        if let Some(summary) = finished_summary {
+            self.move_picked_dialog.rx = None;
+            self.apply_move_picked_summary(summary, ctx);
+        }
+    }
+
+    fn apply_move_picked_summary(&mut self, summary: MoveBatchSummary, ctx: &egui::Context) {
+        if self.folder.as_ref() == Some(&summary.source_folder) {
+            self.reconcile_after_move_picked(&summary);
+        }
+
+        self.last_move_manifest = summary.manifest.clone();
+
+        let summary_line = build_move_summary_line(&summary);
+        let completion_card_eligible = summary.mode == MoveMode::Move
+            && !summary.cancelled
+            && summary.errors.is_empty()
+            && summary.warnings.is_empty()
+            && (summary.moved_raw_count > 0 || summary.bl_fixed_exported_count > 0);
+
+        self.move_result_banner = Some(MoveResultBanner {
+            folder: summary.source_folder.clone(),
+            dest_folder: summary.dest_folder.clone(),
+            moved_raw_count: summary.moved_raw_count,
+            bl_fixed_exported_count: summary.bl_fixed_exported_count,
+            summary_line,
+            warnings: summary.warnings.clone(),
+            errors: summary.errors.clone(),
+            completion_card_eligible,
+        });
+
+        let any_done = summary.moved_raw_count
+            + summary.copied_raw_count
+            + summary.bl_fixed_exported_count
+            > 0;
+        if summary.errors.is_empty() || any_done || summary.cancelled {
+            self.move_picked_dialog.open = false;
+            self.move_picked_dialog.errors.clear();
+        } else {
+            self.move_picked_dialog.errors = summary.errors;
+        }
+        ctx.request_repaint();
+    }
+
+    fn reconcile_after_move_picked(&mut self, summary: &MoveBatchSummary) {
+        let moved_set: HashSet<PathBuf> = summary.moved_src_paths.iter().cloned().collect();
+
+        if !moved_set.is_empty() {
+            let prev_selected_idx = self.selected_idx;
+            let prev_selected_path = prev_selected_idx.and_then(|i| self.files.get(i)).cloned();
+            let old_len = self.files.len();
+            let new_cap = old_len.saturating_sub(moved_set.len());
+
+            let old_files = std::mem::take(&mut self.files);
+            let old_thumbs = std::mem::take(&mut self.thumbs);
+            let old_thumb_sources = std::mem::take(&mut self.thumb_sources);
+            let old_thumb_dirty = std::mem::take(&mut self.thumb_dirty);
+            let old_thumb_attempted = std::mem::take(&mut self.thumb_attempted);
+            let old_header_tags = std::mem::take(&mut self.header_tags);
+            let old_file_caps = std::mem::take(&mut self.file_caps);
+            let old_file_capture_raw = std::mem::take(&mut self.file_capture_raw);
+
+            self.files = Vec::with_capacity(new_cap);
+            self.thumbs = Vec::with_capacity(new_cap);
+            self.thumb_sources = Vec::with_capacity(new_cap);
+            self.thumb_dirty = Vec::with_capacity(new_cap);
+            self.thumb_attempted = Vec::with_capacity(new_cap);
+            self.header_tags = Vec::with_capacity(new_cap);
+            self.file_caps = Vec::with_capacity(new_cap);
+            self.file_capture_raw = Vec::with_capacity(new_cap);
+
+            let mut thumbs_it = old_thumbs.into_iter();
+            let mut sources_it = old_thumb_sources.into_iter();
+            let mut dirty_it = old_thumb_dirty.into_iter();
+            let mut attempted_it = old_thumb_attempted.into_iter();
+            let mut headers_it = old_header_tags.into_iter();
+            let mut caps_it = old_file_caps.into_iter();
+            let mut capture_it = old_file_capture_raw.into_iter();
+
+            for path in old_files {
+                let thumb = thumbs_it.next().unwrap_or(None);
+                let src = sources_it.next().unwrap_or(None);
+                let dirty = dirty_it.next().unwrap_or(false);
+                let attempted = attempted_it.next().unwrap_or(false);
+                let header = headers_it.next().unwrap_or(None);
+                let caps = caps_it.next().unwrap_or(None);
+                let capture_raw = capture_it.next().unwrap_or(None);
+                if moved_set.contains(&path) {
+                    continue;
+                }
+                self.files.push(path);
+                self.thumbs.push(thumb);
+                self.thumb_sources.push(src);
+                self.thumb_dirty.push(dirty);
+                self.thumb_attempted.push(attempted);
+                self.header_tags.push(header);
+                self.file_caps.push(caps);
+                self.file_capture_raw.push(capture_raw);
+            }
+
+            self.folder_total_bytes = self.folder_total_bytes.saturating_sub(summary.moved_raw_bytes);
+
+            self.cache.retain(|c| !moved_set.contains(&c.path));
+            for p in &moved_set {
+                self.analyzed_badges.remove(p);
+                self.raw_wb_temp_by_path.remove(p);
+                self.prefetch_in_flight.remove(p);
+                self.prefetch_failed.remove(p);
+                if let Some(name) = file_basename(p) {
+                    self.triage_state.marks.remove(&name);
+                    self.triage_state.bl_fixed_files.remove(&name);
+                }
+            }
+            self.gdrive.plan = None;
+
+            if self
+                .in_flight_path
+                .as_ref()
+                .is_some_and(|p| moved_set.contains(p))
+            {
+                self.in_flight_path = None;
+                self.loading_preview = false;
+                self.loading_analysis = false;
+            }
+            if self
+                .heatmap_in_flight
+                .as_ref()
+                .is_some_and(|(_, p, _)| moved_set.contains(p))
+            {
+                self.heatmap_in_flight = None;
+            }
+
+            self.selected_idx = if self.files.is_empty() {
+                None
+            } else if let Some(pos) = prev_selected_path
+                .as_ref()
+                .and_then(|p| self.files.iter().position(|f| f == p))
+            {
+                Some(pos)
+            } else {
+                prev_selected_idx.map(|i| i.min(self.files.len() - 1))
+            };
+            self.triage_state.last_selected_file = self
+                .selected_idx
+                .and_then(|i| self.files.get(i))
+                .and_then(|p| file_basename(p));
+        }
+
+        for name in &summary.bl_fixed_orig_basenames {
+            if summary.mode == MoveMode::Move {
+                self.triage_state.marks.remove(name);
+            }
+            self.triage_state.bl_fixed_files.insert(name.clone());
+        }
+
+        if !moved_set.is_empty() || !summary.bl_fixed_orig_basenames.is_empty() {
+            self.save_current_triage();
+        }
+
+        self.grid_cache_dirty = true;
+        self.refresh_grid_cache();
+        self.thumbs_done = self.thumb_attempted.iter().filter(|&&d| d).count();
+
+        let pending_thumbs: Vec<(usize, PathBuf)> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.thumb_attempted[*i])
+            .map(|(i, p)| (i, p.clone()))
+            .collect();
+        if !pending_thumbs.is_empty() {
+            self.active_thumb_gen = self
+                .thumb_gen
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            let _ = self.thumb_req_tx.send(ThumbBatchRequest { // Ignore if thumbnail worker disconnected on shutdown.
+                batch_gen: self.active_thumb_gen,
+                items: pending_thumbs,
+                compute_folder_size: false,
+            });
+        }
+    }
+
+    fn start_move_picked(&mut self, ctx: &egui::Context) {
+        if self.any_batch_op_running() {
+            self.move_picked_dialog.errors =
+                vec!["Wait for the active background operation to finish first.".to_string()];
+            return;
+        }
+        let Some(source_folder) = self.folder.clone() else {
+            return;
+        };
+        let (candidates, _, _) = self.picked_items_and_bl_stats();
+        if candidates.is_empty() {
+            self.move_picked_dialog.errors =
+                vec!["No Picked RAW files found to process.".to_string()];
+            return;
+        }
+
+        let target_set: HashSet<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
+        self.decode_pool.bump_active_gen();
+        self.decode_pool.bump_prefetch_gen();
+        self.active_job_id = self.active_job_id.saturating_add(1);
+        self.latest_job_id
+            .store(self.active_job_id, Ordering::Relaxed);
+        self.prefetch_job_id = self.prefetch_job_id.saturating_add(1);
+        self.active_thumb_gen = self
+            .thumb_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        self.decode_pool.cancel_and_remove_paths(&target_set);
+        if let Some(ref gpu_raw) = self.gpu_raw {
+            if target_set.iter().any(|p| gpu_raw.has_slot(p)) {
+                gpu_raw.clear_slots();
+            }
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        self.move_picked_dialog.cancel_flag = Arc::clone(&cancel_flag);
+        self.move_picked_dialog.rx = Some(rx);
+        self.move_picked_dialog.running = true;
+        self.move_picked_dialog.errors.clear();
+        self.move_picked_dialog.progress = Some(MoveProgress {
+            done: 0,
+            total: candidates.len(),
+            current_file: "Waiting for background decoders...".to_string(),
+        });
+
+        let prefs = self.prefs.clone();
+        let decode_pool = Arc::clone(&self.decode_pool);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let _idle = decode_pool.wait_until_paths_idle(&target_set, Duration::from_secs(2)); // Best-effort wait so Windows file locks release before moving.
+
+            let mut candidates = candidates;
+            for c in &mut candidates {
+                c.file_bytes = fs::metadata(&c.path).map(|m| m.len()).unwrap_or(0);
+            }
+            let picked_paths: Vec<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
+            let companions = match scan_companions(&source_folder, &picked_paths, prefs.move_mode) {
+                Ok(c) => c,
+                Err(err) => {
+                    let summary = MoveBatchSummary {
+                        source_folder: source_folder.clone(),
+                        dest_folder: source_folder.join(PICKED_SUBFOLDER_NAME),
+                        mode: prefs.move_mode,
+                        errors: vec![err],
+                        ..MoveBatchSummary::default()
+                    };
+                    let _ = tx.send(MovePickedWorkerEvent::Finished(summary)); // Ignore if UI closed.
+                    ctx_clone.request_repaint();
+                    return;
+                }
+            };
+
+            let config = MoveConfig {
+                source_folder,
+                candidates,
+                companions,
+                mode: prefs.move_mode,
+                collision: prefs.collision_policy,
+                include_sidecars: prefs.include_sidecars,
+                include_paired_jpg: prefs.include_paired_jpg,
+            };
+
+            let summary = execute_move_picked(&config, &cancel_flag, |progress| {
+                let _ = tx.send(MovePickedWorkerEvent::Progress(progress)); // Ignore if UI closed.
+                ctx_clone.request_repaint();
+            });
+            let _ = tx.send(MovePickedWorkerEvent::Finished(summary)); // Ignore if UI closed.
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_undo_move(&mut self, ctx: &egui::Context) {
+        if self.any_batch_op_running() {
+            return;
+        }
+        let Some(manifest) = self.last_move_manifest.clone() else {
+            return;
+        };
+
+        let (tx, rx) = mpsc::channel();
+        self.undo_in_progress = true;
+        self.undo_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let result = execute_undo_batch(&manifest);
+            let _ = tx.send(UndoMoveEvent::Finished(result)); // Ignore if UI closed.
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn drain_undo_move_events(&mut self) {
+        let mut finished: Option<UndoResult> = None;
+        if let Some(ref rx) = self.undo_rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    UndoMoveEvent::Finished(result) => {
+                        finished = Some(result);
+                    }
+                }
+            }
+        }
+        if let Some(result) = finished {
+            self.undo_in_progress = false;
+            self.undo_rx = None;
+            if result.errors.is_empty() {
+                self.last_move_manifest = None;
+            }
+            let summary_line = build_undo_summary_line(&result);
+            self.move_result_banner = Some(MoveResultBanner {
+                folder: result.source_folder.clone(),
+                dest_folder: result.dest_folder,
+                moved_raw_count: 0,
+                bl_fixed_exported_count: 0,
+                summary_line,
+                warnings: result.warnings,
+                errors: result.errors,
+                completion_card_eligible: false,
+            });
+            self.load_folder_inner(result.source_folder, None, true);
+        }
+    }
+
+    fn open_picked_subfolder_in_os(&mut self, dest: &Path) {
+        if let Err(err) = open_folder_in_file_manager(dest) {
+            if let Some(ref mut banner) = self.move_result_banner {
+                banner.errors.push(err.clone());
+            }
+            self.status_error = Some(err);
+        }
+    }
+
+    fn render_move_picked_window(&mut self, ctx: &egui::Context) {
+        if !self.move_picked_dialog.open {
+            return;
+        }
+        let Some(source_folder) = self.folder.clone() else {
+            self.move_picked_dialog.open = false;
+            return;
+        };
+
+        let (candidates, confirmed_bl, unchecked_z8_z9) = self.picked_items_and_bl_stats();
+        let picked_count = candidates.len();
+        let running = self.move_picked_dialog.running;
+        let already_in_picked = is_already_picked_subfolder(&source_folder);
+        let dest_preview = source_folder.join(PICKED_SUBFOLDER_NAME);
+
+        let title = match self.prefs.move_mode {
+            MoveMode::Move => "Move Picked RAWs",
+            MoveMode::Copy => "Copy Picked RAWs",
+        };
+        let subtitle = format!("{picked_count} Picked RAW(s) -> {PICKED_SUBFOLDER_NAME}/");
+
+        let mut trigger_run = false;
+        let mut close_clicked = false;
+        let mut mode_changed = false;
+        let mut prefs_changed = false;
+
+        let scrim_close = ui::widgets::show_studio_modal(
+            ctx,
+            "move_picked_modal",
+            480.0,
+            title,
+            &subtitle,
+            |ui| {
+                // Destination preview
+                ui.label(
+                    egui::RichText::new("Destination")
+                        .font(ui::theme::font_inter_medium(11.5))
+                        .color(ui::theme::ON_SURFACE_VARIANT),
+                );
+                egui::Frame::new()
+                    .fill(ui::theme::SURFACE_LOWEST)
+                    .stroke(egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(format!("{}/", dest_preview.display()))
+                                .font(ui::theme::font_mono(11.5))
+                                .color(ui::theme::ON_SURFACE),
+                        );
+                    });
+
+                if already_in_picked {
+                    egui::Frame::new()
+                        .fill(ui::theme::AMBER_CARD_BG)
+                        .stroke(egui::Stroke::new(1.0_f32, ui::theme::AMBER_BORDER))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "You are already inside {PICKED_SUBFOLDER_NAME}. Proceeding will create a nested {PICKED_SUBFOLDER_NAME}/ subfolder."
+                                ))
+                                .font(ui::theme::font_inter_medium(11.5))
+                                .color(ui::theme::AMBER),
+                            );
+                        });
+                }
+
+                // Mode selector
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Mode")
+                            .font(ui::theme::font_inter_medium(12.0))
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.push_id("move_mode_seg", |ui| {
+                            if ui::widgets::studio_segmented_control(
+                                ui,
+                                &mut self.prefs.move_mode,
+                                &[
+                                    (MoveMode::Move, None, "Move"),
+                                    (MoveMode::Copy, None, "Copy"),
+                                ],
+                                !running,
+                            ) {
+                                mode_changed = true;
+                                prefs_changed = true;
+                            }
+                        });
+                    });
+                });
+                let mode_desc = match self.prefs.move_mode {
+                    MoveMode::Move => "Moves Picked RAWs into _Picked_RAWs/ (supports Undo).",
+                    MoveMode::Copy => "Copies Picked RAWs into _Picked_RAWs/, leaving originals untouched.",
+                };
+                ui.label(
+                    egui::RichText::new(mode_desc)
+                        .font(ui::theme::font_inter_medium(11.0))
+                        .color(ui::theme::OUTLINE),
+                );
+
+                // Collision selector
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("If file exists")
+                            .font(ui::theme::font_inter_medium(12.0))
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.push_id("move_collision_seg", |ui| {
+                            if ui::widgets::studio_segmented_control(
+                                ui,
+                                &mut self.prefs.collision_policy,
+                                &[
+                                    (CollisionPolicy::Skip, None, "Skip existing"),
+                                    (CollisionPolicy::AutoRename, None, "Auto-rename (_1)"),
+                                ],
+                                !running,
+                            ) {
+                                prefs_changed = true;
+                            }
+                        });
+                    });
+                });
+
+                // Conditional companions section
+                if self.move_picked_dialog.prescan_in_flight {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new("Scanning sidecars and paired JPEGs...")
+                                .font(ui::theme::font_inter_medium(11.5))
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                        );
+                    });
+                } else {
+                    let scan = &self.move_picked_dialog.companions;
+                    if scan.sidecar_count > 0 {
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::Checkbox::new(
+                                    &mut self.prefs.include_sidecars,
+                                    format!(
+                                        "Include sidecars (.xmp / .dop) ({})",
+                                        scan.sidecar_count
+                                    ),
+                                ),
+                            )
+                            .changed()
+                        {
+                            prefs_changed = true;
+                        }
+                    }
+                    if scan.shared_stem_skipped_count > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} stem-matched companion(s) skipped in Move mode to protect unpicked RAW/DNG sharing the same stem.",
+                                scan.shared_stem_skipped_count
+                            ))
+                            .font(ui::theme::font_inter_medium(11.0))
+                            .color(ui::theme::AMBER),
+                        );
+                    }
+                    if scan.paired_jpg_count > 0 {
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::Checkbox::new(
+                                    &mut self.prefs.include_paired_jpg,
+                                    format!(
+                                        "Include paired JPEGs (.jpg / .jpeg) ({})",
+                                        scan.paired_jpg_count
+                                    ),
+                                ),
+                            )
+                            .changed()
+                        {
+                            prefs_changed = true;
+                        }
+                    }
+                }
+
+                if let Some(ref err) = self.move_picked_dialog.prescan_error {
+                    ui.label(
+                        egui::RichText::new(err)
+                            .font(ui::theme::font_inter_medium(11.5))
+                            .color(ui::theme::REJECT),
+                    );
+                }
+
+                // Auto BL-Fix info section
+                if confirmed_bl > 0 || unchecked_z8_z9 > 0 {
+                    let orig_marking_note = if self.prefs.move_mode == MoveMode::Move {
+                        "marking originals BL Fixed + Unmarked"
+                    } else {
+                        "marking originals BL Fixed"
+                    };
+                    egui::Frame::new()
+                        .fill(ui::theme::AMBER_CARD_BG)
+                        .stroke(egui::Stroke::new(1.0_f32, ui::theme::AMBER_BORDER))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Auto BL-Fix: Nikon Z8/Z9 Lossless NEFs triggering the -1 LSB black-level notch export as {{stem}}_BLFixed.NEF while keeping originals intact in the parent folder ({orig_marking_note})."
+                                ))
+                                .font(ui::theme::font_inter_medium(11.5))
+                                .color(ui::theme::ON_SURFACE),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Confirmed BL-Issue: {confirmed_bl} · Unchecked Z8/Z9: {unchecked_z8_z9}"
+                                ))
+                                .font(ui::theme::font_mono(11.0))
+                                .color(ui::theme::AMBER),
+                            );
+                        });
+                }
+
+                if self.move_picked_dialog.gdrive_secret_present
+                    && self.prefs.move_mode == MoveMode::Move
+                {
+                    ui.label(
+                        egui::RichText::new(
+                            "Note: Google Drive backup only scans the current folder (subfolders excluded).",
+                        )
+                        .font(ui::theme::font_inter_medium(11.0))
+                        .color(ui::theme::OUTLINE),
+                    );
+                }
+
+                if running {
+                    if let Some(ref prog) = self.move_picked_dialog.progress {
+                        let frac = if prog.total > 0 {
+                            (prog.done as f32 / prog.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!("{}/{}", prog.done, prog.total)),
+                        );
+                        if !prog.current_file.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&prog.current_file)
+                                    .font(ui::theme::font_mono(11.0))
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                        }
+                    }
+                }
+
+                if !self.move_picked_dialog.errors.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("move_picked_errors_scroll")
+                        .max_height(96.0)
+                        .show(ui, |ui| {
+                            for err in &self.move_picked_dialog.errors {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .font(ui::theme::font_inter_medium(11.5))
+                                        .color(ui::theme::REJECT),
+                                );
+                            }
+                        });
+                }
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{picked_count} Picked"))
+                            .font(ui::theme::font_mono(11.5))
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let verb = match self.prefs.move_mode {
+                            MoveMode::Move => "Move",
+                            MoveMode::Copy => "Copy",
+                        };
+                        let action_label = if running {
+                            match self.prefs.move_mode {
+                                MoveMode::Move => "Moving...".to_string(),
+                                MoveMode::Copy => "Copying...".to_string(),
+                            }
+                        } else {
+                            format!(
+                                "{verb} {picked_count} RAW{}",
+                                if picked_count == 1 { "" } else { "s" }
+                            )
+                        };
+                        let can_start = !running
+                            && picked_count > 0
+                            && !self.bl_export_dialog.running
+                            && !self.jpg_export_dialog.running
+                            && !self.gdrive_busy()
+                            && !self.undo_in_progress;
+
+                        if ui::widgets::studio_cta_button(
+                            ui,
+                            &action_label,
+                            Some(ui::icons::Icon::Folder),
+                            can_start,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            trigger_run = true;
+                        }
+
+                        if running {
+                            if ui.button("Cancel").clicked() {
+                                self.move_picked_dialog
+                                    .cancel_flag
+                                    .store(true, Ordering::Relaxed);
+                            }
+                        } else if ui.button("Cancel").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            },
+        );
+
+        if prefs_changed {
+            self.persist_prefs_async();
+        }
+        if mode_changed {
+            self.start_move_picked_prescan(ctx);
+        }
+        if trigger_run {
+            self.start_move_picked(ctx);
+        }
+        if (scrim_close && !running) || close_clicked {
+            self.move_picked_dialog.open = false;
+        }
+    }
+
+    fn render_move_result_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(banner) = self.move_result_banner.clone() else {
+            return;
+        };
+        if self.folder.as_ref() != Some(&banner.folder) {
+            return;
+        }
+
+        let (bg, border) = if !banner.errors.is_empty() {
+            (ui::theme::REJECT_TINT_BG, ui::theme::REJECT_TINT_BORDER)
+        } else if !banner.warnings.is_empty() {
+            (ui::theme::AMBER_CARD_BG, ui::theme::AMBER_BORDER)
+        } else {
+            (ui::theme::PRIMARY_TINT_BG, ui::theme::PRIMARY_TINT_BORDER)
+        };
+
+        let can_undo = self
+            .last_move_manifest
+            .as_ref()
+            .is_some_and(|m| m.source_folder == banner.folder)
+            && !self.any_batch_op_running();
+
+        egui::Frame::new()
+            .fill(bg)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .inner_margin(egui::Margin::symmetric(16, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&banner.summary_line)
+                            .font(ui::theme::font_inter_semibold(12.0))
+                            .color(ui::theme::ON_SURFACE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui::widgets::studio_icon_button(
+                            ui,
+                            ui::icons::Icon::Close,
+                            false,
+                            "Dismiss",
+                        )
+                        .clicked()
+                        {
+                            self.move_result_banner = None;
+                        }
+                        if self
+                            .last_move_manifest
+                            .as_ref()
+                            .is_some_and(|m| m.source_folder == banner.folder)
+                        {
+                            let undo_label = if self.undo_in_progress {
+                                "Undoing..."
+                            } else {
+                                "Undo Move"
+                            };
+                            if ui.add_enabled(can_undo, egui::Button::new(undo_label)).clicked() {
+                                self.start_undo_move(ctx);
+                            }
+                        }
+                        if ui
+                            .button(format!("Open {PICKED_SUBFOLDER_NAME}"))
+                            .clicked()
+                        {
+                            self.open_picked_subfolder_in_os(&banner.dest_folder);
+                        }
+                    });
+                });
+
+                if !banner.warnings.is_empty() || !banner.errors.is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("move_banner_details_scroll")
+                        .max_height(72.0)
+                        .show(ui, |ui| {
+                            for warn in &banner.warnings {
+                                ui.label(
+                                    egui::RichText::new(warn)
+                                        .font(ui::theme::font_inter_medium(11.0))
+                                        .color(ui::theme::AMBER),
+                                );
+                            }
+                            for err in &banner.errors {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .font(ui::theme::font_inter_medium(11.0))
+                                        .color(ui::theme::REJECT),
+                                );
+                            }
+                        });
+                }
+            });
+    }
+}
+
+fn build_move_summary_line(summary: &MoveBatchSummary) -> String {
+    let mut parts = Vec::new();
+    if summary.mode == MoveMode::Move {
+        parts.push(format!("Moved {}", summary.moved_raw_count));
+    } else {
+        parts.push(format!("Copied {}", summary.copied_raw_count));
+    }
+    if summary.bl_fixed_exported_count > 0 {
+        parts.push(format!("BL-Fixed {}", summary.bl_fixed_exported_count));
+    }
+    if summary.sidecars_processed > 0 {
+        parts.push(format!("Sidecars {}", summary.sidecars_processed));
+    }
+    if summary.jpgs_processed > 0 {
+        parts.push(format!("JPGs {}", summary.jpgs_processed));
+    }
+    if summary.skipped_count > 0 {
+        parts.push(format!("Skipped {}", summary.skipped_count));
+    }
+    let prefix = if summary.cancelled {
+        "Cancelled · "
+    } else {
+        ""
+    };
+    format!("{prefix}{} -> {PICKED_SUBFOLDER_NAME}/", parts.join(" · "))
+}
+
+fn build_undo_summary_line(result: &UndoResult) -> String {
+    let mut parts = vec![format!("Restored {} RAW(s)", result.restored_raw_count)];
+    if result.restored_companion_count > 0 {
+        parts.push(format!(
+            "{} companion(s)",
+            result.restored_companion_count
+        ));
+    }
+    if result.removed_bl_exports > 0 {
+        parts.push(format!(
+            "removed {} BL-Fixed export(s)",
+            result.removed_bl_exports
+        ));
+    }
+    if result.skipped_count > 0 {
+        parts.push(format!("{} skipped", result.skipped_count));
+    }
+    format!("Undo complete: {}", parts.join(" · "))
+}
+
+impl RawPickerApp {
     fn gdrive_busy(&self) -> bool {
         self.gdrive.busy_label.is_some() || self.gdrive.account_loading
     }
@@ -4157,6 +5246,7 @@ impl RawPickerApp {
                         selection_changed = true;
                     }
                 }
+                ui.weak("Current folder only (subfolders excluded)");
             });
         });
         if selection_changed {
@@ -4355,6 +5445,8 @@ impl eframe::App for RawPickerApp {
         self.drain_export_events();
         self.drain_batch_bl_export_events();
         self.drain_jpg_export_events();
+        self.drain_move_picked_events(ctx);
+        self.drain_undo_move_events();
         self.drain_gdrive_events();
         self.handle_dropped_files(ctx);
         self.refresh_grid_cache();
@@ -4367,7 +5459,11 @@ impl eframe::App for RawPickerApp {
         // Bottom Status Bar (36px, #111317, 1px #262930 top hairline — DESIGN.md §4.2)
         self.render_status_bar(ctx);
 
-        if self.files.is_empty() {
+        let show_empty_grid_after_move = self.files.is_empty()
+            && self.view_mode == ViewMode::Grid
+            && self.has_active_move_banner_for_folder();
+
+        if self.files.is_empty() && !show_empty_grid_after_move {
             // Empty & Welcome State (DESIGN.md §5.8): hide Inspector & Filmstrip
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(ui::theme::SURFACE_LOWEST))
@@ -4448,6 +5544,7 @@ impl eframe::App for RawPickerApp {
         self.render_gdrive_window(ctx);
         self.render_batch_bl_export_window(ctx);
         self.render_export_jpg_window(ctx);
+        self.render_move_picked_window(ctx);
 
         #[cfg(feature = "mcp")]
         if let Some(mcp) = self.mcp.as_mut() {
@@ -5201,7 +6298,10 @@ impl RawPickerApp {
     }
 
     fn has_modal_dialog_open(&self) -> bool {
-        self.gdrive.open || self.bl_export_dialog.open || self.jpg_export_dialog.open
+        self.gdrive.open
+            || self.bl_export_dialog.open
+            || self.jpg_export_dialog.open
+            || self.move_picked_dialog.open
     }
 
     fn is_folder_drop_enabled(&self) -> bool {
@@ -5720,7 +6820,7 @@ impl RawPickerApp {
     }
 
     fn render_grid_view(&mut self, ui: &mut egui::Ui) {
-        if self.files.is_empty() {
+        if self.files.is_empty() && !self.has_active_move_banner_for_folder() {
             self.render_welcome_state(ui);
             return;
         }
@@ -5741,7 +6841,7 @@ impl RawPickerApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                            // Sort dropdown
+                            // Sort dropdown (rightmost)
                             let prev_sort = self.sort_mode;
                             egui::ComboBox::from_id_salt("grid_sort_combo")
                                 .width(136.0)
@@ -5756,7 +6856,48 @@ impl RawPickerApp {
                                 self.scroll_grid_to_selected = true;
                             }
 
+                            // Move / Copy Picked CTA (adjacent to Sort dropdown)
+                            let (_, picked_count, _, _) = self.triage_counts();
+                            let move_btn_label = match self.prefs.move_mode {
+                                MoveMode::Move => format!("Move Picked ({picked_count})..."),
+                                MoveMode::Copy => format!("Copy Picked ({picked_count})..."),
+                            };
+                            let batch_busy = self.any_batch_op_running();
+                            let move_btn_enabled = picked_count > 0 && !batch_busy;
+                            let move_btn_resp = ui::widgets::studio_cta_button(
+                                ui,
+                                &move_btn_label,
+                                Some(ui::icons::Icon::Folder),
+                                move_btn_enabled,
+                                false,
+                            );
+                            let move_btn_resp = if picked_count == 0 {
+                                move_btn_resp
+                                    .on_disabled_hover_text("Mark photos as Picked [P] first")
+                            } else if batch_busy {
+                                move_btn_resp.on_disabled_hover_text(
+                                    "Wait for the active background operation to finish",
+                                )
+                            } else {
+                                move_btn_resp.on_hover_text(
+                                    "Organize Picked RAWs into _Picked_RAWs/ with auto Z8/Z9 BL fix",
+                                )
+                            };
+                            if move_btn_resp.clicked() {
+                                self.open_move_picked_dialog(ui.ctx());
+                            }
+
                             if self.bl_issue_count > 0 {
+                                let (div_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(1.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    div_rect,
+                                    egui::CornerRadius::ZERO,
+                                    ui::theme::OUTLINE_VARIANT,
+                                );
+
                                 let bl_btn = egui::Button::new(
                                     egui::RichText::new(format!(
                                         "Export Fixed NEF ({})",
@@ -5790,22 +6931,129 @@ impl RawPickerApp {
 
         self.refresh_grid_cache();
         let visible = self.visible_indices();
+        let completion_card_info = self
+            .move_result_banner
+            .as_ref()
+            .filter(|b| {
+                self.triage_filter == TriageFilter::Picked
+                    && visible.is_empty()
+                    && b.completion_card_eligible
+                    && self.folder.as_ref() == Some(&b.folder)
+            })
+            .cloned();
+
+        if completion_card_info.is_none() {
+            self.render_move_result_banner(ui, ui.ctx());
+        }
+
         if visible.is_empty() {
-            ui.centered_and_justified(|ui| {
+            if let Some(info) = completion_card_info {
+                let has_undo_manifest = self
+                    .last_move_manifest
+                    .as_ref()
+                    .is_some_and(|m| m.source_folder == info.folder);
+                let can_undo = has_undo_manifest && !self.any_batch_op_running();
+                let card_w = 460.0_f32.min((ui.available_width() - 32.0).max(260.0));
                 ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.label(
-                        egui::RichText::new("No photos match the current triage filter.")
-                            .color(ui::theme::ON_SURFACE_VARIANT),
-                    );
-                    ui.add_space(10.0);
-                    if ui::widgets::studio_toggle_pill(ui, "Reset Filters", None, true, true)
-                        .clicked()
-                    {
-                        self.set_triage_filter(TriageFilter::All);
-                    }
+                    ui.add_space(56.0);
+                    egui::Frame::new()
+                        .fill(ui::theme::SURFACE_LOW)
+                        .stroke(egui::Stroke::new(1.0_f32, ui::theme::PRIMARY_TINT_BORDER))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(28, 24))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 56.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Moved {} · BL-Fixed {} to {PICKED_SUBFOLDER_NAME}/",
+                                        info.moved_raw_count, info.bl_fixed_exported_count
+                                    ))
+                                    .font(ui::theme::font_inter_semibold(15.0))
+                                    .color(ui::theme::PRIMARY),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "All Picked RAW photos have been organized into the subfolder.",
+                                    )
+                                    .font(ui::theme::font_inter_medium(12.0))
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                                );
+                                ui.add_space(16.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                    if ui::widgets::studio_cta_button(
+                                        ui,
+                                        &format!("Open {PICKED_SUBFOLDER_NAME}"),
+                                        Some(ui::icons::Icon::Folder),
+                                        true,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.open_picked_subfolder_in_os(&info.dest_folder);
+                                    }
+                                    if ui::widgets::studio_toggle_pill(
+                                        ui,
+                                        "Show All",
+                                        None,
+                                        false,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_triage_filter(TriageFilter::All);
+                                    }
+                                    if has_undo_manifest {
+                                        let undo_label = if self.undo_in_progress {
+                                            "Undoing..."
+                                        } else {
+                                            "Undo Move"
+                                        };
+                                        if ui
+                                            .add_enabled(can_undo, egui::Button::new(undo_label))
+                                            .clicked()
+                                        {
+                                            self.start_undo_move(ui.ctx());
+                                        }
+                                    }
+                                });
+                            });
+                        });
                 });
-            });
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(60.0);
+                        if self.files.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "All RAW photos have been moved out of this folder.",
+                                )
+                                .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("No photos match the current triage filter.")
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                            ui.add_space(10.0);
+                            if ui::widgets::studio_toggle_pill(
+                                ui,
+                                "Reset Filters",
+                                None,
+                                true,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.set_triage_filter(TriageFilter::All);
+                            }
+                        }
+                    });
+                });
+            }
             return;
         }
 
@@ -9551,26 +10799,28 @@ fn thumb_worker_loop(
             continue;
         }
 
-        // Compute total folder byte size off the UI thread.
-        let mut total_bytes = 0u64;
-        for path in &req.paths {
-            if thumb_gen.load(Ordering::Relaxed) != batch_gen {
-                break;
+        // Compute total folder byte size off the UI thread when requested.
+        if req.compute_folder_size {
+            let mut total_bytes = 0u64;
+            for (_, path) in &req.items {
+                if thumb_gen.load(Ordering::Relaxed) != batch_gen {
+                    break;
+                }
+                total_bytes = total_bytes
+                    .saturating_add(fs::metadata(path).map(|m| m.len()).unwrap_or(0));
             }
-            total_bytes = total_bytes
-                .saturating_add(fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+            if thumb_gen.load(Ordering::Relaxed) != batch_gen {
+                continue;
+            }
+            let _ = evt_tx.send(ThumbEvent::FolderSize { // Ignore if UI thread exited.
+                batch_gen,
+                total_bytes,
+            });
+            egui_ctx.request_repaint();
         }
-        if thumb_gen.load(Ordering::Relaxed) != batch_gen {
-            continue;
-        }
-        let _ = evt_tx.send(ThumbEvent::FolderSize {
-            batch_gen,
-            total_bytes,
-        });
-        egui_ctx.request_repaint();
 
         let repaint_state = Mutex::new((0usize, Instant::now()));
-        let process_item = |(index, path): (usize, &PathBuf)| {
+        let process_item = |(index, path): &(usize, PathBuf)| {
             if thumb_gen.load(Ordering::Relaxed) != batch_gen {
                 return;
             }
@@ -9578,9 +10828,9 @@ fn thumb_worker_loop(
             if thumb_gen.load(Ordering::Relaxed) != batch_gen {
                 return;
             }
-            let _ = evt_tx.send(ThumbEvent::Ready {
+            let _ = evt_tx.send(ThumbEvent::Ready { // Ignore if UI thread exited.
                 batch_gen,
-                index,
+                index: *index,
                 source,
                 exif,
             });
@@ -9603,10 +10853,10 @@ fn thumb_worker_loop(
 
         if let Some(ref pool) = thumb_pool {
             pool.install(|| {
-                req.paths.par_iter().enumerate().for_each(process_item);
+                req.items.par_iter().for_each(process_item);
             });
         } else {
-            req.paths.iter().enumerate().for_each(process_item);
+            req.items.iter().for_each(process_item);
         }
 
         if thumb_gen.load(Ordering::Relaxed) == batch_gen {
