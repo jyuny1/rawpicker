@@ -1541,10 +1541,16 @@ pub(crate) mod test_util {
             }
         }
 
+        drop(emit_bits);
+
         // Pad remaining bits with 1s (forces 0xFF 0x00 stuffing when needed) and append EOI.
         if bitcnt > 0 {
             let pad = 8 - bitcnt;
-            emit_bits((1u32 << pad) - 1, pad, &mut out);
+            let byte = (((bitbuf << pad) | ((1u64 << pad) - 1)) & 0xFF) as u8;
+            out.push(byte);
+            if byte == 0xFF {
+                out.push(0x00);
+            }
         }
         out.extend_from_slice(&[0xFF, 0xD9]);
         out
