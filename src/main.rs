@@ -5967,16 +5967,25 @@ impl RawPickerApp {
             "Color Profiles (DCP)",
             "Camera-matching .dcp library & Adobe CameraRaw import",
             |ui| {
+                let max_body_h = (ctx.content_rect().height() - 180.0).clamp(320.0, 620.0);
                 egui::ScrollArea::vertical()
-                    .max_height(460.0)
+                    .max_height(max_body_h)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         self.render_dcp_modal_contents(ui, ctx);
                     });
             },
             |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!busy, egui::Button::new("Close")).clicked() {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("Close").min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
                             close_clicked = true;
                         }
                     });
@@ -6001,6 +6010,8 @@ impl RawPickerApp {
 
         // ── Section 1: Current Library ─────────────────────────────────────────
         ui::widgets::studio_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             ui.label(
                 egui::RichText::new("CURRENT LIBRARY")
                     .font(ui::theme::font_inter_semibold(10.5))
@@ -6037,13 +6048,19 @@ impl RawPickerApp {
 
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Open Folder"))
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Open Folder").min_size(egui::vec2(0.0, 28.0)),
+                    )
                     .clicked()
                 {
                     open_folder_clicked = true;
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Rebuild Index"))
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Rebuild Index").min_size(egui::vec2(0.0, 28.0)),
+                    )
                     .clicked()
                 {
                     rebuild_clicked = true;
@@ -6051,10 +6068,10 @@ impl RawPickerApp {
             });
         });
 
-        ui.add_space(6.0);
-
         // ── Section 2: Adobe CameraRaw ─────────────────────────────────────────
         ui::widgets::studio_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             ui.label(
                 egui::RichText::new("ADOBE CAMERARAW")
                     .font(ui::theme::font_inter_semibold(10.5))
@@ -6094,15 +6111,18 @@ impl RawPickerApp {
                         ui,
                         "Import from Adobe",
                         None,
-                        false,
                         !busy,
+                        false,
                     )
                     .clicked()
                     {
                         import_adobe_clicked = true;
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Re-scan"))
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new("Re-scan").min_size(egui::vec2(0.0, 28.0)),
+                        )
                         .clicked()
                     {
                         rescan_clicked = true;
@@ -6130,15 +6150,18 @@ impl RawPickerApp {
                         ui,
                         "Download Adobe DNG Converter",
                         None,
-                        false,
                         !busy,
+                        false,
                     )
                     .clicked()
                     {
                         download_dng_clicked = true;
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Re-scan"))
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new("Re-scan").min_size(egui::vec2(0.0, 28.0)),
+                        )
                         .clicked()
                     {
                         rescan_clicked = true;
@@ -6147,7 +6170,7 @@ impl RawPickerApp {
             }
 
             if self.dcp_modal.importing {
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 if let Some(ref prog) = self.dcp_modal.progress {
                     let frac = if prog.total > 0 {
                         (prog.processed as f32 / prog.total as f32).clamp(0.0, 1.0)
@@ -6164,25 +6187,42 @@ impl RawPickerApp {
                     } else {
                         "Scanning profiles...".to_string()
                     };
-                    ui.add(egui::ProgressBar::new(frac).text(text));
-                    if !prog.current_file.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&prog.current_file)
-                                .font(ui::theme::font_mono(10.5))
-                                .color(ui::theme::OUTLINE),
-                        );
-                    }
-                }
-                if ui.button("Cancel").clicked() {
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(text)
+                            .desired_height(20.0)
+                            .fill(ui::theme::PRIMARY_CONTAINER),
+                    );
+                    ui.horizontal(|ui| {
+                        if !prog.current_file.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&prog.current_file)
+                                    .font(ui::theme::font_mono(10.5))
+                                    .color(ui::theme::OUTLINE),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::Button::new("Cancel").min_size(egui::vec2(0.0, 24.0)))
+                                .clicked()
+                            {
+                                cancel_clicked = true;
+                            }
+                        });
+                    });
+                } else if ui
+                    .add(egui::Button::new("Cancel").min_size(egui::vec2(0.0, 24.0)))
+                    .clicked()
+                {
                     cancel_clicked = true;
                 }
             }
         });
 
-        ui.add_space(6.0);
-
         // ── Section 3: Custom Import ───────────────────────────────────────────
         ui::widgets::studio_card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             ui.label(
                 egui::RichText::new("CUSTOM IMPORT")
                     .font(ui::theme::font_inter_semibold(10.5))
@@ -6195,13 +6235,19 @@ impl RawPickerApp {
             );
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Import from Folder..."))
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Import from Folder...").min_size(egui::vec2(0.0, 28.0)),
+                    )
                     .clicked()
                 {
                     import_folder_clicked = true;
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Import .dcp Files..."))
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Import .dcp Files...").min_size(egui::vec2(0.0, 28.0)),
+                    )
                     .clicked()
                 {
                     import_files_clicked = true;
