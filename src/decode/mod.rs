@@ -1,0 +1,899 @@
+//! Isolated background RAW decode pool, Tier 2 CPU decoded-RAW LRU cache, and
+//! direction-adaptive prefetch scheduling.
+//!
+//! Design goals:
+//! - Keep RAW decoding completely isolated from the thumbnail pool and from the UI thread.
+//! - Guarantee High-priority (active photo) decodes preempt Low-priority (prefetch) decodes
+//!   with at least one worker thread always available for High-priority work.
+//! - Decode Bayer `u16` pixels once without mutating them, running non-mutating 4-bin
+//!   black-level notch detection (`black_level_fix::detect_black_level_4bin`) on supported
+//!   Nikon Z8/Z9 bodies so toggling BL-Fix ON/OFF never re-decodes from disk.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use rawler::decoders::RawDecodeParams;
+use rawler::rawsource::RawSource;
+use rawler::RawImageData;
+
+use crate::black_level_fix::{self, BlackLevelFixResult};
+use crate::focus::BayerLayout;
+use crate::focus_gpu::RawDevelopParams;
+use crate::meta::{self, quirks, NikonExifSummary};
+use crate::wb;
+
+/// Decoded, unmutated 16-bit Bayer RAW frame and associated metadata.
+/// Safe to share via `Arc` between Tier 2 CPU LRU, GPU uploader, and on-demand Focus Analysis.
+#[derive(Clone)]
+pub struct DecodedRawData {
+    pub path: PathBuf,
+    pub pixels: Arc<Vec<u16>>,
+    pub width: usize,
+    pub height: usize,
+    pub crop_rect: (usize, usize, usize, usize),
+    pub dev_params: RawDevelopParams,
+    pub exif: NikonExifSummary,
+    pub black_level: u16,
+    pub bl_fix: Option<BlackLevelFixResult>,
+    pub bl_fix_ms: Option<f64>,
+    pub as_shot_kelvin: Option<f32>,
+    pub orientation: u16,
+    pub decode_ms: f64,
+}
+
+impl DecodedRawData {
+    /// Returns per-quadrant black-level notch thresholds to pass to GPU shaders when
+    /// `bl_fix_enabled` is true, or `[0; 4]` when disabled / not triggered.
+    pub fn effective_bl_thresholds(&self, bl_fix_enabled: bool) -> [u32; 4] {
+        if !bl_fix_enabled {
+            return [0; 4];
+        }
+        match self.bl_fix.as_ref() {
+            Some(res) if res.applied => [
+                res.thresholds[0] as u32,
+                res.thresholds[1] as u32,
+                res.thresholds[2] as u32,
+                res.thresholds[3] as u32,
+            ],
+            _ => [0; 4],
+        }
+    }
+}
+
+/// Default Tier 2 CPU decoded-RAW LRU capacity based on GPU device type.
+/// Integrated GPUs use a smaller VRAM slot ring (2) so they keep a slightly larger CPU LRU (4).
+pub fn default_cpu_lru_capacity(device_type: wgpu::DeviceType) -> usize {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 3,
+        _ => 4,
+    }
+}
+
+/// Direction-adaptive prefetch candidate indices (up to 3 neighbors).
+/// - `last_dir >= 0` (forward / initial): `[+1, +2, -1]`
+/// - `last_dir < 0` (backward): `[-1, -2, +1]`
+pub fn prefetch_candidates(current_pos: usize, len: usize, last_dir: i8) -> Vec<usize> {
+    if len <= 1 || current_pos >= len {
+        return Vec::new();
+    }
+    let offsets: [isize; 3] = if last_dir >= 0 {
+        [1, 2, -1]
+    } else {
+        [-1, -2, 1]
+    };
+    let mut out = Vec::with_capacity(3);
+    for off in offsets {
+        let candidate = current_pos as isize + off;
+        if candidate >= 0 && (candidate as usize) < len {
+            let idx = candidate as usize;
+            if idx != current_pos && !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+    }
+    out
+}
+
+/// Tier 2 CPU decoded-RAW LRU cache keyed by file path (independent of BL-Fix toggle).
+pub struct DecodedRawLru {
+    capacity: usize,
+    entries: Vec<(PathBuf, Arc<DecodedRawData>, u64)>,
+    pinned: Option<PathBuf>,
+    seq: u64,
+}
+
+impl DecodedRawLru {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            entries: Vec::with_capacity(cap),
+            pinned: None,
+            seq: 1,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn pin(&mut self, path: Option<PathBuf>) {
+        self.pinned = path.clone();
+        if let Some(ref p) = path {
+            let next_seq = self.seq.wrapping_add(1);
+            self.seq = next_seq;
+            if let Some(entry) = self.entries.iter_mut().find(|(ep, _, _)| ep == p) {
+                entry.2 = next_seq;
+            }
+        }
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.entries.iter().any(|(p, _, _)| p == path)
+    }
+
+    pub fn get(&mut self, path: &Path) -> Option<Arc<DecodedRawData>> {
+        let next_seq = self.seq.wrapping_add(1);
+        self.seq = next_seq;
+        let entry = self.entries.iter_mut().find(|(p, _, _)| p == path)?;
+        entry.2 = next_seq;
+        Some(Arc::clone(&entry.1))
+    }
+
+    pub fn insert(&mut self, path: PathBuf, data: Arc<DecodedRawData>) {
+        let next_seq = self.seq.wrapping_add(1);
+        self.seq = next_seq;
+        if let Some(existing) = self.entries.iter_mut().find(|(p, _, _)| *p == path) {
+            existing.1 = data;
+            existing.2 = next_seq;
+            return;
+        }
+        if self.entries.len() < self.capacity {
+            self.entries.push((path, data, next_seq));
+            return;
+        }
+        // Evict the oldest unpinned entry.
+        let victim = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, _, _))| self.pinned.as_ref() != Some(p))
+            .min_by_key(|(_, (_, _, s))| *s)
+            .map(|(i, _)| i);
+        if let Some(idx) = victim {
+            self.entries[idx] = (path, data, next_seq);
+        } else if self.pinned.as_ref() == Some(&path) {
+            if let Some(first) = self.entries.first_mut() {
+                *first = (path, data, next_seq);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.pinned = None;
+    }
+}
+
+pub fn flat_matrix_to_3x3(flat: &[f32]) -> Option<[[f32; 3]; 3]> {
+    if flat.len() < 9 || !flat[..9].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some([
+        [flat[0], flat[1], flat[2]],
+        [flat[3], flat[4], flat[5]],
+        [flat[6], flat[7], flat[8]],
+    ])
+}
+
+pub fn extract_xyz_to_cam(raw: &rawler::RawImage) -> [[f32; 3]; 3] {
+    use rawler::imgop::xyz::Illuminant;
+    if let Some((_, mat)) = raw.color_matrix_find_first([
+        Illuminant::D65,
+        Illuminant::D55,
+        Illuminant::D50,
+        Illuminant::Daylight,
+        Illuminant::FineWeather,
+        Illuminant::A,
+    ]) {
+        if let Some(m) = flat_matrix_to_3x3(&mat) {
+            return m;
+        }
+    }
+    if let Some(m) = raw
+        .color_matrix
+        .values()
+        .find_map(|mat| flat_matrix_to_3x3(mat))
+    {
+        return m;
+    }
+    [raw.xyz_to_cam[0], raw.xyz_to_cam[1], raw.xyz_to_cam[2]]
+}
+
+pub fn detect_bayer_layout(cfa: &rawler::cfa::CFA) -> Result<BayerLayout, String> {
+    if cfa.width != 2 || cfa.height != 2 {
+        return Err(format!(
+            "Unsupported CFA dimensions {}x{} (expected 2x2 Bayer)",
+            cfa.width, cfa.height
+        ));
+    }
+
+    let mut r = None;
+    let mut b = None;
+    let mut g = Vec::with_capacity(2);
+
+    for dy in 0..2 {
+        for dx in 0..2 {
+            match cfa.color_at(dy, dx) {
+                0 => r = Some((dx, dy)),
+                1 => g.push((dx, dy)),
+                2 => b = Some((dx, dy)),
+                other => {
+                    return Err(format!(
+                        "Unsupported CFA color index {other} at ({dx},{dy}) in '{cfa}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    let r = r.ok_or_else(|| format!("CFA '{cfa}' is missing Red channel"))?;
+    let b = b.ok_or_else(|| format!("CFA '{cfa}' is missing Blue channel"))?;
+    if g.len() != 2 {
+        return Err(format!(
+            "CFA '{cfa}' expected 2 Green pixels, found {}",
+            g.len()
+        ));
+    }
+
+    let layout = BayerLayout {
+        r,
+        g1: g[0],
+        g2: g[1],
+        b,
+    };
+    layout.validate()?;
+    Ok(layout)
+}
+
+pub fn open_raw_source(path: &Path) -> Result<RawSource, String> {
+    match RawSource::new(path) {
+        Ok(src) => Ok(src),
+        Err(_) => {
+            let bytes = fs::read(path).map_err(|e| format!("Read error: {e}"))?;
+            Ok(RawSource::new_from_shared_vec(Arc::new(bytes)).with_path(path))
+        }
+    }
+}
+
+/// Decodes a RAW file from disk without mutating its 16-bit Bayer pixels.
+/// Runs non-mutating 4-bin black-level notch detection on Nikon Z8/Z9 bodies.
+pub fn decode_raw_file(path: &Path) -> Result<DecodedRawData, String> {
+    let t0 = Instant::now();
+    let rawfile = open_raw_source(path)?;
+    let exif = meta::parse_nikon_metadata(rawfile.buf())?;
+    let decoder =
+        rawler::get_decoder(&rawfile).map_err(|e| format!("RAW decoder init failed: {e}"))?;
+    let raw = decoder
+        .raw_image(&rawfile, &RawDecodeParams::default(), false)
+        .map_err(|e| format!("RAW decode failed: {e}"))?;
+
+    let cam_to_xyz_norm = raw.cam_to_xyz_normalized();
+    let xyz_to_cam = extract_xyz_to_cam(&raw);
+    let wb_coeffs = raw.wb_coeffs;
+    let width = raw.width;
+    let height = raw.height;
+    let cpp = raw.cpp;
+    if cpp != 1 {
+        return Err(format!(
+            "Unsupported RAW channel layout (cpp={cpp}); showing embedded JPEG"
+        ));
+    }
+    let clean_make = raw.camera.clean_make.clone();
+    let clean_model = raw.camera.clean_model.clone();
+    let layout = detect_bayer_layout(&raw.camera.cfa)?;
+    let black_opt = (!raw.blacklevel.levels.is_empty()).then(|| raw.blacklevel.as_bayer_array());
+    let black_f32 = black_opt.unwrap_or([0.0; 4]);
+    if raw.whitelevel.0.is_empty() {
+        return Err("RAW metadata missing whitelevel".to_string());
+    }
+    let white_f32 = raw.whitelevel.as_bayer_array();
+    let crop_area = raw.crop_area.map(|r| (r.p.x, r.p.y, r.d.w, r.d.h));
+
+    let pixels = match raw.data {
+        RawImageData::Integer(buf) => buf,
+        RawImageData::Float(_) => {
+            return Err("Expected RawImageData::Integer(u16), got Float".to_string());
+        }
+    };
+
+    let black_level =
+        black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
+    let (bl_fix, bl_fix_ms) = if quirks::quirks_for(&clean_make, &clean_model).black_level_notch_fix
+    {
+        let t_bl = Instant::now();
+        let res = black_level_fix::detect_black_level_4bin(&pixels, width, height, black_level);
+        let ms = t_bl.elapsed().as_secs_f64() * 1000.0;
+        (Some(res), Some(ms))
+    } else {
+        (None, None)
+    };
+
+    let black = [
+        black_f32[0] as f64,
+        black_f32[1] as f64,
+        black_f32[2] as f64,
+        black_f32[3] as f64,
+    ];
+    let white = [
+        white_f32[0] as f64,
+        white_f32[1] as f64,
+        white_f32[2] as f64,
+        white_f32[3] as f64,
+    ];
+    let dev_params = RawDevelopParams {
+        cam_to_xyz_norm,
+        xyz_to_cam,
+        wb_coeffs,
+        black_bayer: black,
+        white_bayer: white,
+        crop_rect: crop_area,
+        layout,
+    };
+    let crop_rect = crop_area.unwrap_or((0, 0, width, height));
+    let as_shot_kelvin = wb::as_shot_kelvin(wb_coeffs, xyz_to_cam);
+    let orientation = exif.orientation;
+    let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(DecodedRawData {
+        path: path.to_path_buf(),
+        pixels: Arc::new(pixels),
+        width,
+        height,
+        crop_rect,
+        dev_params,
+        exif,
+        black_level,
+        bl_fix,
+        bl_fix_ms,
+        as_shot_kelvin,
+        orientation,
+        decode_ms,
+    })
+}
+
+/// Priority level for [`DecodePool`] jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodePriority {
+    /// Active photo selected by user — always preempts `Low` jobs.
+    High,
+    /// Background prefetch — concurrency-capped and cancelled on generation bump.
+    Low,
+}
+
+#[derive(Debug, Clone)]
+struct DecodeJob {
+    path: PathBuf,
+    priority: DecodePriority,
+    generation: u64,
+    tag: u64,
+}
+
+/// Completed decode result delivered from [`DecodePool`] workers.
+pub struct DecodeOutcome {
+    pub path: PathBuf,
+    pub priority: DecodePriority,
+    pub generation: u64,
+    pub tag: u64,
+    pub from_cpu_lru: bool,
+    pub result: Result<Arc<DecodedRawData>, String>,
+}
+
+struct QueueState {
+    high_queue: VecDeque<DecodeJob>,
+    low_queue: VecDeque<DecodeJob>,
+    low_in_flight: usize,
+    in_flight_paths: HashMap<PathBuf, usize>,
+    shutdown: bool,
+}
+
+type DecoderFn = Arc<dyn Fn(&Path) -> Result<DecodedRawData, String> + Send + Sync>;
+
+/// Dedicated background RAW decode thread pool (2–4 threads) with strict High > Low
+/// priority, generation-based cancellation, Low concurrency throttling, and Tier 2 CPU LRU.
+pub struct DecodePool {
+    queue: Arc<(Mutex<QueueState>, Condvar)>,
+    cpu_lru: Arc<Mutex<DecodedRawLru>>,
+    active_gen: Arc<AtomicU64>,
+    prefetch_gen: Arc<AtomicU64>,
+    max_low_concurrency: usize,
+    decoder: DecoderFn,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl DecodePool {
+    /// Creates a new isolated `DecodePool` using the default [`decode_raw_file`] decoder.
+    pub fn new(
+        cpu_lru_capacity: usize,
+        out_tx: mpsc::Sender<DecodeOutcome>,
+        wake_fn: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let num_threads = thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        Self::with_decoder(
+            num_threads,
+            cpu_lru_capacity,
+            out_tx,
+            wake_fn,
+            Arc::new(decode_raw_file),
+        )
+    }
+
+    /// Creates a `DecodePool` with explicit thread count and custom decoder (also used in tests).
+    pub fn with_decoder(
+        num_threads: usize,
+        cpu_lru_capacity: usize,
+        out_tx: mpsc::Sender<DecodeOutcome>,
+        wake_fn: Arc<dyn Fn() + Send + Sync>,
+        decoder: DecoderFn,
+    ) -> Self {
+        let num_threads = num_threads.clamp(2, 4);
+        // Reserve at least 1 thread strictly for High-priority active decodes.
+        let max_low_concurrency = (num_threads - 1).clamp(1, 2);
+
+        let queue = Arc::new((
+            Mutex::new(QueueState {
+                high_queue: VecDeque::new(),
+                low_queue: VecDeque::new(),
+                low_in_flight: 0,
+                in_flight_paths: HashMap::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let cpu_lru = Arc::new(Mutex::new(DecodedRawLru::new(cpu_lru_capacity)));
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let prefetch_gen = Arc::new(AtomicU64::new(1));
+
+        let mut workers = Vec::with_capacity(num_threads);
+        for idx in 0..num_threads {
+            let q = Arc::clone(&queue);
+            let lru = Arc::clone(&cpu_lru);
+            let a_gen = Arc::clone(&active_gen);
+            let p_gen = Arc::clone(&prefetch_gen);
+            let tx = out_tx.clone();
+            let wake = Arc::clone(&wake_fn);
+            let dec = Arc::clone(&decoder);
+
+            let handle = thread::Builder::new()
+                .name(format!("rawpicker-decode-{idx}"))
+                .spawn(move || {
+                    decode_worker_loop(q, lru, a_gen, p_gen, max_low_concurrency, tx, wake, dec);
+                })
+                .expect("failed to spawn decode worker thread");
+            workers.push(handle);
+        }
+
+        Self {
+            queue,
+            cpu_lru,
+            active_gen,
+            prefetch_gen,
+            max_low_concurrency,
+            decoder,
+            workers,
+        }
+    }
+
+    pub fn max_low_concurrency(&self) -> usize {
+        self.max_low_concurrency
+    }
+
+    pub fn active_gen(&self) -> u64 {
+        self.active_gen.load(Ordering::Acquire)
+    }
+
+    pub fn prefetch_gen(&self) -> u64 {
+        self.prefetch_gen.load(Ordering::Acquire)
+    }
+
+    /// Bumps the active generation, immediately invalidating any queued stale High jobs.
+    pub fn bump_active_gen(&self) -> u64 {
+        let next = self.active_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if let Ok(mut qs) = self.queue.0.lock() {
+            qs.high_queue.clear();
+        }
+        next
+    }
+
+    /// Bumps the prefetch generation, clearing any queued Low jobs.
+    pub fn bump_prefetch_gen(&self) -> u64 {
+        let next = self.prefetch_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if let Ok(mut qs) = self.queue.0.lock() {
+            qs.low_queue.clear();
+        }
+        next
+    }
+
+    pub fn pin_cpu_lru(&self, path: Option<PathBuf>) {
+        if let Ok(mut lru) = self.cpu_lru.lock() {
+            lru.pin(path);
+        }
+    }
+
+    pub fn clear_cpu_lru(&self) {
+        if let Ok(mut lru) = self.cpu_lru.lock() {
+            lru.clear();
+        }
+    }
+
+    pub fn has_cached_cpu(&self, path: &Path) -> bool {
+        self.cpu_lru
+            .lock()
+            .map(|lru| lru.contains(path))
+            .unwrap_or(false)
+    }
+
+    pub fn get_cached_cpu(&self, path: &Path) -> Option<Arc<DecodedRawData>> {
+        self.cpu_lru.lock().ok()?.get(path)
+    }
+
+    /// Synchronously retrieves a decoded frame from Tier 2 CPU LRU or decodes it on demand.
+    pub fn get_or_decode_sync(&self, path: &Path) -> Result<Arc<DecodedRawData>, String> {
+        if let Some(hit) = self.get_cached_cpu(path) {
+            return Ok(hit);
+        }
+        let decoded = Arc::new((self.decoder)(path)?);
+        if let Ok(mut lru) = self.cpu_lru.lock() {
+            lru.insert(path.to_path_buf(), Arc::clone(&decoded));
+        }
+        Ok(decoded)
+    }
+
+    /// Enqueues a High-priority active photo decode (clears superseded High jobs).
+    pub fn submit_high(&self, path: PathBuf, generation: u64, tag: u64) {
+        let (lock, cv) = &*self.queue;
+        if let Ok(mut qs) = lock.lock() {
+            qs.high_queue.retain(|j| j.generation == generation);
+            qs.high_queue.push_back(DecodeJob {
+                path,
+                priority: DecodePriority::High,
+                generation,
+                tag,
+            });
+            cv.notify_one();
+        }
+    }
+
+    /// Enqueues a Low-priority background prefetch decode.
+    /// Returns `false` if already queued or in flight.
+    pub fn submit_low(&self, path: PathBuf, generation: u64, tag: u64) -> bool {
+        let (lock, cv) = &*self.queue;
+        let Ok(mut qs) = lock.lock() else {
+            return false;
+        };
+        if qs.in_flight_paths.contains_key(&path)
+            || qs.low_queue.iter().any(|j| j.path == path)
+            || qs.high_queue.iter().any(|j| j.path == path)
+        {
+            return false;
+        }
+        qs.low_queue.push_back(DecodeJob {
+            path,
+            priority: DecodePriority::Low,
+            generation,
+            tag,
+        });
+        cv.notify_one();
+        true
+    }
+}
+
+impl Drop for DecodePool {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.queue;
+        if let Ok(mut qs) = lock.lock() {
+            qs.shutdown = true;
+            qs.high_queue.clear();
+            qs.low_queue.clear();
+            cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_worker_loop(
+    queue: Arc<(Mutex<QueueState>, Condvar)>,
+    cpu_lru: Arc<Mutex<DecodedRawLru>>,
+    active_gen: Arc<AtomicU64>,
+    prefetch_gen: Arc<AtomicU64>,
+    max_low_concurrency: usize,
+    out_tx: mpsc::Sender<DecodeOutcome>,
+    wake_fn: Arc<dyn Fn() + Send + Sync>,
+    decoder: DecoderFn,
+) {
+    let (lock, cv) = &*queue;
+    loop {
+        let job = {
+            let Ok(mut qs) = lock.lock() else {
+                return;
+            };
+            loop {
+                if qs.shutdown {
+                    return;
+                }
+                // Drop stale queued jobs before picking next work
+                let cur_a = active_gen.load(Ordering::Acquire);
+                while let Some(front) = qs.high_queue.front() {
+                    if front.generation != cur_a {
+                        qs.high_queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(high_job) = qs.high_queue.pop_front() {
+                    *qs.in_flight_paths.entry(high_job.path.clone()).or_insert(0) += 1;
+                    break high_job;
+                }
+
+                let cur_p = prefetch_gen.load(Ordering::Acquire);
+                while let Some(front) = qs.low_queue.front() {
+                    if front.generation != cur_p {
+                        qs.low_queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if qs.low_in_flight < max_low_concurrency {
+                    if let Some(low_job) = qs.low_queue.pop_front() {
+                        qs.low_in_flight += 1;
+                        *qs.in_flight_paths.entry(low_job.path.clone()).or_insert(0) += 1;
+                        break low_job;
+                    }
+                }
+
+                qs = match cv.wait(qs) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+
+        let cached = cpu_lru.lock().ok().and_then(|mut lru| lru.get(&job.path));
+        let (from_cpu_lru, result) = if let Some(hit) = cached {
+            (true, Ok(hit))
+        } else {
+            // Re-check staleness right before disk I/O
+            let stale = match job.priority {
+                DecodePriority::High => active_gen.load(Ordering::Acquire) != job.generation,
+                DecodePriority::Low => prefetch_gen.load(Ordering::Acquire) != job.generation,
+            };
+            if stale {
+                finish_in_flight(&queue, &job);
+                continue;
+            }
+            match decoder(&job.path) {
+                Ok(decoded) => {
+                    let arc = Arc::new(decoded);
+                    if let Ok(mut lru) = cpu_lru.lock() {
+                        lru.insert(job.path.clone(), Arc::clone(&arc));
+                    }
+                    (false, Ok(arc))
+                }
+                Err(e) => (false, Err(e)),
+            }
+        };
+
+        finish_in_flight(&queue, &job);
+
+        let still_valid = match job.priority {
+            DecodePriority::High => active_gen.load(Ordering::Acquire) == job.generation,
+            DecodePriority::Low => prefetch_gen.load(Ordering::Acquire) == job.generation,
+        };
+        if still_valid {
+            let _ = out_tx.send(DecodeOutcome {
+                path: job.path,
+                priority: job.priority,
+                generation: job.generation,
+                tag: job.tag,
+                from_cpu_lru,
+                result,
+            });
+            wake_fn();
+        }
+    }
+}
+
+fn finish_in_flight(queue: &Arc<(Mutex<QueueState>, Condvar)>, job: &DecodeJob) {
+    let (lock, cv) = &**queue;
+    if let Ok(mut qs) = lock.lock() {
+        if let Some(cnt) = qs.in_flight_paths.get_mut(&job.path) {
+            if *cnt <= 1 {
+                qs.in_flight_paths.remove(&job.path);
+            } else {
+                *cnt -= 1;
+            }
+        }
+        if job.priority == DecodePriority::Low {
+            qs.low_in_flight = qs.low_in_flight.saturating_sub(1);
+            cv.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    fn make_stub_decoded(path: &Path) -> DecodedRawData {
+        DecodedRawData {
+            path: path.to_path_buf(),
+            pixels: Arc::new(vec![1008u16; 16]),
+            width: 4,
+            height: 4,
+            crop_rect: (0, 0, 4, 4),
+            dev_params: RawDevelopParams {
+                cam_to_xyz_norm: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                xyz_to_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                wb_coeffs: [1.0, 1.0, 1.0, 1.0],
+                black_bayer: [0.0; 4],
+                white_bayer: [16383.0; 4],
+                crop_rect: None,
+                layout: BayerLayout::rggb(),
+            },
+            exif: NikonExifSummary::default(),
+            black_level: 1008,
+            bl_fix: None,
+            bl_fix_ms: None,
+            as_shot_kelvin: Some(5500.0),
+            orientation: 1,
+            decode_ms: 1.0,
+        }
+    }
+
+    #[test]
+    fn prefetch_candidates_follow_navigation_direction_and_bounds() {
+        // Forward from middle -> [+1, +2, -1]
+        assert_eq!(prefetch_candidates(5, 10, 1), vec![6, 7, 4]);
+        assert_eq!(prefetch_candidates(5, 10, 0), vec![6, 7, 4]);
+        // Backward from middle -> [-1, -2, +1]
+        assert_eq!(prefetch_candidates(5, 10, -1), vec![4, 3, 6]);
+        // Boundaries
+        assert_eq!(prefetch_candidates(0, 10, 1), vec![1, 2]);
+        assert_eq!(prefetch_candidates(0, 10, -1), vec![1]);
+        assert_eq!(prefetch_candidates(9, 10, 1), vec![8]);
+        assert_eq!(prefetch_candidates(9, 10, -1), vec![8, 7]);
+        assert_eq!(prefetch_candidates(0, 1, 1), Vec::<usize>::new());
+        assert_eq!(prefetch_candidates(0, 0, 1), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn cpu_lru_evicts_oldest_unpinned_and_protects_pinned() {
+        let mut lru = DecodedRawLru::new(2);
+        let a = PathBuf::from("a.NEF");
+        let b = PathBuf::from("b.NEF");
+        let c = PathBuf::from("c.NEF");
+
+        lru.insert(a.clone(), Arc::new(make_stub_decoded(&a)));
+        lru.pin(Some(a.clone()));
+        lru.insert(b.clone(), Arc::new(make_stub_decoded(&b)));
+        // `a` is older than `b`, but `a` is pinned so inserting `c` must evict `b`.
+        lru.insert(c.clone(), Arc::new(make_stub_decoded(&c)));
+        assert!(lru.contains(&a));
+        assert!(!lru.contains(&b));
+        assert!(lru.contains(&c));
+    }
+
+    #[test]
+    fn decode_pool_serves_high_priority_and_hits_cpu_lru_without_redecode() {
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&decode_calls);
+        let (tx, rx) = mpsc::channel();
+
+        let pool = DecodePool::with_decoder(
+            2,
+            3,
+            tx,
+            Arc::new(|| {}),
+            Arc::new(move |p: &Path| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(make_stub_decoded(p))
+            }),
+        );
+
+        let p1 = PathBuf::from("DSC_0001.NEF");
+        let g1 = pool.active_gen();
+        pool.submit_high(p1.clone(), g1, 10);
+        let out1 = rx.recv_timeout(Duration::from_secs(2)).expect("first decode");
+        assert_eq!(out1.tag, 10);
+        assert!(!out1.from_cpu_lru);
+        assert!(out1.result.is_ok());
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+
+        // Second request for the same path hits Tier 2 CPU LRU with 0 extra decodes.
+        let g2 = pool.bump_active_gen();
+        pool.submit_high(p1.clone(), g2, 11);
+        let out2 = rx.recv_timeout(Duration::from_secs(2)).expect("lru hit");
+        assert_eq!(out2.tag, 11);
+        assert!(out2.from_cpu_lru);
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn decode_pool_cancels_stale_high_and_caps_low_concurrency() {
+        let active_low = Arc::new(AtomicUsize::new(0));
+        let peak_low = Arc::new(AtomicUsize::new(0));
+        let active_low_c = Arc::clone(&active_low);
+        let peak_low_c = Arc::clone(&peak_low);
+        let (tx, rx) = mpsc::channel();
+
+        let pool = DecodePool::with_decoder(
+            2, // max_low_concurrency == 1
+            4,
+            tx,
+            Arc::new(|| {}),
+            Arc::new(move |p: &Path| {
+                let is_low = p.to_string_lossy().starts_with("low_");
+                if is_low {
+                    let cur = active_low_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_low_c.fetch_max(cur, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(25));
+                    active_low_c.fetch_sub(1, Ordering::SeqCst);
+                }
+                Ok(make_stub_decoded(p))
+            }),
+        );
+
+        let pg = pool.prefetch_gen();
+        assert!(pool.submit_low(PathBuf::from("low_1.NEF"), pg, 1));
+        assert!(pool.submit_low(PathBuf::from("low_2.NEF"), pg, 2));
+
+        // Submit High while Low is running — reserved High thread must finish immediately!
+        let ag = pool.bump_active_gen();
+        pool.submit_high(PathBuf::from("high_active.NEF"), ag, 99);
+
+        let mut got_high = false;
+        let mut received = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received < 3 && Instant::now() < deadline {
+            if let Ok(out) = rx.recv_timeout(Duration::from_millis(200)) {
+                if out.tag == 99 {
+                    got_high = true;
+                }
+                received += 1;
+            }
+        }
+        assert!(got_high);
+        assert!(
+            peak_low.load(Ordering::SeqCst) <= pool.max_low_concurrency(),
+            "peak_low={} exceeded cap={}",
+            peak_low.load(Ordering::SeqCst),
+            pool.max_low_concurrency()
+        );
+    }
+
+    #[test]
+    fn default_cpu_lru_capacity_matches_device_types() {
+        assert_eq!(default_cpu_lru_capacity(wgpu::DeviceType::DiscreteGpu), 3);
+        assert_eq!(default_cpu_lru_capacity(wgpu::DeviceType::IntegratedGpu), 4);
+    }
+}
