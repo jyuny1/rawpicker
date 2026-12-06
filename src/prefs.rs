@@ -2,8 +2,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+static PREFS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static PREFS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const fn default_true() -> bool {
     true
@@ -74,14 +79,24 @@ pub fn load_prefs() -> UserPrefs {
 
 /// Saves `prefs` to `path` using a `.tmp` + atomic rename with direct-write fallback.
 pub fn save_prefs_to_path(path: &Path, prefs: &UserPrefs) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create prefs directory {}: {e}", parent.display()))?;
     }
 
     let json = serde_json::to_string_pretty(prefs)
         .map_err(|e| format!("Failed to serialize preferences: {e}"))?;
-    let tmp_path = path.with_extension("json.tmp");
+    let seq = PREFS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("prefs.json");
+    let tmp_path = path.with_file_name(format!("{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+    let _write_guard = match PREFS_WRITE_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
 
     if fs::write(&tmp_path, json.as_bytes()).is_ok() {
         if fs::rename(&tmp_path, path).is_ok() {
@@ -168,6 +183,39 @@ mod tests {
         assert_eq!(loaded.collision_policy, CollisionPolicy::Skip);
         assert!(loaded.include_sidecars);
         assert!(!loaded.include_paired_jpg);
+        let _ = fs::remove_dir_all(&dir); // Best-effort test dir cleanup.
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_collide_or_corrupt() {
+        let dir = unique_tmp_dir("concurrent");
+        let path = dir.join("prefs.json");
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let prefs = UserPrefs {
+                    move_mode: if i % 2 == 0 {
+                        MoveMode::Move
+                    } else {
+                        MoveMode::Copy
+                    },
+                    collision_policy: if i % 2 == 0 {
+                        CollisionPolicy::Skip
+                    } else {
+                        CollisionPolicy::AutoRename
+                    },
+                    include_sidecars: i % 3 != 0,
+                    include_paired_jpg: i % 2 == 1,
+                };
+                save_prefs_to_path(&p, &prefs)
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<UserPrefs>(&text).is_ok());
         let _ = fs::remove_dir_all(&dir); // Best-effort test dir cleanup.
     }
 }

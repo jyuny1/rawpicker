@@ -1357,4 +1357,99 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir); // Best-effort test dir cleanup.
     }
+
+    #[test]
+    fn undo_bl_fixed_export_removes_export_and_restores_triage_badges() {
+        let dir = unique_tmp_dir("undo_bl_fixed");
+        let dest = dir.join(PICKED_SUBFOLDER_NAME);
+        fs::create_dir_all(&dest).unwrap();
+
+        let orig_1 = dir.join("Z8_0001.NEF");
+        let orig_2 = dir.join("Z9_0002.NEF");
+        fs::write(&orig_1, b"orig-z8").unwrap();
+        fs::write(&orig_2, b"orig-z9").unwrap();
+
+        let exported_1 = dest.join("Z8_0001_BLFixed.NEF");
+        let comp_1 = dest.join("Z8_0001_BLFixed.NEF.xmp");
+        let exported_2 = dest.join("Z9_0002_BLFixed.NEF");
+        fs::write(&exported_1, b"fixed-z8").unwrap();
+        fs::write(&comp_1, b"xmp-z8").unwrap();
+        fs::write(&exported_2, b"fixed-z9").unwrap();
+
+        // Seed post-Move triage state: originals unmarked + marked BL Fixed in parent;
+        // exported files marked BL Fixed in destination alongside an unrelated entry.
+        let mut parent_triage = crate::triage::FolderTriageState::default();
+        parent_triage.bl_fixed_files.insert("Z8_0001.NEF".to_string());
+        parent_triage.bl_fixed_files.insert("Z9_0002.NEF".to_string());
+        save_folder_triage(&dir, &parent_triage).unwrap();
+
+        let mut dest_triage = crate::triage::FolderTriageState::default();
+        dest_triage
+            .bl_fixed_files
+            .insert("Z8_0001_BLFixed.NEF".to_string());
+        dest_triage
+            .bl_fixed_files
+            .insert("Z9_0002_BLFixed.NEF".to_string());
+        dest_triage
+            .bl_fixed_files
+            .insert("OTHER_BLFixed.NEF".to_string());
+        save_folder_triage(&dest, &dest_triage).unwrap();
+
+        let manifest = BatchMoveManifest {
+            source_folder: dir.clone(),
+            dest_folder: dest.clone(),
+            entries: vec![
+                UndoEntry::BlFixedExport {
+                    exported_dst: exported_1.clone(),
+                    copied_companions: vec![comp_1.clone()],
+                    orig_basename: "Z8_0001.NEF".to_string(),
+                    dest_exported_basename: "Z8_0001_BLFixed.NEF".to_string(),
+                    prev_mark: TriageMark::Picked,
+                    prev_was_bl_fixed: false,
+                },
+                UndoEntry::BlFixedExport {
+                    exported_dst: exported_2.clone(),
+                    copied_companions: Vec::new(),
+                    orig_basename: "Z9_0002.NEF".to_string(),
+                    dest_exported_basename: "Z9_0002_BLFixed.NEF".to_string(),
+                    prev_mark: TriageMark::Picked,
+                    prev_was_bl_fixed: true,
+                },
+            ],
+        };
+
+        let undo = execute_undo_batch(&manifest);
+        assert!(undo.errors.is_empty());
+        assert_eq!(undo.removed_bl_exports, 2);
+        assert!(!exported_1.exists());
+        assert!(!comp_1.exists());
+        assert!(!exported_2.exists());
+        assert!(orig_1.exists());
+        assert!(orig_2.exists());
+
+        let restored_parent = load_folder_triage(&dir);
+        assert_eq!(
+            restored_parent.marks.get("Z8_0001.NEF"),
+            Some(&TriageMark::Picked)
+        );
+        assert!(!restored_parent.bl_fixed_files.contains("Z8_0001.NEF"));
+        assert_eq!(
+            restored_parent.marks.get("Z9_0002.NEF"),
+            Some(&TriageMark::Picked)
+        );
+        assert!(restored_parent.bl_fixed_files.contains("Z9_0002.NEF"));
+
+        let restored_dest = load_folder_triage(&dest);
+        assert!(!restored_dest.bl_fixed_files.contains("Z8_0001_BLFixed.NEF"));
+        assert!(!restored_dest.bl_fixed_files.contains("Z9_0002_BLFixed.NEF"));
+        assert!(restored_dest.bl_fixed_files.contains("OTHER_BLFixed.NEF"));
+
+        if let Some(p) = crate::triage::triage_store_path(&dir) {
+            let _ = fs::remove_file(p); // Best-effort triage store cleanup.
+        }
+        if let Some(p) = crate::triage::triage_store_path(&dest) {
+            let _ = fs::remove_file(p); // Best-effort triage store cleanup.
+        }
+        let _ = fs::remove_dir_all(&dir); // Best-effort test dir cleanup.
+    }
 }

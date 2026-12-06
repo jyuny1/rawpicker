@@ -1179,7 +1179,9 @@ impl RawPickerApp {
         preserve_move_feedback: bool,
     ) {
         self.status_error = None;
-        if self.folder.is_some() {
+        let skip_save_prev_triage =
+            preserve_move_feedback && self.folder.as_ref() == Some(&folder);
+        if self.folder.is_some() && !skip_save_prev_triage {
             self.save_current_triage();
         }
         if !preserve_move_feedback {
@@ -3897,8 +3899,19 @@ impl RawPickerApp {
     }
 
     fn persist_prefs_async(&self) {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         let prefs = self.prefs.clone();
         thread::spawn(move || {
+            let _guard = match SAVE_LOCK.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if SAVE_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
             if let Err(err) = save_prefs(&prefs) {
                 eprintln!("Failed to save user preferences: {err}");
             }
@@ -3991,52 +4004,75 @@ impl RawPickerApp {
     }
 
     fn drain_move_picked_events(&mut self, ctx: &egui::Context) {
+        let mut prescan_disconnected = false;
         if let Some(ref rx) = self.move_picked_dialog.prescan_rx {
             let mut finished = false;
-            while let Ok(evt) = rx.try_recv() {
-                match evt {
-                    MovePickedScanEvent::Finished {
-                        gen_id,
-                        mode,
-                        scan,
-                        gdrive_secret_present,
-                    } => {
-                        if gen_id == self.move_picked_dialog.prescan_gen
-                            && mode == self.prefs.move_mode
-                        {
-                            self.move_picked_dialog.prescan_in_flight = false;
-                            self.move_picked_dialog.gdrive_secret_present = gdrive_secret_present;
-                            match scan {
-                                Ok(s) => {
-                                    self.move_picked_dialog.companions = s;
-                                    self.move_picked_dialog.prescan_error = None;
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => match evt {
+                        MovePickedScanEvent::Finished {
+                            gen_id,
+                            mode,
+                            scan,
+                            gdrive_secret_present,
+                        } => {
+                            if gen_id == self.move_picked_dialog.prescan_gen
+                                && mode == self.prefs.move_mode
+                            {
+                                self.move_picked_dialog.prescan_in_flight = false;
+                                self.move_picked_dialog.gdrive_secret_present =
+                                    gdrive_secret_present;
+                                match scan {
+                                    Ok(s) => {
+                                        self.move_picked_dialog.companions = s;
+                                        self.move_picked_dialog.prescan_error = None;
+                                    }
+                                    Err(err) => {
+                                        self.move_picked_dialog.companions =
+                                            CompanionScan::default();
+                                        self.move_picked_dialog.prescan_error = Some(err);
+                                    }
                                 }
-                                Err(err) => {
-                                    self.move_picked_dialog.companions = CompanionScan::default();
-                                    self.move_picked_dialog.prescan_error = Some(err);
-                                }
+                                finished = true;
                             }
-                            finished = true;
                         }
+                    },
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        prescan_disconnected = true;
+                        break;
                     }
                 }
             }
-            if finished {
+            if finished || prescan_disconnected {
                 self.move_picked_dialog.prescan_rx = None;
             }
         }
+        if prescan_disconnected && self.move_picked_dialog.prescan_in_flight {
+            self.move_picked_dialog.prescan_in_flight = false;
+            self.move_picked_dialog.prescan_error =
+                Some("Companion pre-scan worker disconnected unexpectedly.".to_string());
+        }
 
         let mut finished_summary: Option<MoveBatchSummary> = None;
+        let mut worker_disconnected = false;
         if let Some(ref rx) = self.move_picked_dialog.rx {
-            while let Ok(evt) = rx.try_recv() {
-                match evt {
-                    MovePickedWorkerEvent::Progress(p) => {
-                        self.move_picked_dialog.progress = Some(p);
-                    }
-                    MovePickedWorkerEvent::Finished(summary) => {
-                        self.move_picked_dialog.running = false;
-                        self.move_picked_dialog.progress = None;
-                        finished_summary = Some(summary);
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => match evt {
+                        MovePickedWorkerEvent::Progress(p) => {
+                            self.move_picked_dialog.progress = Some(p);
+                        }
+                        MovePickedWorkerEvent::Finished(summary) => {
+                            self.move_picked_dialog.running = false;
+                            self.move_picked_dialog.progress = None;
+                            finished_summary = Some(summary);
+                        }
+                    },
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        worker_disconnected = true;
+                        break;
                     }
                 }
             }
@@ -4045,6 +4081,16 @@ impl RawPickerApp {
         if let Some(summary) = finished_summary {
             self.move_picked_dialog.rx = None;
             self.apply_move_picked_summary(summary, ctx);
+        } else if worker_disconnected {
+            self.move_picked_dialog.rx = None;
+            if self.move_picked_dialog.running {
+                self.move_picked_dialog.running = false;
+                self.move_picked_dialog.progress = None;
+                let msg = "Move Picked background worker terminated unexpectedly.".to_string();
+                self.move_picked_dialog.errors.push(msg.clone());
+                self.status_error = Some(msg);
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -4340,11 +4386,19 @@ impl RawPickerApp {
 
     fn drain_undo_move_events(&mut self) {
         let mut finished: Option<UndoResult> = None;
+        let mut disconnected = false;
         if let Some(ref rx) = self.undo_rx {
-            while let Ok(evt) = rx.try_recv() {
-                match evt {
-                    UndoMoveEvent::Finished(result) => {
-                        finished = Some(result);
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => match evt {
+                        UndoMoveEvent::Finished(result) => {
+                            finished = Some(result);
+                        }
+                    },
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
             }
@@ -4367,6 +4421,16 @@ impl RawPickerApp {
                 completion_card_eligible: false,
             });
             self.load_folder_inner(result.source_folder, None, true);
+        } else if disconnected {
+            self.undo_rx = None;
+            if self.undo_in_progress {
+                self.undo_in_progress = false;
+                let msg = "Undo Move background worker terminated unexpectedly.".to_string();
+                if let Some(ref mut banner) = self.move_result_banner {
+                    banner.errors.push(msg.clone());
+                }
+                self.status_error = Some(msg);
+            }
         }
     }
 
@@ -4394,7 +4458,9 @@ impl RawPickerApp {
         let already_in_picked = is_already_picked_subfolder(&source_folder);
         let dest_preview = source_folder.join(PICKED_SUBFOLDER_NAME);
 
-        let title = match self.prefs.move_mode {
+        let current_mode = self.prefs.move_mode;
+        let can_start = !running && picked_count > 0 && !self.any_batch_op_running();
+        let title = match current_mode {
             MoveMode::Move => "Move Picked RAWs",
             MoveMode::Copy => "Copy Picked RAWs",
         };
@@ -4402,6 +4468,7 @@ impl RawPickerApp {
 
         let mut trigger_run = false;
         let mut close_clicked = false;
+        let mut cancel_running = false;
         let mut mode_changed = false;
         let mut prefs_changed = false;
 
@@ -4520,8 +4587,8 @@ impl RawPickerApp {
                     });
                 } else {
                     let scan = &self.move_picked_dialog.companions;
-                    if scan.sidecar_count > 0 {
-                        if ui
+                    if scan.sidecar_count > 0
+                        && ui
                             .add_enabled(
                                 !running,
                                 egui::Checkbox::new(
@@ -4533,9 +4600,8 @@ impl RawPickerApp {
                                 ),
                             )
                             .changed()
-                        {
-                            prefs_changed = true;
-                        }
+                    {
+                        prefs_changed = true;
                     }
                     if scan.shared_stem_skipped_count > 0 {
                         ui.label(
@@ -4547,8 +4613,8 @@ impl RawPickerApp {
                             .color(ui::theme::AMBER),
                         );
                     }
-                    if scan.paired_jpg_count > 0 {
-                        if ui
+                    if scan.paired_jpg_count > 0
+                        && ui
                             .add_enabled(
                                 !running,
                                 egui::Checkbox::new(
@@ -4560,9 +4626,8 @@ impl RawPickerApp {
                                 ),
                             )
                             .changed()
-                        {
-                            prefs_changed = true;
-                        }
+                    {
+                        prefs_changed = true;
                     }
                 }
 
@@ -4662,12 +4727,12 @@ impl RawPickerApp {
                             .color(ui::theme::ON_SURFACE_VARIANT),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let verb = match self.prefs.move_mode {
+                        let verb = match current_mode {
                             MoveMode::Move => "Move",
                             MoveMode::Copy => "Copy",
                         };
                         let action_label = if running {
-                            match self.prefs.move_mode {
+                            match current_mode {
                                 MoveMode::Move => "Moving...".to_string(),
                                 MoveMode::Copy => "Copying...".to_string(),
                             }
@@ -4677,12 +4742,6 @@ impl RawPickerApp {
                                 if picked_count == 1 { "" } else { "s" }
                             )
                         };
-                        let can_start = !running
-                            && picked_count > 0
-                            && !self.bl_export_dialog.running
-                            && !self.jpg_export_dialog.running
-                            && !self.gdrive_busy()
-                            && !self.undo_in_progress;
 
                         if ui::widgets::studio_cta_button(
                             ui,
@@ -4698,9 +4757,7 @@ impl RawPickerApp {
 
                         if running {
                             if ui.button("Cancel").clicked() {
-                                self.move_picked_dialog
-                                    .cancel_flag
-                                    .store(true, Ordering::Relaxed);
+                                cancel_running = true;
                             }
                         } else if ui.button("Cancel").clicked() {
                             close_clicked = true;
@@ -4710,6 +4767,11 @@ impl RawPickerApp {
             },
         );
 
+        if cancel_running {
+            self.move_picked_dialog
+                .cancel_flag
+                .store(true, Ordering::Relaxed);
+        }
         if prefs_changed {
             self.persist_prefs_async();
         }
@@ -4724,7 +4786,7 @@ impl RawPickerApp {
         }
     }
 
-    fn render_move_result_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_move_result_banner(&mut self, ui: &mut egui::Ui) {
         let Some(banner) = self.move_result_banner.clone() else {
             return;
         };
@@ -4781,7 +4843,8 @@ impl RawPickerApp {
                                 "Undo Move"
                             };
                             if ui.add_enabled(can_undo, egui::Button::new(undo_label)).clicked() {
-                                self.start_undo_move(ctx);
+                                let ctx = ui.ctx().clone();
+                                self.start_undo_move(&ctx);
                             }
                         }
                         if ui
@@ -6943,7 +7006,7 @@ impl RawPickerApp {
             .cloned();
 
         if completion_card_info.is_none() {
-            self.render_move_result_banner(ui, ui.ctx());
+            self.render_move_result_banner(ui);
         }
 
         if visible.is_empty() {

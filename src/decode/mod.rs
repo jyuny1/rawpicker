@@ -1234,7 +1234,7 @@ mod tests {
                     while !*open {
                         open = cv.wait(open).unwrap();
                     }
-                } else if name == "cancel_me.NEF" {
+                } else if name.starts_with("cancel_") {
                     cancelled_calls_c.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(make_stub_decoded(p))
@@ -1258,17 +1258,19 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("second hold started");
 
-        // Enqueue target paths into both High and Low queues while workers are busy.
-        let target_q = PathBuf::from("cancel_me.NEF");
+        // Enqueue target paths into High and Low queues while workers are busy.
+        let target_high = PathBuf::from("cancel_high.NEF");
+        let target_low = PathBuf::from("cancel_low.NEF");
         let keep_q = PathBuf::from("keep_me.NEF");
-        pool.submit_high(target_q.clone(), ag, 4);
+        pool.submit_high(target_high.clone(), ag, 4);
         let pg = pool.prefetch_gen();
-        assert!(pool.submit_low(target_q.clone(), pg, 5));
+        assert!(pool.submit_low(target_low.clone(), pg, 5));
         assert!(pool.submit_low(keep_q.clone(), pg, 6));
 
         let mut remove_set = HashSet::new();
         remove_set.insert(cached_path.clone());
-        remove_set.insert(target_q);
+        remove_set.insert(target_high);
+        remove_set.insert(target_low);
         pool.cancel_and_remove_paths(&remove_set);
 
         assert!(!pool.has_cached_cpu(&cached_path));
