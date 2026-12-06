@@ -48,9 +48,16 @@ pub struct FastCr2Output {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StripeWidths {
+    Absent,
+    Valid([usize; 3]),
+    Malformed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cr2TiffInfo {
     strip_offset: usize,
-    stripe_widths: Option<[usize; 3]>,
+    stripe_widths: StripeWidths,
 }
 
 #[derive(Clone, Copy)]
@@ -167,7 +174,7 @@ impl Cr2IfdSearch {
             let mut has_cr2_id = false;
             let mut has_cfa = false;
             let mut strip_offset: Option<usize> = None;
-            let mut stripe_widths: Option<[usize; 3]> = None;
+            let mut stripe_widths = StripeWidths::Absent;
             let mut sub_ifds: [u32; 8] = [0; 8];
             let mut sub_count = 0usize;
 
@@ -189,13 +196,19 @@ impl Cr2IfdSearch {
                     TAG_STRIP_OFFSETS => {
                         strip_offset = read_ifd_int(buf, endian, eoff, ftype, count, 0);
                     }
-                    TAG_CR2_STRIPE_WIDTHS if count >= 3 => {
-                        if let (Some(n), Some(w0), Some(w1)) = (
-                            read_ifd_int(buf, endian, eoff, ftype, count, 0),
-                            read_ifd_int(buf, endian, eoff, ftype, count, 1),
-                            read_ifd_int(buf, endian, eoff, ftype, count, 2),
-                        ) {
-                            stripe_widths = Some([n, w0, w1]);
+                    TAG_CR2_STRIPE_WIDTHS => {
+                        if count >= 3 {
+                            if let (Some(n), Some(w0), Some(w1)) = (
+                                read_ifd_int(buf, endian, eoff, ftype, count, 0),
+                                read_ifd_int(buf, endian, eoff, ftype, count, 1),
+                                read_ifd_int(buf, endian, eoff, ftype, count, 2),
+                            ) {
+                                stripe_widths = StripeWidths::Valid([n, w0, w1]);
+                            } else {
+                                stripe_widths = StripeWidths::Malformed;
+                            }
+                        } else {
+                            stripe_widths = StripeWidths::Malformed;
                         }
                     }
                     TAG_SUB_IFDS | TAG_CR2_SUB_IFD if depth < MAX_SUBIFD_DEPTH => {
@@ -287,6 +300,9 @@ pub fn try_decode_cr2_lossless(
     let Some(info) = parse_cr2_raw_ifd(buf) else {
         return Ok(None);
     };
+    if info.stripe_widths == StripeWidths::Malformed {
+        return Ok(None);
+    }
 
     let Some(ljpeg_src) = buf.get(info.strip_offset..) else {
         return Ok(None);
@@ -306,7 +322,7 @@ pub fn try_decode_cr2_lossless(
     }
 
     // Obtain authoritative camera/WB/black/white/crop/CFA/color-matrix metadata without decoding.
-    let raw_image = decoder
+    let mut raw_image = decoder
         .raw_image(rawfile, &RawDecodeParams::default(), true)
         .map_err(|e| FastCr2Error::Fallback(format!("rawler CR2 dummy metadata failed: {e}")))?;
 
@@ -324,13 +340,17 @@ pub fn try_decode_cr2_lossless(
     let Some(total_pixels) = width.checked_mul(height) else {
         return Ok(None);
     };
-    if ljpeg.header.total_samples() != Some(total_pixels) {
+    if ljpeg.header.width.checked_mul(ljpeg.header.components) != Some(width)
+        || ljpeg.header.height != height
+    {
         return Ok(None);
     }
 
     // Validate optional Cr2StripeWidths before allocating the output buffer.
     let slice_widths: Option<Vec<usize>> = match info.stripe_widths {
-        Some([n_first, w_first, w_last]) if n_first > 0 => {
+        StripeWidths::Malformed => return Ok(None),
+        StripeWidths::Absent => None,
+        StripeWidths::Valid([n_first, w_first, w_last]) if n_first > 0 => {
             if n_first > MAX_CR2_SLICES || w_first == 0 || w_last == 0 {
                 return Ok(None);
             }
@@ -347,7 +367,7 @@ pub fn try_decode_cr2_lossless(
             }
             Some(slices)
         }
-        _ => None,
+        StripeWidths::Valid(_) => None,
     };
 
     if cancel.is_some_and(DecodeCancel::is_cancelled) {
@@ -361,7 +381,10 @@ pub fn try_decode_cr2_lossless(
     };
 
     match decode_res {
-        Ok(()) => Ok(Some(FastCr2Output { raw_image, pixels })),
+        Ok(()) => {
+            crate::decode::recompute_black_level_from_areas(&mut raw_image, &pixels);
+            Ok(Some(FastCr2Output { raw_image, pixels }))
+        }
         Err(FastLjpegError::Cancelled) => Err(FastCr2Error::Cancelled),
         Err(err) => Err(FastCr2Error::Fallback(err.to_string())),
     }
@@ -517,7 +540,49 @@ mod tests {
 
         let info = parse_cr2_raw_ifd(&buf).expect("parse CR2 IFD");
         assert_eq!(info.strip_offset, 1024);
-        assert_eq!(info.stripe_widths, Some([2, 2288, 2304]));
+        assert_eq!(info.stripe_widths, StripeWidths::Valid([2, 2288, 2304]));
+    }
+
+    #[test]
+    fn parse_cr2_raw_ifd_marks_malformed_and_absent_stripes() {
+        let make_cr2_ifd = |stripe_entry: Option<(u16, u32, u32)>| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"II");
+            buf.extend_from_slice(&42u16.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+
+            let num_entries: u16 = if stripe_entry.is_some() { 3 } else { 2 };
+            buf.extend_from_slice(&num_entries.to_le_bytes());
+            // StripOffsets
+            buf.extend_from_slice(&TAG_STRIP_OFFSETS.to_le_bytes());
+            buf.extend_from_slice(&4u16.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&512u32.to_le_bytes());
+            // Cr2Id
+            buf.extend_from_slice(&TAG_CR2_ID.to_le_bytes());
+            buf.extend_from_slice(&4u16.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            if let Some((ftype, count, val_or_off)) = stripe_entry {
+                buf.extend_from_slice(&TAG_CR2_STRIPE_WIDTHS.to_le_bytes());
+                buf.extend_from_slice(&ftype.to_le_bytes());
+                buf.extend_from_slice(&count.to_le_bytes());
+                buf.extend_from_slice(&val_or_off.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf
+        };
+
+        let absent = parse_cr2_raw_ifd(&make_cr2_ifd(None)).expect("absent stripe IFD");
+        assert_eq!(absent.stripe_widths, StripeWidths::Absent);
+
+        let short_count =
+            parse_cr2_raw_ifd(&make_cr2_ifd(Some((3, 2, 0)))).expect("short count stripe IFD");
+        assert_eq!(short_count.stripe_widths, StripeWidths::Malformed);
+
+        let oob_offset = parse_cr2_raw_ifd(&make_cr2_ifd(Some((3, 3, 0x00FF_0000))))
+            .expect("oob stripe IFD");
+        assert_eq!(oob_offset.stripe_widths, StripeWidths::Malformed);
     }
 
     #[test]
@@ -570,6 +635,7 @@ mod tests {
 
         assert_eq!(fast_out.raw_image.width, ref_raw.width);
         assert_eq!(fast_out.raw_image.height, ref_raw.height);
+        assert_eq!(fast_out.raw_image.blacklevel, ref_raw.blacklevel);
         assert_eq!(fast_out.pixels.len(), ref_pixels.len());
         if fast_out.pixels != ref_pixels {
             let (idx, (&got, &want)) = fast_out

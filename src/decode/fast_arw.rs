@@ -415,11 +415,15 @@ fn fetch_arw_dummy_metadata(
     info: &ArwTiffInfo,
 ) -> Result<rawler::RawImage, FastArwError> {
     let params = RawDecodeParams::default();
-    if let Some(prefix_len) = compute_arw_prefix_len(rawfile.buf(), info) {
-        let prefix_src =
-            RawSource::new_from_shared_vec(Arc::new(rawfile.buf()[..prefix_len].to_vec()));
-        if let Ok(raw_image) = decoder.raw_image(&prefix_src, &params, true) {
-            return Ok(raw_image);
+    // Skip prefix truncation for Uncompressed (compression == 1) because `rawler`'s
+    // `decompress_16le` checks `src.len() < width * height * 2` even when `dummy == true`.
+    if info.compression != 1 {
+        if let Some(prefix_len) = compute_arw_prefix_len(rawfile.buf(), info) {
+            let prefix_src =
+                RawSource::new_from_shared_vec(Arc::new(rawfile.buf()[..prefix_len].to_vec()));
+            if let Ok(raw_image) = decoder.raw_image(&prefix_src, &params, true) {
+                return Ok(raw_image);
+            }
         }
     }
     decoder
@@ -889,7 +893,7 @@ pub fn try_decode_arw_fast(
         return Ok(None);
     }
 
-    let raw_image = fetch_arw_dummy_metadata(rawfile, decoder, &info)?;
+    let mut raw_image = fetch_arw_dummy_metadata(rawfile, decoder, &info)?;
 
     if raw_image.cpp != 1 || raw_image.width != info.width || raw_image.height != info.height {
         return Ok(None);
@@ -942,6 +946,8 @@ pub fn try_decode_arw_fast(
         }
         _ => return Ok(None),
     };
+
+    crate::decode::recompute_black_level_from_areas(&mut raw_image, &pixels);
 
     Ok(Some(FastArwOutput { raw_image, pixels }))
 }
@@ -1391,6 +1397,7 @@ mod tests {
 
         assert_eq!(fast_out.raw_image.width, width);
         assert_eq!(fast_out.raw_image.height, height);
+        assert_eq!(fast_out.raw_image.blacklevel, ref_raw.blacklevel);
         assert_eq!(fast_out.pixels.len(), ref_pixels.len());
         assert_eq!(
             fast_out.pixels, ref_pixels,
@@ -1428,6 +1435,7 @@ mod tests {
             let fast_out = try_decode_arw_fast(&rawfile, decoder.as_ref(), None)
                 .expect("fast_arw uncompressed no error")
                 .expect("fast_arw should qualify for uncompressed ARW");
+            assert_eq!(fast_out.raw_image.blacklevel, ref_raw.blacklevel);
             assert_eq!(fast_out.pixels, ref_pixels);
         }
 
@@ -1485,6 +1493,7 @@ mod tests {
             let fast_out = try_decode_arw_fast(&rawfile, decoder.as_ref(), None)
                 .expect("fast_arw ARW2 no error")
                 .expect("fast_arw should qualify for ARW2");
+            assert_eq!(fast_out.raw_image.blacklevel, ref_raw.blacklevel);
             assert_eq!(fast_out.pixels, ref_pixels);
         }
     }
@@ -1543,6 +1552,7 @@ mod tests {
 
             assert_eq!(fast_out.raw_image.width, ref_raw.width);
             assert_eq!(fast_out.raw_image.height, ref_raw.height);
+            assert_eq!(fast_out.raw_image.blacklevel, ref_raw.blacklevel);
             assert_eq!(fast_out.pixels.len(), ref_pixels.len());
             if fast_out.pixels != ref_pixels {
                 let (idx, (&got, &want)) = fast_out

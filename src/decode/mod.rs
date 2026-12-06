@@ -474,6 +474,48 @@ pub fn decode_raw_pixels_from_source(
     })
 }
 
+/// Restores optical-black-area (`blackareas`) black-level calculation that `rawler`'s
+/// `RawImage::new(..., dummy = true)` skips (`rawler-0.8.0/src/rawimage.rs:361-371`).
+///
+/// Called by fast RAW decoders (`fast_cr2`, `fast_arw`) after decoding pixels so cameras
+/// relying on masked optical black areas (e.g. older Canon bodies with `invalid_blacklevel`
+/// or no embedded black level) obtain the exact same `RawImage::blacklevel` as `rawler`.
+pub(crate) fn recompute_black_level_from_areas(
+    raw_image: &mut rawler::RawImage,
+    pixels: &[u16],
+) {
+    if raw_image.camera.blacklevel.is_none()
+        && raw_image.blacklevel == rawler::rawimage::BlackLevel::default()
+        && !raw_image.blackareas.is_empty()
+        && !pixels.is_empty()
+        && raw_image.camera.cfa.width * raw_image.camera.cfa.height == 4
+        && raw_image.width.checked_mul(raw_image.height) == Some(pixels.len())
+    {
+        let areas_in_bounds = raw_image.blackareas.iter().all(|area| {
+            area.p
+                .x
+                .checked_add(area.d.w)
+                .is_some_and(|x_end| x_end <= raw_image.width)
+                && area
+                    .p
+                    .y
+                    .checked_add(area.d.h)
+                    .is_some_and(|y_end| y_end <= raw_image.height)
+        });
+        if areas_in_bounds {
+            if let Some(bl) = rawler::RawImage::calc_black_levels::<u16>(
+                &raw_image.camera.cfa,
+                &raw_image.blackareas,
+                raw_image.width,
+                raw_image.height,
+                pixels,
+            ) {
+                raw_image.blacklevel = bl;
+            }
+        }
+    }
+}
+
 fn decode_raw_file_with_cancel(
     path: &Path,
     cancel: Option<fast_nef::DecodeCancel<'_>>,
