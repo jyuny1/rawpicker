@@ -3404,7 +3404,8 @@ mod tests {
         let Ok(mut gpu) = FocusGpuEngine::new() else {
             return;
         };
-        let params = FocusParams::default();
+        let mut params = FocusParams::default();
+        params.noise_override = Some((0.5, 25.0));
         let ref_stats =
             crate::focus::compute_reference_stats(&params).expect("compute reference stats");
         let layout = BayerLayout {
