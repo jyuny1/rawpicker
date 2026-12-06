@@ -2298,35 +2298,46 @@ impl FocusGpuEngine {
             encoder.copy_buffer_to_buffer(raw_buf, 0, &temp_staging, 0, copy_byte_size);
             self.queue.submit(Some(encoder.finish()));
 
+            let needs_bl = bl_thresholds.iter().any(|&t| t > 0);
             self.read_staging_buffer(&temp_staging, |bytes| {
                 let slice_bytes = bytes.get(..needed_u16_bytes).ok_or_else(|| {
                     "Readback staging buffer shorter than expected RAW size".to_string()
                 })?;
-                if let Ok(u16_slice) = bytemuck::try_cast_slice::<u8, u16>(slice_bytes) {
-                    fit_noise_for_external(
-                        u16_slice,
-                        width,
-                        height,
-                        dev_params.layout,
-                        dev_params.black_bayer,
-                        dev_params.white_bayer,
-                        params,
-                    )
+                if !needs_bl {
+                    if let Ok(u16_slice) = bytemuck::try_cast_slice::<u8, u16>(slice_bytes) {
+                        return fit_noise_for_external(
+                            u16_slice,
+                            width,
+                            height,
+                            dev_params.layout,
+                            dev_params.black_bayer,
+                            dev_params.white_bayer,
+                            params,
+                        );
+                    }
+                }
+                let mut tmp: Vec<u16> = if let Ok(u16_slice) =
+                    bytemuck::try_cast_slice::<u8, u16>(slice_bytes)
+                {
+                    u16_slice.to_vec()
                 } else {
-                    let tmp: Vec<u16> = slice_bytes
+                    slice_bytes
                         .chunks_exact(2)
                         .map(|c| u16::from_ne_bytes([c[0], c[1]]))
-                        .collect();
-                    fit_noise_for_external(
-                        &tmp,
-                        width,
-                        height,
-                        dev_params.layout,
-                        dev_params.black_bayer,
-                        dev_params.white_bayer,
-                        params,
-                    )
+                        .collect()
+                };
+                if needs_bl {
+                    apply_bl_thresholds_in_place(&mut tmp, width, height, bl_thresholds);
                 }
+                fit_noise_for_external(
+                    &tmp,
+                    width,
+                    height,
+                    dev_params.layout,
+                    dev_params.black_bayer,
+                    dev_params.white_bayer,
+                    params,
+                )
             })??
         };
         let noise_fit_ms = t_noise.elapsed().as_secs_f64() * 1000.0;
@@ -3411,5 +3422,52 @@ mod tests {
             choose_raw_slot_action(&[(Some(&a), 1), (None, 2)], 2, None, Some(&a)),
             SlotAction::Reuse(1)
         );
+    }
+
+    #[test]
+    fn apply_bl_thresholds_matches_shader_quadrant_rule() {
+        let mut pixels = vec![
+            1006, 1006, 1008, 1005, // row 0: q0, q1, q0, q1
+            1007, 1007, 1006, 65535, // row 1: q2, q3, q2, q3
+        ];
+        apply_bl_thresholds_in_place(&mut pixels, 4, 2, [1007, 0, 1006, 65535]);
+        assert_eq!(
+            pixels,
+            vec![
+                1007, 1006, 1008, 1005, // q0: 1006<=1007 -> 1007, 1008 unchanged; q1=0 unchanged
+                1007, 1008, 1007, 65535, // q2: 1007>1006 unchanged, 1006<=1006 -> 1007; q3: 1007->1008, 65535 saturates
+            ]
+        );
+    }
+}
+
+fn apply_bl_thresholds_in_place(
+    pixels: &mut [u16],
+    width: usize,
+    height: usize,
+    bl_thresholds: [u32; 4],
+) {
+    if !bl_thresholds.iter().any(|&t| t > 0) {
+        return;
+    }
+    let total = match width.checked_mul(height) {
+        Some(n) if n <= pixels.len() => n,
+        _ => return,
+    };
+    let slice = &mut pixels[..total];
+    for y in 0..height {
+        let q_row = (y & 1) << 1;
+        let t_even = bl_thresholds[q_row];
+        let t_odd = bl_thresholds[q_row | 1];
+        if t_even == 0 && t_odd == 0 {
+            continue;
+        }
+        let row = &mut slice[y * width..(y + 1) * width];
+        for (x, p) in row.iter_mut().enumerate() {
+            let t = if (x & 1) == 0 { t_even } else { t_odd };
+            if t > 0 && (*p as u32) <= t {
+                *p = p.saturating_add(1);
+            }
+        }
     }
 }

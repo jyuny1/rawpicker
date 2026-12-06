@@ -904,20 +904,34 @@ impl RawPickerApp {
             .unwrap_or(8192);
 
         let (gpu_raw, shared_adapter, device_type) = if let Some(rs) = cc.wgpu_render_state.as_ref() {
-            let shared = GpuRawShared::new(
+            let dt = rs.adapter.get_info().device_type;
+            match GpuRawShared::new(
                 rs.device.clone(),
                 rs.queue.clone(),
                 &rs.adapter,
                 rs.target_format,
-            );
-            rs.renderer
-                .write()
-                .callback_resources
-                .insert(Arc::clone(&shared));
-            let dt = rs.adapter.get_info().device_type;
-            (Some(shared), Some(rs.adapter.clone()), dt)
+            ) {
+                Ok(shared) => {
+                    rs.renderer
+                        .write()
+                        .callback_resources
+                        .insert(Arc::clone(&shared));
+                    (Some(shared), Some(rs.adapter.clone()), dt)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "GPU RAW pipeline unavailable on this adapter ({err}); falling back to Embedded JPEG."
+                    );
+                    (None, None, dt)
+                }
+            }
         } else {
             (None, None, eframe::wgpu::DeviceType::Other)
+        };
+        let initial_display_source = if gpu_raw.is_some() {
+            DisplaySource::GpuRaw
+        } else {
+            DisplaySource::EmbeddedJpeg
         };
 
         let latest_job_id = Arc::new(AtomicU64::new(0));
@@ -1039,7 +1053,7 @@ impl RawPickerApp {
             loading_preview: false,
             loading_analysis: false,
             status_error: None,
-            display_source: DisplaySource::GpuRaw,
+            display_source: initial_display_source,
             raw_exposure_ev: 0.0,
             raw_tone: ToneAdjustments::default(),
             raw_wb_temp_by_path: HashMap::new(),
@@ -2252,10 +2266,12 @@ impl RawPickerApp {
 
                     if let Some(entry) = self.cache.iter_mut().find(|c| c.path == payload.path) {
                         entry.jpeg_preview = Some(jpeg_preview);
-                        entry.orig_w = payload.orig_w;
-                        entry.orig_h = payload.orig_h;
-                        entry.oriented_w = payload.oriented_w;
-                        entry.oriented_h = payload.oriented_h;
+                        if entry.gpu_raw_info.is_none() {
+                            entry.orig_w = payload.orig_w;
+                            entry.orig_h = payload.orig_h;
+                            entry.oriented_w = payload.oriented_w;
+                            entry.oriented_h = payload.oriented_h;
+                        }
                     } else {
                         self.evict_farthest_if_full();
                         self.cache.push_front(CachedPhoto {
@@ -7253,11 +7269,17 @@ impl RawPickerApp {
         let img_rect =
             compute_image_screen_rect(viewport_rect, ow, oh, eff_zoom_points, eff_center, ppp);
 
-        let desired_level =
-            viewer::pyramid::choose_level(eff_zoom_phys, viewer::pyramid::MAX_PYRAMID_LEVEL);
         let photo_path = photo.path.clone();
         let photo_ow = photo.oriented_w.max(1);
         let photo_oh = photo.oriented_h.max(1);
+        let jpeg_dims = photo
+            .jpeg_preview
+            .as_ref()
+            .map(|jp| [jp.pyramid.all_sizes[0][0].max(1), jp.pyramid.all_sizes[0][1].max(1)])
+            .unwrap_or([photo_ow, photo_oh]);
+        let jpeg_zoom_phys = eff_zoom_phys * (photo_ow as f32 / jpeg_dims[0] as f32);
+        let desired_level =
+            viewer::pyramid::choose_level(jpeg_zoom_phys, viewer::pyramid::MAX_PYRAMID_LEVEL);
         let desired_color_mode = self.effective_color_mode();
         let desired_wb_temp = self.wb_temp_kelvin_for_path(&photo_path);
 
@@ -7343,11 +7365,15 @@ impl RawPickerApp {
 
         if self.display_source == DisplaySource::EmbeddedJpeg
             && active_preview_matches_source
-            && viewer::pyramid::needs_exact_scale(eff_zoom_phys)
+            && viewer::pyramid::needs_exact_scale(jpeg_zoom_phys)
         {
             let (target_w, target_h) =
                 viewer::pyramid::exact_target_dims(photo_ow, photo_oh, eff_zoom_phys);
-            if target_w <= self.max_texture_side && target_h <= self.max_texture_side {
+            if target_w <= self.max_texture_side
+                && target_h <= self.max_texture_side
+                && target_w <= jpeg_dims[0]
+                && target_h <= jpeg_dims[1]
+            {
                 let exact_key = ExactScaleKey {
                     path: photo_path,
                     display_source: DisplaySource::EmbeddedJpeg,
@@ -11411,24 +11437,37 @@ fn main() {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
                 eframe::egui_wgpu::WgpuSetupCreateNew {
                     device_descriptor: Arc::new(|adapter| {
-                        let base_limits =
-                            if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
-                                eframe::wgpu::Limits::downlevel_webgl2_defaults()
-                            } else {
-                                eframe::wgpu::Limits::default()
-                            };
+                        let is_gl = adapter.get_info().backend == eframe::wgpu::Backend::Gl;
                         let adapter_limits = adapter.limits();
-                        eframe::wgpu::DeviceDescriptor {
-                            label: Some("egui wgpu device"),
-                            required_features: eframe::wgpu::Features::default(),
-                            required_limits: eframe::wgpu::Limits {
+                        let required_limits = if is_gl {
+                            let base_limits = eframe::wgpu::Limits::downlevel_webgl2_defaults();
+                            eframe::wgpu::Limits {
+                                max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
+                                ..base_limits
+                            }
+                        } else {
+                            let base_limits = eframe::wgpu::Limits::default();
+                            eframe::wgpu::Limits {
                                 max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
                                 max_texture_dimension_3d: adapter_limits.max_texture_dimension_3d,
                                 max_buffer_size: adapter_limits.max_buffer_size,
                                 max_storage_buffer_binding_size: adapter_limits
                                     .max_storage_buffer_binding_size,
+                                max_storage_buffers_per_shader_stage: adapter_limits
+                                    .max_storage_buffers_per_shader_stage,
+                                max_storage_textures_per_shader_stage: adapter_limits
+                                    .max_storage_textures_per_shader_stage,
+                                max_sampled_textures_per_shader_stage: adapter_limits
+                                    .max_sampled_textures_per_shader_stage,
+                                max_compute_workgroup_storage_size: adapter_limits
+                                    .max_compute_workgroup_storage_size,
                                 ..base_limits
-                            },
+                            }
+                        };
+                        eframe::wgpu::DeviceDescriptor {
+                            label: Some("egui wgpu device"),
+                            required_features: eframe::wgpu::Features::default(),
+                            required_limits,
                             experimental_features:
                                 eframe::wgpu::ExperimentalFeatures::disabled(),
                             memory_hints: eframe::wgpu::MemoryHints::Performance,

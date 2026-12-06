@@ -631,6 +631,50 @@ mod tests {
         assert_eq!(green_black_level_or_default(None, (1, 0), (0, 1)), BLACK_LEVEL_DEFAULT);
     }
 
+    fn make_test_frame(
+        c_b0: [usize; 4],
+        c_b1: [usize; 4],
+        c_bl: [usize; 4],
+        c_lt_b0: [usize; 4],
+        c_above: [usize; 4],
+    ) -> (Vec<u16>, usize, usize) {
+        let max_q = (0..4)
+            .map(|q| c_lt_b0[q] + c_b0[q] + c_b1[q] + c_bl[q] + c_above[q])
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let w = max_q * 2;
+        let h = 2;
+        let mut buf = vec![BLACK_LEVEL_DEFAULT + 42; w * h];
+        let b0 = BLACK_LEVEL_DEFAULT - 2;
+        let b1 = BLACK_LEVEL_DEFAULT - 1;
+        let lt_b0 = BLACK_LEVEL_DEFAULT - 4;
+
+        for q in 0..4 {
+            let row = q >> 1;
+            let col0 = q & 1;
+            let mut k = 0usize;
+            for _ in 0..c_lt_b0[q] {
+                buf[row * w + k * 2 + col0] = lt_b0;
+                k += 1;
+            }
+            for _ in 0..c_b0[q] {
+                buf[row * w + k * 2 + col0] = b0;
+                k += 1;
+            }
+            for _ in 0..c_b1[q] {
+                buf[row * w + k * 2 + col0] = b1;
+                k += 1;
+            }
+            for _ in 0..c_bl[q] {
+                buf[row * w + k * 2 + col0] = BLACK_LEVEL_DEFAULT;
+                k += 1;
+            }
+            // Remaining entries stay at BLACK_LEVEL_DEFAULT + 42 (> BLACK_LEVEL_DEFAULT).
+        }
+        (buf, w, h)
+    }
+
     #[test]
     fn detect_4bin_matches_in_place_on_healthy_and_defective_frames() {
         // Healthy frame

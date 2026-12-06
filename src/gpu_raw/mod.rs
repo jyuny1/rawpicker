@@ -30,6 +30,93 @@ const SHADER_SOURCE: &str = include_str!("shaders.wgsl");
 const MAX_MIP_LEVELS: usize = 5;
 const TONE_CURVE_LEN: usize = 1024;
 const ROI_MARGIN_PX: u32 = 64;
+const MIN_GPU_RAW_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
+const MIN_GPU_RAW_WORKGROUP_STORAGE_BYTES: u32 = 6400;
+
+/// Validates that the shared `wgpu::Device` limits support all compute, storage, and texture
+/// bindings required by the GPU-direct RAW pipeline. Returns `Err` on constrained / GL fallback
+/// adapters so callers degrade cleanly to Embedded JPEG without panicking.
+pub fn validate_device_limits(limits: &wgpu::Limits) -> Result<(), String> {
+    if limits.max_storage_buffers_per_shader_stage < 2 {
+        return Err(format!(
+            "max_storage_buffers_per_shader_stage={} < 2",
+            limits.max_storage_buffers_per_shader_stage
+        ));
+    }
+    if limits.max_storage_textures_per_shader_stage < 1 {
+        return Err(format!(
+            "max_storage_textures_per_shader_stage={} < 1",
+            limits.max_storage_textures_per_shader_stage
+        ));
+    }
+    if limits.max_sampled_textures_per_shader_stage < 3 {
+        return Err(format!(
+            "max_sampled_textures_per_shader_stage={} < 3",
+            limits.max_sampled_textures_per_shader_stage
+        ));
+    }
+    if limits.max_compute_workgroups_per_dimension < 1 {
+        return Err(format!(
+            "max_compute_workgroups_per_dimension={} < 1",
+            limits.max_compute_workgroups_per_dimension
+        ));
+    }
+    if limits.max_compute_invocations_per_workgroup < 256
+        || limits.max_compute_workgroup_size_x < 16
+        || limits.max_compute_workgroup_size_y < 16
+    {
+        return Err(format!(
+            "compute workgroup limits too small (invocations={}, size={}x{})",
+            limits.max_compute_invocations_per_workgroup,
+            limits.max_compute_workgroup_size_x,
+            limits.max_compute_workgroup_size_y
+        ));
+    }
+    if limits.max_compute_workgroup_storage_size < MIN_GPU_RAW_WORKGROUP_STORAGE_BYTES {
+        return Err(format!(
+            "max_compute_workgroup_storage_size={} < {}",
+            limits.max_compute_workgroup_storage_size, MIN_GPU_RAW_WORKGROUP_STORAGE_BYTES
+        ));
+    }
+    if limits.max_buffer_size < MIN_GPU_RAW_BUFFER_BYTES {
+        return Err(format!(
+            "max_buffer_size={} < {} MiB",
+            limits.max_buffer_size,
+            MIN_GPU_RAW_BUFFER_BYTES / (1024 * 1024)
+        ));
+    }
+    if (limits.max_storage_buffer_binding_size as u64) < MIN_GPU_RAW_BUFFER_BYTES {
+        return Err(format!(
+            "max_storage_buffer_binding_size={} < {} MiB",
+            limits.max_storage_buffer_binding_size,
+            MIN_GPU_RAW_BUFFER_BYTES / (1024 * 1024)
+        ));
+    }
+    if limits.max_texture_dimension_2d < 2048 {
+        return Err(format!(
+            "max_texture_dimension_2d={} < 2048",
+            limits.max_texture_dimension_2d
+        ));
+    }
+    if limits.max_texture_dimension_3d < 64 {
+        return Err(format!(
+            "max_texture_dimension_3d={} < 64",
+            limits.max_texture_dimension_3d
+        ));
+    }
+    Ok(())
+}
+
+/// Guards an incoming upload's pin request against a newer active photo already pinned on the UI
+/// thread. If `current_pinned` already points to a different path, a stale upload must neither
+/// evict that active photo nor overwrite `pinned_path`.
+pub fn effective_upload_pin(
+    requested_pin: bool,
+    incoming_path: &Path,
+    current_pinned: Option<&Path>,
+) -> bool {
+    requested_pin && (current_pinned.is_none() || current_pinned == Some(incoming_path))
+}
 const ROI_FILTER_PAD_PX: u32 = 2;
 
 #[repr(C)]
@@ -547,11 +634,12 @@ impl GpuRawPipelines {
         queue: wgpu::Queue,
         adapter: &wgpu::Adapter,
         target_format: wgpu::TextureFormat,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let limits = device.limits();
+        validate_device_limits(&limits)?;
         let device_type = adapter.get_info().device_type;
-        let max_texture_dim = limits.max_texture_dimension_2d.max(2048);
-        let max_texture_dim_3d = limits.max_texture_dimension_3d.max(64);
+        let max_texture_dim = limits.max_texture_dimension_2d;
+        let max_texture_dim_3d = limits.max_texture_dimension_3d;
         let max_buffer_size = limits.max_buffer_size;
         let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size as u64;
 
@@ -889,7 +977,7 @@ impl GpuRawPipelines {
         });
         let dummy_roi_view = dummy_roi_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        Self {
+        Ok(Self {
             device,
             queue,
             device_type,
@@ -912,7 +1000,7 @@ impl GpuRawPipelines {
             identity_tone_curve_buf,
             _dummy_roi_tex: dummy_roi_tex,
             dummy_roi_view,
-        }
+        })
     }
 
     /// Dispatches Pass A1 (`cs_bayer_to_half_linear`) + Pass A2 (`cs_mip_downsample` L1..L5)
@@ -1129,8 +1217,8 @@ impl GpuRawShared {
         queue: wgpu::Queue,
         adapter: &wgpu::Adapter,
         target_format: wgpu::TextureFormat,
-    ) -> Arc<Self> {
-        let pipelines = Arc::new(GpuRawPipelines::new(device, queue, adapter, target_format));
+    ) -> Result<Arc<Self>, String> {
+        let pipelines = Arc::new(GpuRawPipelines::new(device, queue, adapter, target_format)?);
         let max_slots = default_slot_capacity(pipelines.device_type, pipelines.max_buffer_size);
 
         let roi_demosaic_buf = pipelines.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1146,7 +1234,7 @@ impl GpuRawShared {
             mapped_at_creation: false,
         });
 
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             pipelines,
             inner: Mutex::new(GpuRawMutable {
                 slots: Vec::with_capacity(max_slots),
@@ -1162,7 +1250,7 @@ impl GpuRawShared {
                 dcp_cache: None,
                 prepared_bg: None,
             }),
-        })
+        }))
     }
 
     pub fn max_slots(&self) -> usize {
@@ -1395,6 +1483,7 @@ impl GpuRawShared {
         let seq = g.lru_seq.wrapping_add(1);
         g.lru_seq = seq;
 
+        let effective_pin = effective_upload_pin(pin, &path, g.pinned_path.as_deref());
         let meta: Vec<(&Path, u64)> = g
             .slots
             .iter()
@@ -1405,7 +1494,7 @@ impl GpuRawShared {
             g.max_slots,
             &path,
             g.pinned_path.as_deref(),
-            pin,
+            effective_pin,
         );
 
         let new_slot = GpuRawSlot {
@@ -1454,7 +1543,7 @@ impl GpuRawShared {
             }
         }
 
-        if pin && !skipped_pinned {
+        if effective_pin && !skipped_pinned {
             g.pinned_path = Some(path);
         }
 
@@ -2381,5 +2470,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stale_upload_does_not_clobber_newer_pinned_active_photo() {
+        let a = Path::new("A.NEF");
+        let b = Path::new("B.NEF");
+        // User navigated back to cached photo B (`pinned_path = Some(B)`), then stale upload A
+        // finishes with `pin = true`.
+        let eff_pin = effective_upload_pin(true, a, Some(b));
+        assert!(!eff_pin);
+        // With max_slots = 1 holding pinned B, stale upload A must NOT evict B.
+        assert_eq!(
+            decide_slot_ring_action(&[(b, 5)], 1, a, Some(b), eff_pin),
+            SlotRingAction::SkipPinned
+        );
+        // Uploading the currently pinned photo (or when nothing is pinned) still honors pin=true.
+        assert!(effective_upload_pin(true, b, Some(b)));
+        assert!(effective_upload_pin(true, a, None));
+        assert!(!effective_upload_pin(false, a, None));
+    }
+
+    #[test]
+    fn validate_device_limits_rejects_webgl2_and_accepts_desktop_defaults() {
+        assert!(validate_device_limits(&wgpu::Limits::downlevel_webgl2_defaults()).is_err());
+
+        let mut desktop = wgpu::Limits::default();
+        desktop.max_buffer_size = 256 * 1024 * 1024;
+        desktop.max_storage_buffer_binding_size = 256 * 1024 * 1024;
+        assert!(validate_device_limits(&desktop).is_ok());
+
+        let mut tiny_storage = desktop.clone();
+        tiny_storage.max_storage_textures_per_shader_stage = 0;
+        assert!(validate_device_limits(&tiny_storage).is_err());
+
+        let mut tiny_wg = desktop;
+        tiny_wg.max_compute_workgroup_storage_size = 4096;
+        assert!(validate_device_limits(&tiny_wg).is_err());
     }
 }

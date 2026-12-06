@@ -66,10 +66,11 @@ impl DecodedRawData {
 }
 
 /// Default Tier 2 CPU decoded-RAW LRU capacity based on GPU device type.
-/// Integrated GPUs use a smaller VRAM slot ring (2) so they keep a slightly larger CPU LRU (4).
+/// Matches or exceeds Tier 1 GPU slot capacity (up to 4 on discrete GPUs) so on-demand
+/// Focus Analysis on any resident slot avoids a GPU raw-buffer readback.
 pub fn default_cpu_lru_capacity(device_type: wgpu::DeviceType) -> usize {
     match device_type {
-        wgpu::DeviceType::DiscreteGpu => 3,
+        wgpu::DeviceType::DiscreteGpu => 4,
         _ => 4,
     }
 }
@@ -752,7 +753,11 @@ mod tests {
             height: 4,
             crop_rect: (0, 0, 4, 4),
             dev_params: RawDevelopParams {
-                cam_to_xyz_norm: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                cam_to_xyz_norm: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
                 xyz_to_cam: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 wb_coeffs: [1.0, 1.0, 1.0, 1.0],
                 black_bayer: [0.0; 4],
@@ -893,7 +898,7 @@ mod tests {
 
     #[test]
     fn default_cpu_lru_capacity_matches_device_types() {
-        assert_eq!(default_cpu_lru_capacity(wgpu::DeviceType::DiscreteGpu), 3);
+        assert_eq!(default_cpu_lru_capacity(wgpu::DeviceType::DiscreteGpu), 4);
         assert_eq!(default_cpu_lru_capacity(wgpu::DeviceType::IntegratedGpu), 4);
     }
 }
