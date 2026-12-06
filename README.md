@@ -266,3 +266,9 @@ cargo build --release --target x86_64-pc-windows-gnu --bin rawpicker_gui
 - **[FocusPointsLrC/Focus-Points](https://github.com/FocusPointsLrC/Focus-Points)** — Nikon `AFInfo2` 對焦點視覺化設計靈感。
 - **[jhangyu/halcyon](https://github.com/jhangyu/halcyon)** — 兩鍵選片流程與非對稱預讀設計靈感。
 - 使用 [`rawler`](https://crates.io/crates/rawler)、[`wgpu`](https://crates.io/crates/wgpu)、[`eframe`](https://crates.io/crates/eframe) / [`egui`](https://crates.io/crates/egui)、[`zune-jpeg`](https://crates.io/crates/zune-jpeg)、[`jpeg-encoder`](https://crates.io/crates/jpeg-encoder)、[`rayon`](https://crates.io/crates/rayon)、[`bytemuck`](https://crates.io/crates/bytemuck)、[`pollster`](https://crates.io/crates/pollster) 與 [`rfd`](https://crates.io/crates/rfd) 建置。
+
+---
+
+## 授權條款
+
+本專案採用 **GNU General Public License v3.0 或更新版本（`GPL-3.0-or-later`）** 授權，全文請參閱 [`LICENSE`](LICENSE)。內嵌字型與第三方元件授權聲明請參閱 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)。

@@ -266,3 +266,9 @@ Output binary: `target/x86_64-pc-windows-gnu/release/rawpicker_gui.exe`.
 - **[FocusPointsLrC/Focus-Points](https://github.com/FocusPointsLrC/Focus-Points)** — Nikon `AFInfo2` visualization and reticle design inspiration.
 - **[jhangyu/halcyon](https://github.com/jhangyu/halcyon)** — Two-key culling workflow and asymmetric prefetch inspiration.
 - Built with [`rawler`](https://crates.io/crates/rawler), [`wgpu`](https://crates.io/crates/wgpu), [`eframe`](https://crates.io/crates/eframe) / [`egui`](https://crates.io/crates/egui), [`zune-jpeg`](https://crates.io/crates/zune-jpeg), [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder), [`rayon`](https://crates.io/crates/rayon), [`bytemuck`](https://crates.io/crates/bytemuck), [`pollster`](https://crates.io/crates/pollster), and [`rfd`](https://crates.io/crates/rfd).
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [`LICENSE`](LICENSE). For bundled fonts and third-party dependency notices, see [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).

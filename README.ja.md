@@ -266,3 +266,9 @@ cargo build --release --target x86_64-pc-windows-gnu --bin rawpicker_gui
 - **[FocusPointsLrC/Focus-Points](https://github.com/FocusPointsLrC/Focus-Points)** — Nikon `AFInfo2` フォーカスポイント可視化のデザイン参考。
 - **[jhangyu/halcyon](https://github.com/jhangyu/halcyon)** — 2 キー選別ワークフローと非対称先読み設計の参考。
 - 使用主要クレート：[`rawler`](https://crates.io/crates/rawler)、[`wgpu`](https://crates.io/crates/wgpu)、[`eframe`](https://crates.io/crates/eframe) / [`egui`](https://crates.io/crates/egui)、[`zune-jpeg`](https://crates.io/crates/zune-jpeg)、[`jpeg-encoder`](https://crates.io/crates/jpeg-encoder)、[`rayon`](https://crates.io/crates/rayon)、[`bytemuck`](https://crates.io/crates/bytemuck)、[`pollster`](https://crates.io/crates/pollster)、[`rfd`](https://crates.io/crates/rfd)。
+
+---
+
+## ライセンス
+
+本プロジェクトは **GNU General Public License v3.0 以降（`GPL-3.0-or-later`）** の下で公開されています。全文は [`LICENSE`](LICENSE)、同梱フォントおよびサードパーティ依存関係のライセンス表記は [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) を参照してください。
