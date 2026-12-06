@@ -2,7 +2,7 @@
 
 [繁體中文](README.md) | **English** | [日本語](README.ja.md)
 
-### 300+ RAWs a Day, 3,300+ Per Dive Trip — And Not Sure Which Ones to Keep? Fast Pre-Lightroom Culling
+### 300+ RAWs a Day, 3,300+ Per Dive Trip — Not Sure Which Ones to Keep? Fast Pre-Lightroom Culling
 
 Back from a dive trip facing hundreds—or thousands—of nearly identical burst RAWs? Without Lightroom it's hard to judge sharp eyes and shadow recovery, yet importing everything slows your laptop to a crawl and bloats your catalog. `rawpicker` lets you **skip importing, keep original folders 100% untouched**, see immediately which frames nailed focus and which underwater shots are salvageable, and send only your best keepers to Lightroom.
 
@@ -62,7 +62,7 @@ When shooting macro in surge with less than 1 mm of depth of field, 20 consecuti
 
 ---
 
-### 3. Not Sure If an Underwater Shot Is Salvageable? Test White Balance & Exposure on the Spot
+### 3. Not Sure If an Underwater Shot Is Salvageable? Test White Balance, Exposure & Camera Color on the Spot
 
 ![Pipeline & Color Menu](docs/images/pipeline-menu.png)
 
@@ -71,7 +71,7 @@ Straight-out-of-camera underwater RAWs often look cyan, dim, or hot on white san
 - **2-Second Recoverability Check**: The `Tone` panel adjusts `Temp` (`2000K`–`50000K`), `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, and `Blacks` live on the real 14-bit RAW. Pull a slider for two seconds to confirm whether shadow detail holds up and color comes back cleanly—then hit `P` or `X` with confidence.
 - **Highlight & Shadow Clipping Alert (`[C]`)**: Press `C` to highlight truly blown highlights (red) and crushed blacks (blue) so you never guess.
 - **Instant Camera JPEG Comparison (`[R]`)**: Press `R` anytime to flip between direct RAW develop and the camera's embedded JPEG.
-- **One-Click Camera-Matched Color**: Import Adobe CameraRaw / DNG Converter `.dcp` profiles directly inside the app (`Profile: Import...` or `··· → Manage DCP Profiles...`), plus automatic Nikon NX Studio `.cube` matching, so your culling view stays close to your editing baseline.
+- **In-App Camera-Matched Color (`.dcp`)**: Import and switch Adobe CameraRaw / DNG Converter `.dcp` camera profiles directly from the top bar (plus automatic Nikon NX Studio `.cube` matching), so your culling preview stays close to your Lightroom baseline (see walkthrough below).
 
 > **How it hands off to Lightroom**: `Tone` adjustments are live previews for culling (and optional for `Export JPG`). `rawpicker` **never modifies original RAWs and does not write Lightroom `.xmp` star ratings or develop recipes**—your files enter Lightroom completely clean.
 
@@ -95,15 +95,23 @@ Straight-out-of-camera underwater RAWs often look cyan, dim, or hot on white san
 
 ## Extra Dive-Trip Utilities
 
-### Match Lightroom's Colors While Culling: One-Click In-App `.dcp` Profile Import
+### Match Lightroom's Colors While Culling: Import & Switch `.dcp` Profiles Right Inside the App
 
-Want your culling preview to look closer to the camera profiles you're used to in Lightroom—or load custom underwater ColorChecker `.dcp` profiles? No command line needed—import them in 2 clicks inside the app:
+A common reason photographers hesitate to cull outside Lightroom is worrying that colors look too different to judge accurately. With `rawpicker`, there's no command line needed—bring in your familiar camera profiles in two steps:
 
-1. Click **`Profile: Import...`** in the top bar (or **`··· → Manage DCP Profiles...`**) to open the `Color Profiles (DCP)` manager.
-2. Pick the option that fits your setup (changes hot-reload immediately without restarting, and original Adobe folders are never modified):
+![Color Profiles (DCP) Manager](docs/images/dcp-import-modal.png)
+
+1. **Open the Profile Manager**: Before profiles are imported, the top bar displays **`Profile: Import...`**—click it to open `Color Profiles (DCP)` (you can also reopen it anytime from **`··· → Manage DCP Profiles...`**).
+2. **Choose the import path that matches your setup** (hot-reloads immediately without restarting, and never modifies original Adobe folders):
    - **Already have Lightroom / Adobe CameraRaw**: `rawpicker` auto-detects your local Adobe profile folder—just click **`Import from Adobe`** (optionally check `Supported brands only` to keep things lean).
-   - **No Lightroom on your travel laptop**: Click **`Download Adobe DNG Converter`** right inside the dialog (free from Adobe, no Creative Cloud subscription required), then click `Re-scan` → `Import from Adobe`. You can uninstall DNG Converter afterward.
-   - **Custom or third-party `.dcp` profiles**: Click **`Import from Folder...`** or **`Import .dcp Files...`** to load your own camera or underwater profiles directly.
+   - **No Lightroom on your travel laptop**: Click **`Download Adobe DNG Converter`** right inside the dialog (free from Adobe, no Creative Cloud subscription required), then click `Re-scan` → `Import from Adobe`. You can uninstall DNG Converter right afterward.
+   - **Custom or third-party `.dcp` profiles** (such as ColorChecker or custom underwater profiles): Click **`Import from Folder...`** or **`Import .dcp Files...`** to load them directly.
+
+![Switching Camera DCP Profiles from Top Bar](docs/images/dcp-profile-picker.png)
+
+3. **Switch camera profiles live while culling**: Once imported, the top bar turns into a **`Profile: Auto`** dropdown. It automatically matches each camera model by default, or lets you switch live between Adobe Standard, Camera Standard, Vivid, Neutral, and more right while reviewing shots.
+
+---
 
 ### Nikon Z8 / Z9 Exclusive: Auto-Fix Shadow Color Casts & Black-Level Glitches
 
@@ -114,6 +122,8 @@ Want your culling preview to look closer to the camera profiles you're used to i
 - **How `rawpicker` handles it automatically**:
   - Flags affected files automatically in Grid View with an amber `Z8 BL` badge—no manual hunting.
   - Applies live repair while viewing, and exports **bit-exact lossless fixed `.NEF` files** (single, batch, or automatically during `Move Picked`) while leaving originals untouched and preserving 100% of original EXIF, Picture Control, and previews.
+
+---
 
 ### Dive-Trip Cloud Backup (Google Drive)
 
