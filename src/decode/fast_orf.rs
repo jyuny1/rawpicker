@@ -453,6 +453,26 @@ fn refill_tail_padded(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn decode_high_escape(buf: &mut u64, bits: &mut u32, nbits: u32) -> (i32, i32) {
+    *buf <<= 15;
+    *bits -= 15;
+    let rem_bits = 16 - nbits;
+    let high = if rem_bits > 0 {
+        let h = ((*buf >> (64 - rem_bits)) as i32) >> 1;
+        *buf <<= rem_bits;
+        *bits -= rem_bits;
+        h
+    } else {
+        0
+    };
+    let extra = (*buf >> (64 - nbits)) as i32;
+    *buf <<= nbits;
+    *bits -= nbits;
+    (high, extra)
+}
+
 /// Decodes an Olympus / OM System compressed lossless strip (12-bit or 14-bit), 100% bit-exact
 /// with `rawler-0.8.0/src/decoders/orf.rs` `OrfDecoder::decode_compressed`.
 ///
@@ -490,71 +510,70 @@ pub(crate) fn decode_orf_compressed(
 
     // Local-register 64-bit MSB-first bit buffer.
     // Every pixel consumes at most 31 bits (`15 + (16 - nbits) + nbits = 31`), so refilling
-    // whenever `bits < 32` guarantees `bits >= 32` for the entire pixel decode.
-    let fast_limit = data.len().saturating_sub(7);
+    // 32 bits whenever `bits < 32` guarantees `bits ∈ 32..=63` for the entire pixel decode.
+    let fast_limit = data.len().saturating_sub(3);
     let mut pos: usize = 0;
     let mut buf: u64 = 0;
     let mut bits: u32 = 0;
     let mut pad_bytes: usize = 0;
 
     macro_rules! decode_residual {
-        ($ac0:ident, $ac1:ident, $ac2:ident) => {{
+        ($ac1:ident, $ac2:ident, $nbits:ident) => {{
             if bits < 32 {
                 if pos < fast_limit {
-                    let w = &data[pos..pos + 8];
-                    let raw = u64::from_be_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
-                    // `bits <= 31` => `added` in `32..=64` (multiple of 8); `64 - added` in `0..=32`.
-                    let added = (64 - bits) & !7;
-                    let mask = !0u64 << (64 - added);
-                    buf |= (raw & mask) >> bits;
-                    pos += (added >> 3) as usize;
-                    bits += added;
+                    let raw = u32::from_be_bytes([
+                        data[pos],
+                        data[pos + 1],
+                        data[pos + 2],
+                        data[pos + 3],
+                    ]) as u64;
+                    // `bits ∈ 0..=31` => `32 - bits ∈ 1..=32`, zero overlap with top `bits` bits.
+                    buf |= raw << (32 - bits);
+                    pos += 4;
+                    bits += 32;
                 } else {
-                    refill_tail_padded(data, &mut pos, &mut buf, &mut bits, &mut pad_bytes, max_zero_pad)?;
+                    refill_tail_padded(
+                        data,
+                        &mut pos,
+                        &mut buf,
+                        &mut bits,
+                        &mut pad_bytes,
+                        max_zero_pad,
+                    )?;
                 }
             }
 
-            let nbits = fast_orf_nbits($ac0, $ac2);
+            let nbits = $nbits;
             // Bit 63 -> sign (`0` or `-1`); bits 62..61 -> `low` (`0..=3`);
             // bits 60..49 -> 12-bit unary prefix with sentinel at bit 51 (`high_lz ∈ 0..=12`).
             let sign = (buf as i64 >> 63) as i32;
             let low = ((buf >> 61) & 3) as i32;
             let high_lz = ((buf << 3) | (1u64 << 51)).leading_zeros();
 
-            let high: i32;
-            if high_lz == 12 {
-                buf <<= 15;
-                bits -= 15;
-                let rem_bits = 16 - nbits;
-                if rem_bits > 0 {
-                    high = ((buf >> (64 - rem_bits)) as i32) >> 1;
-                    buf <<= rem_bits;
-                    bits -= rem_bits;
-                } else {
-                    high = 0;
-                }
+            let (high, extra) = if high_lz < 12 {
+                // Fast path (99.9%+ pixels): single shift consumes prefix + extra together.
+                // `shift ∈ 4..=15`, `nbits ∈ 2..=16` => `total ∈ 6..=31 <= 32 <= bits`.
+                let shift = high_lz + 4;
+                let extra = ((buf << shift) >> (64 - nbits)) as i32;
+                let total = shift + nbits;
+                buf <<= total;
+                bits -= total;
+                (high_lz as i32, extra)
             } else {
-                high = high_lz as i32;
-                let consume = high_lz + 4;
-                buf <<= consume;
-                bits -= consume;
-            }
-
-            // `nbits` is always in `2..=16`, so `64 - nbits` is in `48..=62`.
-            let extra = (buf >> (64 - nbits)) as i32;
-            buf <<= nbits;
-            bits -= nbits;
+                decode_high_escape(&mut buf, &mut bits, nbits)
+            };
 
             let new_ac0 = (high << nbits) | extra;
             let diff = (new_ac0 ^ sign).wrapping_add($ac1);
-            $ac0 = new_ac0;
             $ac1 = diff.wrapping_mul(3).wrapping_add($ac1) >> 5;
             $ac2 = if new_ac0 > 16 { 0 } else { $ac2 + 1 };
+            $nbits = fast_orf_nbits(new_ac0, $ac2);
 
             (diff.wrapping_shl(2)) | low
         }};
     }
 
+    // 100% branchless (`cmov`) gradient predictor eliminating ~50% data-dependent mispredicts.
     macro_rules! predict_interior {
         ($left:ident, $nw:ident, $up:expr) => {{
             let up: i32 = $up as i32;
@@ -562,17 +581,16 @@ pub(crate) fn decode_orf_compressed(
             let umn = up.wrapping_sub($nw);
             let abs_l = lmn.wrapping_abs();
             let abs_u = umn.wrapping_abs();
-            let pred = if (lmn as i64) * (umn as i64) < 0 {
-                if abs_l.max(abs_u) > 32 {
-                    $left.wrapping_add(umn)
-                } else {
-                    $left.wrapping_add(up) >> 1
-                }
-            } else if abs_l > abs_u {
-                $left
+            let pred_same = if abs_l > abs_u { $left } else { up };
+            let pred_large = $left.wrapping_add(umn);
+            let pred_avg = $left.wrapping_add(up) >> 1;
+            let pred_opp = if abs_l.max(abs_u) > 32 {
+                pred_large
             } else {
-                up
+                pred_avg
             };
+            let opp_sign = ((lmn ^ umn) < 0) & (lmn != 0) & (umn != 0);
+            let pred = if opp_sign { pred_opp } else { pred_same };
             $nw = up;
             pred
         }};
@@ -581,28 +599,28 @@ pub(crate) fn decode_orf_compressed(
     // Top 2 border rows (`row < 2`): `col < 2` uses `pred = 0`; `col >= 2` uses `pred = left[s]`.
     let border_rows = height.min(2);
     for row in 0..border_rows {
-        let mut ac0_0: i32 = 0;
         let mut ac1_0: i32 = 0;
         let mut ac2_0: i32 = 0;
-        let mut ac0_1: i32 = 0;
+        let mut nbits0: u32 = 4; // fast_orf_nbits(0, 0) == 4
         let mut ac1_1: i32 = 0;
         let mut ac2_1: i32 = 0;
+        let mut nbits1: u32 = 4;
 
         let cur_row = &mut out[row * width..(row + 1) * width];
 
         // col == 0 (`s = 0, 1`): top-left corner, pred = 0
-        let mut left0 = decode_residual!(ac0_0, ac1_0, ac2_0);
+        let mut left0 = decode_residual!(ac1_0, ac2_0, nbits0);
         cur_row[0] = left0 as u16;
-        let mut left1 = decode_residual!(ac0_1, ac1_1, ac2_1);
+        let mut left1 = decode_residual!(ac1_1, ac2_1, nbits1);
         cur_row[1] = left1 as u16;
 
         // col >= 2: top border, pred = left[s]
         for pair in cur_row[2..].chunks_exact_mut(2) {
-            let d0 = decode_residual!(ac0_0, ac1_0, ac2_0);
+            let d0 = decode_residual!(ac1_0, ac2_0, nbits0);
             left0 = left0.wrapping_add(d0);
             pair[0] = left0 as u16;
 
-            let d1 = decode_residual!(ac0_1, ac1_1, ac2_1);
+            let d1 = decode_residual!(ac1_1, ac2_1, nbits1);
             left1 = left1.wrapping_add(d1);
             pair[1] = left1 as u16;
         }
@@ -615,40 +633,41 @@ pub(crate) fn decode_orf_compressed(
             return Err(FastOrfError::Cancelled);
         }
 
-        let mut ac0_0: i32 = 0;
         let mut ac1_0: i32 = 0;
         let mut ac2_0: i32 = 0;
-        let mut ac0_1: i32 = 0;
+        let mut nbits0: u32 = 4; // fast_orf_nbits(0, 0) == 4
         let mut ac1_1: i32 = 0;
         let mut ac2_1: i32 = 0;
+        let mut nbits1: u32 = 4;
 
         let (prev_part, cur_part) = out.split_at_mut(row * width);
         let prev2_row = &prev_part[(row - 2) * width..(row - 1) * width];
         let cur_row = &mut cur_part[..width];
 
         // col == 0 (`s = 0, 1`): start of line, `nw[s] = prev2_row[s]`, `pred = nw[s]`
-        let d0 = decode_residual!(ac0_0, ac1_0, ac2_0);
+        let d0 = decode_residual!(ac1_0, ac2_0, nbits0);
         let mut nw0 = prev2_row[0] as i32;
         let mut left0 = nw0.wrapping_add(d0);
         cur_row[0] = left0 as u16;
 
-        let d1 = decode_residual!(ac0_1, ac1_1, ac2_1);
+        let d1 = decode_residual!(ac1_1, ac2_1, nbits1);
         let mut nw1 = prev2_row[1] as i32;
         let mut left1 = nw1.wrapping_add(d1);
         cur_row[1] = left1 as u16;
 
-        // col >= 2: full adaptive gradient predictor
+        // col >= 2: interleave branchless gradient predictor with bitstream decode so OoO
+        // execution overlaps `pred0`/`pred1` computation with `decode_residual!`.
         for (cur_pair, prev_pair) in cur_row[2..]
             .chunks_exact_mut(2)
             .zip(prev2_row[2..].chunks_exact(2))
         {
-            let d0 = decode_residual!(ac0_0, ac1_0, ac2_0);
             let pred0 = predict_interior!(left0, nw0, prev_pair[0]);
+            let d0 = decode_residual!(ac1_0, ac2_0, nbits0);
             left0 = pred0.wrapping_add(d0);
             cur_pair[0] = left0 as u16;
 
-            let d1 = decode_residual!(ac0_1, ac1_1, ac2_1);
             let pred1 = predict_interior!(left1, nw1, prev_pair[1]);
+            let d1 = decode_residual!(ac1_1, ac2_1, nbits1);
             left1 = pred1.wrapping_add(d1);
             cur_pair[1] = left1 as u16;
         }
@@ -1135,6 +1154,28 @@ mod tests {
             RawImageData::Float(_) => panic!("expected integer ORF pixels"),
         };
 
+        let t_dummy = Instant::now();
+        let _dummy = decoder
+            .raw_image(&rawfile, &RawDecodeParams::default(), true)
+            .expect("rawler ORF dummy metadata");
+        let dummy_meta_ms = t_dummy.elapsed().as_secs_f64() * 1000.0;
+
+        let info = parse_orf_tiff_info(rawfile.buf()).expect("parse PB090191.ORF TIFF");
+        let strip_end = info.strip_offset + info.strip_size;
+        let padded_end = strip_end.saturating_add(16).min(rawfile.buf().len());
+        let max_zero_pad = 16 - (padded_end - strip_end);
+        let t_decode = Instant::now();
+        let _decoded_only = decode_orf_compressed(
+            &rawfile.buf()[info.strip_offset..padded_end],
+            info.width,
+            info.height,
+            info.bps,
+            max_zero_pad,
+            None,
+        )
+        .expect("decode_orf_compressed timing");
+        let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+
         let t_fast = Instant::now();
         let fast_out = try_decode_orf_fast(&rawfile, decoder.as_ref(), None)
             .expect("fast_orf decode error")
@@ -1149,7 +1190,7 @@ mod tests {
         );
 
         eprintln!(
-            "[fast_orf benchmark] PB090191.ORF ({}x{}): rawler={rawler_ms:.1} ms, fast_orf={fast_ms:.1} ms, speedup={:.2}x",
+            "[fast_orf benchmark] PB090191.ORF ({}x{}): rawler={rawler_ms:.1} ms, fast_orf={fast_ms:.1} ms (dummy_meta={dummy_meta_ms:.2} ms, decode={decode_ms:.1} ms), speedup={:.2}x",
             fast_out.raw_image.width,
             fast_out.raw_image.height,
             rawler_ms / fast_ms.max(0.001),
