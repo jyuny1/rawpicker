@@ -210,8 +210,6 @@ cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run
 | `focus_map` | `src/bin/focus_map.rs` | バッチ CLI フォーカス解析ツール（`--manifest`、`--order L\|G`、`--gpu`、`--no-bl-fix` 等） |
 | `clut_tool` | `src/bin/clut_tool.rs` | NX Studio HALD CLUT `.NEF` 生成（`generate`）＆ `.cube` 抽出（`extract`） |
 | `dcp_import` | `src/bin/dcp_import.rs` | Adobe CameraRaw `.dcp` インポーター＆ `index.tsv` ビルダー |
-| `focus_synth` | `src/bin/focus_synth.rs` | `focus_map` v1 向け合成検証スイート（`T1`–`T7`、`T9`） |
-| `synth_report` | `src/bin/synth_report.rs` | v1 CPU `sharpness` パイプライン向け合成 CSV 検証ツール |
 | `rawpicker` | `src/main.rs` | 単一ファイル CPU/GPU デコード＆タイル統計ベンチマーク CLI |
 
 ### コアモジュール（`src/`）
@@ -228,17 +226,15 @@ cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run
 | `src/export_jpg.rs`, `src/move_picked.rs`, `src/triage.rs`, `src/prefs.rs` | EXIF/ICC 付きバッチ JPEG 書き出し、Move/Copy Picked（Undo 対応）、外部トリアージ、設定保存 |
 | `src/gdrive/` (`oauth.rs`, `api.rs`, `hash_cache.rs`, `plan.rs`, `worker.rs`) | Google Drive `drive.file` OAuth、Drive v3 クライアント、SHA-256 キャッシュ、アップロードワーカー |
 | `src/ui/`, `src/viewer/` | カスタムウィジェット、アイコン、テーマ、ネイティブファイルダイアログ、連続指数ズーム、画像ピラミッド |
-| `src/pureraw.rs` | DxO PureRAW 5 プリセット検出・起動モジュール（現在はライブラリ内のみ保持、GUI には未接続） |
 
 ---
 
 ## プラットフォーム対応とソースからのビルド
 
-### GitHub Actions ビルド＆リリース
+### macOS Release Gatekeeper に関する注意
 
-- **CI（Push / Pull Request）**：Linux `x86_64`、Windows `x86_64`、macOS Apple Silicon（`aarch64-apple-darwin`、`MACOSX_DEPLOYMENT_TARGET=11.0`）をビルドします。
-- **リリース（`v*` タグ）**：Windows `x86_64` `.zip`、macOS Universal2（`aarch64` + `x86_64`）`.dmg` / `.tar.gz` / CLI `.tar.gz`、および `SHA256SUMS.txt` を自動公開します。
-- **macOS Gatekeeper に関する注意**：配布 `.app` および CLI バイナリはアドホック署名（`codesign --force --sign -`）です。初回起動時は **システム設定 → プライバシーとセキュリティ → このまま開く** を選択するか、`xattr -cr rawpicker.app` を実行してください。署名破損を防ぐため `rawpicker.app` 内部のファイルは変更せず、カスタム `.cube` / `.dcp` は `~/Library/Application Support/rawpicker/profiles/`（または `RAWPICKER_PROFILES`）に配置してください。
+- 配布済みの macOS `.app` および CLI バイナリはアドホック署名（`codesign --force --sign -`）です。初回起動時は **システム設定 → プライバシーとセキュリティ → このまま開く** を選択するか、`xattr -cr rawpicker.app` を実行してください。
+- 署名破損を防ぐため `rawpicker.app` 内部のファイルは変更せず、カスタム `.cube` / `.dcp` は `~/Library/Application Support/rawpicker/profiles/`（または `RAWPICKER_PROFILES`）に配置してください。
 
 ### ローカルビルド（Windows / macOS / Linux）
 

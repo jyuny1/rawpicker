@@ -210,8 +210,6 @@ cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run
 | `focus_map` | `src/bin/focus_map.rs` | 批次 CLI 對焦分析工具（支援 `--manifest`、`--order L\|G`、`--gpu`、`--no-bl-fix` 等） |
 | `clut_tool` | `src/bin/clut_tool.rs` | NX Studio HALD CLUT `.NEF` 產生器（`generate`）與 `.cube` 擷取器（`extract`） |
 | `dcp_import` | `src/bin/dcp_import.rs` | Adobe CameraRaw `.dcp` 匯入與 `index.tsv` 索引建立工具 |
-| `focus_synth` | `src/bin/focus_synth.rs` | `focus_map` v1 合成測試驗證套件（`T1`–`T7`、`T9`） |
-| `synth_report` | `src/bin/synth_report.rs` | v1 CPU `sharpness` 管線合成 CSV 驗證工具 |
 | `rawpicker` | `src/main.rs` | 單檔 CPU/GPU 解碼與圖塊統計基準測試工具 |
 
 ### 核心模組（`src/`）
@@ -228,17 +226,15 @@ cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run
 | `src/export_jpg.rs`, `src/move_picked.rs`, `src/triage.rs`, `src/prefs.rs` | 批次 JPEG 匯出與 EXIF/ICC 寫入、Move/Copy Picked 整理（含 Undo）、外部 Triage 與使用者偏好設定 |
 | `src/gdrive/` (`oauth.rs`, `api.rs`, `hash_cache.rs`, `plan.rs`, `worker.rs`) | Google Drive `drive.file` OAuth、Drive v3 用戶端、SHA-256 快取與上傳排程 |
 | `src/ui/`, `src/viewer/` | 自訂介面元件、圖示、佈景主題、原生檔案對話框、指數縮放與影像金字塔 |
-| `src/pureraw.rs` | DxO PureRAW 5 預設偵測與啟動模組（目前僅保留於函式庫中，未串接至 `rawpicker_gui` 介面） |
 
 ---
 
 ## 平台支援與從原始碼建置
 
-### GitHub Actions 自動建置與 Release
+### macOS Release Gatekeeper 注意事項
 
-- **CI（Push / Pull Request）**：建置 Linux `x86_64`、Windows `x86_64` 與 macOS Apple Silicon（`aarch64-apple-darwin`，`MACOSX_DEPLOYMENT_TARGET=11.0`）。
-- **Release（`v*` 標籤）**：自動發佈 Windows `x86_64` `.zip`、macOS Universal2（`aarch64` + `x86_64`）`.dmg` / `.tar.gz` / CLI `.tar.gz` 及 `SHA256SUMS.txt`。
-- **macOS Gatekeeper 注意事項**：發佈的 `.app` 與 CLI 為 ad-hoc 簽章（`codesign --force --sign -`）。首次執行請至 **系統設定 → 隱私權與安全性 → 仍要打開**，或執行 `xattr -cr rawpicker.app`。請勿修改 `.app` 套件內部檔案以免破壞簽章；自訂 `.cube` / `.dcp` 請放置於 `~/Library/Application Support/rawpicker/profiles/`（或 `RAWPICKER_PROFILES`）。
+- 預編譯發佈的 macOS `.app` 與 CLI 為 ad-hoc 簽章（`codesign --force --sign -`）。首次執行請至 **系統設定 → 隱私權與安全性 → 仍要打開**，或執行 `xattr -cr rawpicker.app`。
+- 請勿修改 `.app` 套件內部檔案以免破壞簽章；自訂 `.cube` / `.dcp` 請放置於 `~/Library/Application Support/rawpicker/profiles/`（或 `RAWPICKER_PROFILES`）。
 
 ### 本機建置（Windows / macOS / Linux）
 

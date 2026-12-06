@@ -210,8 +210,6 @@ Open `Backup to Google Drive...` from the `···` menu or Grid toolbar to back 
 | `focus_map` | `src/bin/focus_map.rs` | Batch CLI focus analyzer (`--manifest`, `--order L\|G`, `--gpu`, `--no-bl-fix`, etc.) |
 | `clut_tool` | `src/bin/clut_tool.rs` | NX Studio HALD CLUT `.NEF` generator (`generate`) and `.cube` extractor (`extract`) |
 | `dcp_import` | `src/bin/dcp_import.rs` | Adobe CameraRaw `.dcp` importer and `index.tsv` builder |
-| `focus_synth` | `src/bin/focus_synth.rs` | Synthetic validation suite (`T1`–`T7`, `T9`) for `focus_map` v1 |
-| `synth_report` | `src/bin/synth_report.rs` | Synthetic CSV validation harness for the v1 CPU `sharpness` pipeline |
 | `rawpicker` | `src/main.rs` | Single-file CPU/GPU decode & tile stats benchmark CLI |
 
 ### Core Modules (`src/`)
@@ -228,17 +226,15 @@ Open `Backup to Google Drive...` from the `···` menu or Grid toolbar to back 
 | `src/export_jpg.rs`, `src/move_picked.rs`, `src/triage.rs`, `src/prefs.rs` | Batch JPEG export with EXIF/ICC embedding, Move/Copy Picked (with Undo), external triage store, and user preferences |
 | `src/gdrive/` (`oauth.rs`, `api.rs`, `hash_cache.rs`, `plan.rs`, `worker.rs`) | Google Drive `drive.file` OAuth, Drive v3 client, SHA-256 hash cache, and upload worker |
 | `src/ui/`, `src/viewer/` | Custom widgets, icons, theme, native file dialogs, continuous exponential zoom, and image pyramid |
-| `src/pureraw.rs` | DxO PureRAW 5 preset discovery and launcher (currently library-only; not wired into `rawpicker_gui`) |
 
 ---
 
 ## Platform Support & Building from Source
 
-### GitHub Actions Builds & Releases
+### macOS Release Gatekeeper Note
 
-- **CI (Push / Pull Request)**: Builds Linux `x86_64`, Windows `x86_64`, and macOS Apple Silicon (`aarch64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=11.0`).
-- **Releases (`v*` tags)**: Publishes Windows `x86_64` `.zip`, macOS Universal2 (`aarch64` + `x86_64`) `.dmg` / `.tar.gz` / CLI `.tar.gz`, and `SHA256SUMS.txt`.
-- **macOS Gatekeeper Note**: Release `.app` bundles and CLI binaries are ad-hoc signed (`codesign --force --sign -`). On first launch, allow via **System Settings → Privacy & Security → Open Anyway** or run `xattr -cr rawpicker.app`. Do not modify files inside `rawpicker.app`; place custom `.cube` / `.dcp` profiles in `~/Library/Application Support/rawpicker/profiles/` (or `RAWPICKER_PROFILES`).
+- Prebuilt macOS `.app` bundles and CLI binaries are ad-hoc signed (`codesign --force --sign -`). On first launch, allow via **System Settings → Privacy & Security → Open Anyway** or run `xattr -cr rawpicker.app`.
+- Do not modify files inside `rawpicker.app`; place custom `.cube` / `.dcp` profiles in `~/Library/Application Support/rawpicker/profiles/` (or `RAWPICKER_PROFILES`).
 
 ### Native Build (Windows / macOS / Linux)
 
