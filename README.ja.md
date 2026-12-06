@@ -95,6 +95,16 @@
 
 ## ダイビング旅行に嬉しい専用プラス機能
 
+### Lightroom に近い発色で選別：アプリ内ワンクリック `.dcp` プロファイル取り込み
+
+Lightroom で見慣れたカメラマッチング発色や、自分で作った水中カラーチャート用 `.dcp` プロファイルで選別したい場合も、コマンド操作は不要です。アプリ内から 2 ステップで設定できます。
+
+1. 上部バーの **`Profile: Import...`**（または右上 **`··· → Manage DCP Profiles...`**）から `Color Profiles (DCP)` 画面を開きます。
+2. 環境に合わせて取り込み方法を選びます（完了後は再起動なしで即座に反映され、既存の Adobe フォルダは一切変更しません）：
+   - **Lightroom / Adobe CameraRaw 導入済みの場合**：ローカルの Adobe プロファイルフォルダを自動検出します。**`Import from Adobe`** を押すだけで取り込み完了（対応 4 メーカーのみ絞り込み可能）。
+   - **旅行用ノート PC に Lightroom がない場合**：画面内の **`Download Adobe DNG Converter`**（無料・Creative Cloud 契約不要）から導入し、`Re-scan` → `Import from Adobe` を実行すれば OK です（取り込み後は DNG Converter を削除しても構いません）。
+   - **カスタム／サードパーティ製 `.dcp` の場合**：**`Import from Folder...`** または **`Import .dcp Files...`** から直接読み込めます。
+
 ### Nikon Z8 / Z9 専用：暗部の色かぶり・ブラックレベル異常の自動検出＆ロスレス修復
 
 ![Nikon Z8 ブラックレベル修復](docs/images/nikon-bl-fix.png)

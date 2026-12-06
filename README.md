@@ -95,6 +95,16 @@
 
 ## 潛旅額外實用工具
 
+### 讓選片發色跟 Lightroom 一致：App 內一鍵匯入相機色彩設定檔（`.dcp`）
+
+想讓選片畫面看起來更接近進 Lightroom 後習慣的原廠發色（或套用自己做的水下校色 `.dcp`）？免開終端機，在 App 內 2 步就能匯入：
+
+1. 點擊上方工具列的 **`Profile: Import...`**（或右上角 **`··· → Manage DCP Profiles...`**）開啟 `Color Profiles (DCP)` 視窗。
+2. 依你的電腦環境選擇匯入方式（匯入完成會即時套用到畫面，不需重新啟動，且絕不改動原有 Adobe 資料夾）：
+   - **已安裝 Lightroom / Adobe CameraRaw**：系統會自動偵測本機設定檔位置，直接按 **`Import from Adobe`** 即可（可勾選僅匯入 Nikon / Sony / Canon / OM SYSTEM 節省空間）。
+   - **旅途筆電沒裝 Lightroom**：視窗內直接提供免費 **Adobe DNG Converter** 下載入口（免付費訂閱），安裝後點 `Re-scan` → `Import from Adobe` 就能取得全套原廠色彩設定檔（匯入後可視需要移除 DNG Converter）。
+   - **自訂或第三方 `.dcp`（如校色卡／水下專用檔）**：點擊 **`Import from Folder...`** 或 **`Import .dcp Files...`** 直接載入。
+
 ### Nikon Z8 / Z9 專屬：暗部偏色／噪點異常自動揪出與無損修復
 
 ![Nikon Z8 黑電平修復](docs/images/nikon-bl-fix.png)

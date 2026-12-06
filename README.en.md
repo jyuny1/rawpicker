@@ -95,6 +95,16 @@ Straight-out-of-camera underwater RAWs often look cyan, dim, or hot on white san
 
 ## Extra Dive-Trip Utilities
 
+### Match Lightroom's Colors While Culling: One-Click In-App `.dcp` Profile Import
+
+Want your culling preview to look closer to the camera profiles you're used to in Lightroom—or load custom underwater ColorChecker `.dcp` profiles? No command line needed—import them in 2 clicks inside the app:
+
+1. Click **`Profile: Import...`** in the top bar (or **`··· → Manage DCP Profiles...`**) to open the `Color Profiles (DCP)` manager.
+2. Pick the option that fits your setup (changes hot-reload immediately without restarting, and original Adobe folders are never modified):
+   - **Already have Lightroom / Adobe CameraRaw**: `rawpicker` auto-detects your local Adobe profile folder—just click **`Import from Adobe`** (optionally check `Supported brands only` to keep things lean).
+   - **No Lightroom on your travel laptop**: Click **`Download Adobe DNG Converter`** right inside the dialog (free from Adobe, no Creative Cloud subscription required), then click `Re-scan` → `Import from Adobe`. You can uninstall DNG Converter afterward.
+   - **Custom or third-party `.dcp` profiles**: Click **`Import from Folder...`** or **`Import .dcp Files...`** to load your own camera or underwater profiles directly.
+
 ### Nikon Z8 / Z9 Exclusive: Auto-Fix Shadow Color Casts & Black-Level Glitches
 
 ![Nikon Z8 Black Level Fix](docs/images/nikon-bl-fix.png)
