@@ -7038,12 +7038,12 @@ impl RawPickerApp {
         let mut pick_clicked = false;
         let mut reject_clicked = false;
 
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             let gap = 8.0_f32;
             ui.spacing_mut().item_spacing.x = gap;
             let btn_w = ((ui.available_width() - gap) * 0.5).max(80.0);
-            let btn_h = 34.0_f32;
+            let btn_h = 32.0_f32;
             let sense = if has_selection {
                 egui::Sense::click()
             } else {
@@ -7071,80 +7071,105 @@ impl RawPickerApp {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
 
-                let (bg, border, icon_col, text_col) = if !has_selection {
+                // Stitch Section E tokens:
+                // - Pick:   bg-primary/15, border-primary/40, text-primary (hover: bg-primary/25)
+                // - Reject: bg-surface-container-high, border-outline-variant, text-on-surface-variant
+                //           (hover: text-error, border-error/40)
+                let primary_bg_15 = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 38);
+                let primary_bg_25 = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 64);
+                let primary_bg_32 = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 82);
+                let primary_border_40 = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 102);
+                let primary_border_60 = egui::Color32::from_rgba_unmultiplied(78, 222, 163, 153);
+
+                let error_bg_15 = egui::Color32::from_rgba_unmultiplied(255, 180, 171, 38);
+                let error_bg_25 = egui::Color32::from_rgba_unmultiplied(255, 180, 171, 64);
+                let error_border_40 = egui::Color32::from_rgba_unmultiplied(255, 180, 171, 102);
+                let error_border_70 = egui::Color32::from_rgba_unmultiplied(255, 180, 171, 178);
+
+                let (bg, border, fg) = if !has_selection {
                     (
                         ui::theme::SURFACE_LOW,
                         egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
-                        ui::theme::OUTLINE,
                         ui::theme::OUTLINE,
                     )
                 } else if is_pick {
                     if active {
                         (
                             if hovered {
-                                ui::theme::PRIMARY_CONTAINER_HOVER
+                                primary_bg_32
                             } else {
-                                ui::theme::PRIMARY_CONTAINER
+                                primary_bg_25
                             },
-                            egui::Stroke::new(1.0_f32, ui::theme::PRIMARY),
-                            ui::theme::ON_PRIMARY_CONTAINER,
-                            ui::theme::ON_PRIMARY_CONTAINER,
+                            egui::Stroke::new(1.5_f32, ui::theme::PRIMARY),
+                            ui::theme::PRIMARY,
                         )
-                    } else {
+                    } else if current_mark == TriageMark::Rejected {
                         (
                             if hovered {
-                                ui::theme::PRIMARY_TINT_BG
+                                primary_bg_15
                             } else {
-                                ui::theme::SURFACE_CONTAINER
+                                ui::theme::SURFACE_HIGH
                             },
                             egui::Stroke::new(
                                 1.0_f32,
                                 if hovered {
-                                    ui::theme::PRIMARY_TINT_BORDER
+                                    primary_border_40
                                 } else {
                                     ui::theme::OUTLINE_VARIANT
                                 },
                             ),
-                            ui::theme::PRIMARY,
                             if hovered {
                                 ui::theme::PRIMARY
                             } else {
-                                ui::theme::ON_SURFACE
+                                ui::theme::ON_SURFACE_VARIANT
                             },
+                        )
+                    } else {
+                        (
+                            if hovered {
+                                primary_bg_25
+                            } else {
+                                primary_bg_15
+                            },
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if hovered {
+                                    primary_border_60
+                                } else {
+                                    primary_border_40
+                                },
+                            ),
+                            ui::theme::PRIMARY,
                         )
                     }
                 } else if active {
-                    let active_fg = egui::Color32::from_rgb(101, 9, 17);
                     (
-                        if hovered {
-                            egui::Color32::from_rgb(255, 145, 142)
-                        } else {
-                            ui::theme::REJECT
-                        },
-                        egui::Stroke::new(1.0_f32, ui::theme::REJECT),
-                        active_fg,
-                        active_fg,
+                        if hovered { error_bg_25 } else { error_bg_15 },
+                        egui::Stroke::new(
+                            1.5_f32,
+                            if hovered {
+                                ui::theme::ERROR
+                            } else {
+                                error_border_70
+                            },
+                        ),
+                        ui::theme::ERROR,
                     )
                 } else {
                     (
-                        if hovered {
-                            ui::theme::REJECT_TINT_BG
-                        } else {
-                            ui::theme::SURFACE_CONTAINER
-                        },
+                        ui::theme::SURFACE_HIGH,
                         egui::Stroke::new(
                             1.0_f32,
                             if hovered {
-                                ui::theme::REJECT_TINT_BORDER
+                                error_border_40
                             } else {
                                 ui::theme::OUTLINE_VARIANT
                             },
                         ),
-                        ui::theme::REJECT,
                         if hovered {
-                            ui::theme::REJECT
+                            ui::theme::ERROR
                         } else {
-                            ui::theme::ON_SURFACE
+                            ui::theme::ON_SURFACE_VARIANT
                         },
                     )
                 };
@@ -7157,12 +7182,12 @@ impl RawPickerApp {
                     egui::StrokeKind::Inside,
                 );
 
-                let icon_size = 14.0_f32;
+                let icon_size = 15.0_f32;
                 let icon_gap = 6.0_f32;
                 let galley = ui.painter().layout_no_wrap(
                     label.to_owned(),
-                    ui::theme::font_inter_semibold(12.5),
-                    text_col,
+                    ui::theme::font_inter_medium(12.0),
+                    fg,
                 );
                 let content_w = icon_size + icon_gap + galley.size().x;
                 let start_x = rect.center().x - content_w * 0.5;
@@ -7170,14 +7195,14 @@ impl RawPickerApp {
                     egui::pos2(start_x + icon_size * 0.5, rect.center().y),
                     egui::vec2(icon_size, icon_size),
                 );
-                ui::icons::paint_icon(ui.painter(), icon_rect, icon, icon_col);
+                ui::icons::paint_icon(ui.painter(), icon_rect, icon, fg);
                 ui.painter().galley(
                     egui::pos2(
                         start_x + icon_size + icon_gap,
                         rect.center().y - galley.size().y * 0.5,
                     ),
                     galley,
-                    text_col,
+                    fg,
                 );
 
                 let resp = resp.on_hover_text(tooltip);
