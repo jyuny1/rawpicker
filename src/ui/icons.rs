@@ -3,6 +3,8 @@
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 
+use super::theme;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     BrandAperture,
@@ -151,5 +153,193 @@ fn paint_corner_brackets(painter: &Painter, r: Rect, arm: f32, stroke: Stroke) {
     for (p, dx, dy) in corners {
         painter.line_segment([p, p + dx], stroke);
         painter.line_segment([p, p + dy], stroke);
+    }
+}
+
+#[inline]
+fn sd_round_rect(dx: f32, dy: f32, half: f32, radius: f32) -> f32 {
+    let qx = dx.abs() - (half - radius);
+    let qy = dy.abs() - (half - radius);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+}
+
+#[inline]
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+/// Rasterize the rawpicker brand aperture emblem (`Icon::BrandAperture` on a
+/// rounded Obsidian Studio tile) at `size x size` with 4x4 supersampled
+/// anti-aliasing, returning straight RGBA8 bytes.
+pub fn render_brand_icon_rgba(size: u32) -> Vec<u8> {
+    if size == 0 {
+        return Vec::new();
+    }
+    let Some(byte_len) = (size as usize)
+        .checked_mul(size as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+
+    let bg = [
+        theme::SURFACE_LOWEST.r() as f32,
+        theme::SURFACE_LOWEST.g() as f32,
+        theme::SURFACE_LOWEST.b() as f32,
+    ];
+    let border = [
+        theme::OUTLINE_VARIANT.r() as f32,
+        theme::OUTLINE_VARIANT.g() as f32,
+        theme::OUTLINE_VARIANT.b() as f32,
+    ];
+    let fg = [
+        theme::PRIMARY.r() as f32,
+        theme::PRIMARY.g() as f32,
+        theme::PRIMARY.b() as f32,
+    ];
+
+    let s = size as f32;
+    let half = s * 0.5;
+    let cx = half;
+    let cy = half;
+    let corner_r = s * 0.21;
+    let border_w = (s * 0.032).max(1.0);
+
+    // Inner BrandAperture glyph matching Icon::BrandAperture proportions
+    // (0.12 inset, 0.28 corner arm ratio, 0.18 aperture ring, 0.06 center dot).
+    let icon_s = s * 0.72;
+    let b_half = icon_s * 0.38;
+    let arm = (b_half * 2.0) * 0.28;
+    let sw = (icon_s * 0.105).max(1.1);
+    let bracket_half_sw = sw * 1.1 * 0.5;
+    let circle_r = icon_s * 0.18;
+    let circle_half_sw = sw * 0.5;
+    let dot_r = (icon_s * 0.06).max(0.75);
+
+    let segments: [((f32, f32), (f32, f32)); 8] = [
+        ((cx - b_half, cy - b_half), (cx - b_half + arm, cy - b_half)),
+        ((cx - b_half, cy - b_half), (cx - b_half, cy - b_half + arm)),
+        ((cx + b_half, cy - b_half), (cx + b_half - arm, cy - b_half)),
+        ((cx + b_half, cy - b_half), (cx + b_half, cy - b_half + arm)),
+        ((cx - b_half, cy + b_half), (cx - b_half + arm, cy + b_half)),
+        ((cx - b_half, cy + b_half), (cx - b_half, cy + b_half - arm)),
+        ((cx + b_half, cy + b_half), (cx + b_half - arm, cy + b_half)),
+        ((cx + b_half, cy + b_half), (cx + b_half, cy + b_half - arm)),
+    ];
+
+    let mut rgba = vec![0u8; byte_len];
+    let size_usize = size as usize;
+
+    for py in 0..size_usize {
+        for px in 0..size_usize {
+            let mut sum_r = 0.0_f32;
+            let mut sum_g = 0.0_f32;
+            let mut sum_b = 0.0_f32;
+            let mut opaque_count = 0u32;
+
+            for sy in 0..4u32 {
+                let y = py as f32 + (sy as f32 + 0.5) * 0.25;
+                for sx in 0..4u32 {
+                    let x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                    let d_box = sd_round_rect(x - cx, y - cy, half, corner_r);
+                    if d_box > 0.0 {
+                        continue;
+                    }
+                    let dist_c = (x - cx).hypot(y - cy);
+                    let is_fg = dist_c <= dot_r
+                        || (dist_c - circle_r).abs() <= circle_half_sw
+                        || segments
+                            .iter()
+                            .any(|&(a, b)| sd_segment(x, y, a.0, a.1, b.0, b.1) <= bracket_half_sw);
+
+                    let col = if is_fg {
+                        fg
+                    } else if d_box >= -border_w {
+                        border
+                    } else {
+                        bg
+                    };
+                    sum_r += col[0];
+                    sum_g += col[1];
+                    sum_b += col[2];
+                    opaque_count += 1;
+                }
+            }
+
+            if opaque_count > 0 {
+                let inv = 1.0 / opaque_count as f32;
+                let idx = (py * size_usize + px) * 4;
+                rgba[idx] = (sum_r * inv).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (sum_g * inv).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (sum_b * inv).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = ((opaque_count as f32 / 16.0) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    rgba
+}
+
+/// Build the 64x64 `egui::IconData` window icon matching `Icon::BrandAperture`.
+pub fn app_window_icon() -> egui::IconData {
+    const SIZE: u32 = 64;
+    egui::IconData {
+        rgba: render_brand_icon_rgba(SIZE),
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_window_icon_dimensions_and_colors() {
+        assert!(render_brand_icon_rgba(0).is_empty());
+
+        let icon = app_window_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+
+        // Top-left corner outside the rounded tile is fully transparent.
+        assert_eq!(&icon.rgba[0..4], &[0, 0, 0, 0]);
+
+        // Center pixel lies inside the filled PRIMARY aperture dot (#4edea3).
+        let c_idx = (32 * 64 + 32) * 4;
+        assert_eq!(
+            &icon.rgba[c_idx..c_idx + 4],
+            &[
+                theme::PRIMARY.r(),
+                theme::PRIMARY.g(),
+                theme::PRIMARY.b(),
+                255
+            ]
+        );
+
+        // Background inside tile (between center dot and outer edge) is SURFACE_LOWEST.
+        let bg_idx = (8 * 64 + 32) * 4;
+        assert_eq!(
+            &icon.rgba[bg_idx..bg_idx + 4],
+            &[
+                theme::SURFACE_LOWEST.r(),
+                theme::SURFACE_LOWEST.g(),
+                theme::SURFACE_LOWEST.b(),
+                255
+            ]
+        );
     }
 }

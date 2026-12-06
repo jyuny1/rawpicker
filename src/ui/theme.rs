@@ -29,6 +29,7 @@ pub const ON_PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0, 66, 43); // #0042
 pub const PRIMARY_TINT_BG: Color32 = Color32::from_rgba_premultiplied(9, 24, 18, 28);
 pub const PRIMARY_TINT_BORDER: Color32 = Color32::from_rgba_premultiplied(34, 96, 70, 110);
 
+pub const ERROR: Color32 = Color32::from_rgb(255, 180, 171); // #ffb4ab
 pub const REJECT: Color32 = Color32::from_rgb(252, 124, 120); // #fc7c78
 pub const DANGER_RED: Color32 = Color32::from_rgb(239, 68, 68); // #ef4444
 pub const REJECT_TINT_BG: Color32 = Color32::from_rgba_premultiplied(32, 16, 15, 32);
