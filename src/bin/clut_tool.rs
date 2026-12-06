@@ -356,16 +356,6 @@ impl TiffEndian {
             .ok_or_else(|| format!("TIFF: truncated u16 at {offset}"))?;
         Ok(self.u16([s[0], s[1]]))
     }
-
-    fn u32_at(self, data: &[u8], offset: usize) -> Result<u32, String> {
-        let end = offset
-            .checked_add(4)
-            .ok_or_else(|| "TIFF: u32 offset overflow".to_string())?;
-        let s = data
-            .get(offset..end)
-            .ok_or_else(|| format!("TIFF: truncated u32 at {offset}"))?;
-        Ok(self.u32([s[0], s[1], s[2], s[3]]))
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

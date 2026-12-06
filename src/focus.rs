@@ -2982,7 +2982,6 @@ pub fn analyze_image<T: BayerSample>(
 
     // Step 7 & 8: Per-cell sums and band-pair ratios.
     let n_k = &ref_stats.n_k;
-    let c_k = &ref_stats.c_k;
     let a = noise_fit.a;
     let b = noise_fit.b;
 

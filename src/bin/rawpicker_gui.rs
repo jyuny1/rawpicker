@@ -56,17 +56,6 @@ const HEATMAP_SE_KEEP: f64 = 0.15;
 
 const THUMB_MAX_W: usize = 240;
 const THUMB_MAX_H: usize = 180;
-const FILMSTRIP_CARD_W: f32 = 134.0;
-const FILMSTRIP_CARD_H: f32 = 102.0;
-const FILMSTRIP_IMG_W: f32 = 128.0;
-const FILMSTRIP_IMG_H: f32 = 86.0;
-const GRID_CARD_W: f32 = 224.0;
-const GRID_CARD_H: f32 = 204.0;
-const GRID_IMG_W: f32 = 212.0;
-const GRID_IMG_H: f32 = 142.0;
-const GRID_SPACING: f32 = 12.0;
-const GRID_COL_STEP_W: f32 = GRID_CARD_W + GRID_SPACING;
-const CYAN_BORDER: egui::Color32 = egui::Color32::from_rgb(0, 210, 240);
 const PICK_FG: egui::Color32 = egui::Color32::from_rgb(35, 240, 130);
 const PICK_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(9, 56, 30, 225);
 const REJECT_FG: egui::Color32 = egui::Color32::from_rgb(255, 85, 85);
@@ -111,8 +100,6 @@ impl SortMode {
 #[derive(Clone, Debug)]
 struct HeaderRawTags {
     is_manual: bool,
-    is_oof: bool,
-    af_mode_short: Option<&'static str>,
     exif_line: String,
 }
 
@@ -413,11 +400,9 @@ enum WorkerEvent {
         message: String,
     },
     PrefetchCpuWarmed {
-        job_id: u64,
         path: PathBuf,
     },
     PrefetchAborted {
-        job_id: u64,
         path: PathBuf,
     },
     PrefetchFailed {
@@ -2082,24 +2067,6 @@ impl RawPickerApp {
         capture_changed
     }
 
-    fn folder_has_bl_fix_camera(&self) -> bool {
-        self.file_caps
-            .iter()
-            .flatten()
-            .any(|c| c.black_level_notch_fix)
-    }
-
-    fn current_caps(&self) -> Option<CameraCaps> {
-        if let Some(photo) = self.current_photo() {
-            return Some(caps_for_vendor_model(
-                photo.exif.vendor,
-                photo.exif.camera_model.as_deref().unwrap_or(""),
-            ));
-        }
-        self.selected_idx
-            .and_then(|i| self.file_caps.get(i).copied().flatten())
-    }
-
     fn drain_thumb_events(&mut self, ctx: &egui::Context) {
         let mut any_capture_changed = false;
         while let Ok(evt) = self.thumb_evt_rx.try_recv() {
@@ -2526,10 +2493,10 @@ impl RawPickerApp {
                         self.heatmap_in_flight = None;
                     }
                 }
-                WorkerEvent::PrefetchCpuWarmed { job_id: _, path } => {
+                WorkerEvent::PrefetchCpuWarmed { path } => {
                     self.prefetch_in_flight.remove(&path);
                 }
-                WorkerEvent::PrefetchAborted { job_id: _, path } => {
+                WorkerEvent::PrefetchAborted { path } => {
                     self.prefetch_in_flight.remove(&path);
                 }
                 WorkerEvent::PrefetchFailed { job_id, path } => {
@@ -3278,7 +3245,7 @@ impl RawPickerApp {
                                 .color(ui::theme::AMBER_DARK_BG),
                         )
                         .fill(ui::theme::AMBER)
-                        .stroke(egui::Stroke::new(1.0, ui::theme::AMBER))
+                        .stroke(egui::Stroke::new(1.0_f32, ui::theme::AMBER))
                         .corner_radius(egui::CornerRadius::same(6));
                         if ui
                             .add_enabled(!running && count > 0, export_btn)
@@ -4401,7 +4368,7 @@ impl eframe::App for RawPickerApp {
                             let r = ui.max_rect().expand2(egui::vec2(14.0, 10.0));
                             ui.painter().line_segment(
                                 [r.left_top(), r.left_bottom()],
-                                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                                egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                             );
                             egui::ScrollArea::vertical()
                                 .scroll_bar_visibility(
@@ -4425,7 +4392,7 @@ impl eframe::App for RawPickerApp {
                             let r = ui.max_rect().expand2(egui::vec2(12.0, 8.0));
                             ui.painter().line_segment(
                                 [r.left_top(), r.right_top()],
-                                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                                egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                             );
                             self.render_filmstrip(ui);
                         });
@@ -4485,7 +4452,7 @@ impl RawPickerApp {
                 let panel_rect = bar_rect.expand2(egui::vec2(16.0, 6.0));
                 ui.painter().line_segment(
                     [panel_rect.left_bottom(), panel_rect.right_bottom()],
-                    egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                    egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                 );
 
                 // Unify TopNavBar control height (ComboBoxes + custom pills/buttons) to 28px.
@@ -4850,7 +4817,7 @@ impl RawPickerApp {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(ui::theme::SURFACE_CONTAINER)
-                    .stroke(egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT))
+                    .stroke(egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT))
                     .corner_radius(egui::CornerRadius::same(10))
                     .shadow(ui::theme::popup_shadow())
                     .inner_margin(egui::Margin::same(14))
@@ -5110,7 +5077,7 @@ impl RawPickerApp {
 
             egui::Frame::new()
                 .fill(ui::theme::SURFACE_LOW)
-                .stroke(egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT))
+                .stroke(egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT))
                 .corner_radius(egui::CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(32, 32))
                 .show(ui, |ui| {
@@ -5123,7 +5090,7 @@ impl RawPickerApp {
                             emblem_r,
                             egui::CornerRadius::same(10),
                             ui::theme::SURFACE_LOWEST,
-                            egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                            egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                             egui::StrokeKind::Inside,
                         );
                         ui::icons::paint_icon(
@@ -5162,7 +5129,7 @@ impl RawPickerApp {
                                     r,
                                     egui::CornerRadius::same(4),
                                     ui::theme::SURFACE_LOWEST,
-                                    egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                                    egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                                     egui::StrokeKind::Inside,
                                 );
                                 ui.painter().text(
@@ -5304,7 +5271,7 @@ impl RawPickerApp {
                 let card_w = 340.0_f32.min((screen.width() - 48.0).max(200.0));
                 egui::Frame::new()
                     .fill(ui::theme::SURFACE_LOW)
-                    .stroke(egui::Stroke::new(2.0, ui::theme::PRIMARY))
+                    .stroke(egui::Stroke::new(2.0_f32, ui::theme::PRIMARY))
                     .corner_radius(egui::CornerRadius::same(12))
                     .shadow(ui::theme::popup_shadow())
                     .inner_margin(egui::Margin::symmetric(28, 24))
@@ -5356,7 +5323,7 @@ impl RawPickerApp {
                 let panel_rect = ui.max_rect().expand2(egui::vec2(16.0, 4.0));
                 ui.painter().line_segment(
                     [panel_rect.left_top(), panel_rect.right_top()],
-                    egui::Stroke::new(1.0, ui::theme::STATUS_BORDER),
+                    egui::Stroke::new(1.0_f32, ui::theme::STATUS_BORDER),
                 );
 
                 ui.horizontal_centered(|ui| {
@@ -5669,7 +5636,7 @@ impl RawPickerApp {
                 rect,
                 egui::CornerRadius::same(6),
                 bg,
-                egui::Stroke::new(1.0, border),
+                egui::Stroke::new(1.0_f32, border),
                 egui::StrokeKind::Inside,
             );
 
@@ -5707,7 +5674,7 @@ impl RawPickerApp {
                 } else {
                     ui::theme::AMBER_CARD_BG
                 },
-                egui::Stroke::new(1.0, ui::theme::AMBER_BORDER),
+                egui::Stroke::new(1.0_f32, ui::theme::AMBER_BORDER),
                 egui::StrokeKind::Inside,
             );
             ui.painter().circle_filled(
@@ -5776,7 +5743,7 @@ impl RawPickerApp {
                                     .color(ui::theme::AMBER_DARK_BG),
                                 )
                                 .fill(ui::theme::AMBER)
-                                .stroke(egui::Stroke::new(1.0, ui::theme::AMBER))
+                                .stroke(egui::Stroke::new(1.0_f32, ui::theme::AMBER))
                                 .corner_radius(egui::CornerRadius::same(6));
                                 if ui
                                     .add(bl_btn)
@@ -5794,7 +5761,7 @@ impl RawPickerApp {
                 let bar_rect = ui.min_rect().expand2(egui::vec2(16.0, 6.0));
                 ui.painter().line_segment(
                     [bar_rect.left_bottom(), bar_rect.right_bottom()],
-                    egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                    egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                 );
             });
 
@@ -6243,7 +6210,7 @@ impl RawPickerApp {
                         pr,
                         egui::CornerRadius::same(11),
                         af_pill_bg,
-                        egui::Stroke::new(1.0, af_pill_border),
+                        egui::Stroke::new(1.0_f32, af_pill_border),
                         egui::StrokeKind::Inside,
                     );
                     ui.painter().galley(
@@ -6566,14 +6533,14 @@ impl RawPickerApp {
                             egui::pos2(x_onset, track_y + 3.5),
                             egui::pos2(x_onset, track_y + 6.5),
                         ],
-                        egui::Stroke::new(1.0, ui::theme::PRIMARY),
+                        egui::Stroke::new(1.0_f32, ui::theme::PRIMARY),
                     );
                     painter.line_segment(
                         [
                             egui::pos2(x_soft, track_y + 3.5),
                             egui::pos2(x_soft, track_y + 6.5),
                         ],
-                        egui::Stroke::new(1.0, ui::theme::AMBER),
+                        egui::Stroke::new(1.0_f32, ui::theme::AMBER),
                     );
 
                     let dot_x = map_f(opt.effective_f_number)
@@ -6582,7 +6549,7 @@ impl RawPickerApp {
                         egui::pos2(dot_x, track_y),
                         6.0,
                         aperture_color,
-                        egui::Stroke::new(2.0, ui::theme::SURFACE_LOWEST),
+                        egui::Stroke::new(2.0_f32, ui::theme::SURFACE_LOWEST),
                     );
                     gauge_resp.on_hover_text(&aperture_tooltip);
 
@@ -6697,7 +6664,7 @@ impl RawPickerApp {
                     {
                         let frame_resp = egui::Frame::new()
                             .fill(ui::theme::SURFACE_LOWEST)
-                            .stroke(egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT_SUBTLE))
+                            .stroke(egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT_SUBTLE))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(6, 6))
                             .show(col, |ui| {
@@ -7549,7 +7516,7 @@ impl RawPickerApp {
                 pill_rect,
                 egui::CornerRadius::same(6),
                 ui::theme::BADGE_SCRIM,
-                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                 egui::StrokeKind::Inside,
             );
             painter.circle_filled(
@@ -7605,7 +7572,7 @@ impl RawPickerApp {
                 &hud_text,
                 ui::theme::BADGE_SCRIM,
                 ui::theme::ON_SURFACE,
-                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
             );
         }
 
@@ -7622,10 +7589,10 @@ impl RawPickerApp {
                 hud_rect,
                 egui::CornerRadius::same(8),
                 ui::theme::BADGE_SCRIM,
-                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
                 egui::StrokeKind::Inside,
             );
-            ui.allocate_new_ui(
+            ui.scope_builder(
                 egui::UiBuilder::new().max_rect(hud_rect.shrink2(egui::vec2(12.0, 4.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
@@ -7711,7 +7678,7 @@ impl RawPickerApp {
                 "Developing 14-bit RAW on GPU...",
                 ui::theme::BADGE_SCRIM,
                 ui::theme::ON_SURFACE_VARIANT,
-                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+                egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
             );
         }
 
@@ -7725,7 +7692,7 @@ impl RawPickerApp {
                     "PICKED",
                     PICK_BG,
                     PICK_FG,
-                    egui::Stroke::new(1.5, PICK_FG),
+                    egui::Stroke::new(1.5_f32, PICK_FG),
                 );
             }
             TriageMark::Rejected => {
@@ -7736,7 +7703,7 @@ impl RawPickerApp {
                     "REJECTED",
                     REJECT_BG,
                     REJECT_FG,
-                    egui::Stroke::new(1.5, REJECT_FG),
+                    egui::Stroke::new(1.5_f32, REJECT_FG),
                 );
             }
             TriageMark::Unmarked => {}
@@ -7768,7 +7735,7 @@ impl RawPickerApp {
             &zoom_text,
             ui::theme::BADGE_SCRIM,
             ui::theme::ON_SURFACE_VARIANT,
-            egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT),
+            egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
         );
 
         self.heatmap_opacity = heatmap_opacity_edit;
@@ -7854,7 +7821,7 @@ fn draw_pill_tooltip(
 ) {
     let resp = egui::Frame::new()
         .fill(bg)
-        .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.6)))
+        .stroke(egui::Stroke::new(1.0_f32, fg.gamma_multiply(0.6)))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -7901,7 +7868,7 @@ fn draw_mf_badge(painter: &egui::Painter, viewport_rect: egui::Rect) {
         "MF - MANUAL FOCUS (No AF Box)",
         bg,
         amber,
-        egui::Stroke::new(1.5, amber),
+        egui::Stroke::new(1.5_f32, amber),
     );
 }
 
@@ -8136,7 +8103,7 @@ fn draw_vendor_af_box(
                 draw_corner_brackets(painter, rect, color, 2.2, 0.26);
                 if exif.focus_mode == FocusMode::AfC {
                     let half = (min_dim * 0.12).clamp(3.0, 7.0);
-                    draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.6, color));
+                    draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.6_f32, color));
                 }
             } else if matches!(
                 exif.af_area_mode,
@@ -8145,11 +8112,11 @@ fn draw_vendor_af_box(
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
                 let tick = (min_dim * 0.22).clamp(3.0, 8.0);
-                let tick_stroke = egui::Stroke::new(1.5, color);
+                let tick_stroke = egui::Stroke::new(1.5_f32, color);
                 let cx = rect.center().x;
                 let cy = rect.center().y;
                 painter.line_segment([egui::pos2(cx, rect.top()), egui::pos2(cx, rect.top() - tick)], tick_stroke);
@@ -8159,12 +8126,12 @@ fn draw_vendor_af_box(
             } else if exif.focus_mode == FocusMode::AfC {
                 draw_corner_brackets(painter, rect, color, 2.2, 0.26);
                 let half = (min_dim * 0.14).clamp(3.0, 8.0);
-                draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.6, color));
+                draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.6_f32, color));
             } else {
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
             }
@@ -8185,7 +8152,7 @@ fn draw_vendor_af_box(
                     painter.rect_stroke(
                         inner,
                         egui::CornerRadius::same(inner_r),
-                        egui::Stroke::new(1.6, color),
+                        egui::Stroke::new(1.6_f32, color),
                         egui::StrokeKind::Middle,
                     );
                 }
@@ -8193,7 +8160,7 @@ fn draw_vendor_af_box(
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::same(2),
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
                 let dot_r = (min_dim * 0.12).clamp(1.5, 2.5);
@@ -8203,16 +8170,16 @@ fn draw_vendor_af_box(
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::same(corner_r),
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
                 let tick = (min_dim * 0.16).clamp(2.0, 8.0);
-                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.8, color));
+                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.8_f32, color));
             } else {
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::same(2),
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
             }
@@ -8226,19 +8193,19 @@ fn draw_vendor_af_box(
                     painter.rect_stroke(
                         inner,
                         egui::CornerRadius::ZERO,
-                        egui::Stroke::new(1.6, color),
+                        egui::Stroke::new(1.6_f32, color),
                         egui::StrokeKind::Middle,
                     );
                 }
             } else if exif.focus_mode == FocusMode::AfC {
                 draw_corner_brackets(painter, rect, color, 2.0, 0.26);
                 let tick = (min_dim * 0.16).clamp(3.0, 8.0);
-                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.6, color));
+                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.6_f32, color));
             } else {
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
             }
@@ -8248,11 +8215,11 @@ fn draw_vendor_af_box(
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(1.75, color),
+                    egui::Stroke::new(1.75_f32, color),
                     egui::StrokeKind::Middle,
                 );
                 let half = (min_dim * 0.24).clamp(4.0, 10.0);
-                draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.5, color));
+                draw_crosshair(painter, rect.center(), half, egui::Stroke::new(1.5_f32, color));
             }
             Some(
                 AfAreaMode::Tracking3D
@@ -8263,11 +8230,11 @@ fn draw_vendor_af_box(
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
                 let tick = (min_dim * 0.18).clamp(3.0, 9.0);
-                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.8, color));
+                draw_inward_edge_ticks(painter, rect, tick, egui::Stroke::new(1.8_f32, color));
             }
             Some(
                 mode @ (AfAreaMode::DynamicS
@@ -8285,7 +8252,7 @@ fn draw_vendor_af_box(
                 painter.rect_stroke(
                     rect,
                     egui::CornerRadius::ZERO,
-                    egui::Stroke::new(2.0, color),
+                    egui::Stroke::new(2.0_f32, color),
                     egui::StrokeKind::Middle,
                 );
                 if allow_synthetic_dynamic_assist {
@@ -8297,7 +8264,7 @@ fn draw_vendor_af_box(
                     let ox = rect.width() * offset_mult;
                     let oy = rect.height() * offset_mult;
                     let center = rect.center();
-                    let assist_stroke = egui::Stroke::new(1.25, color.gamma_multiply(0.9));
+                    let assist_stroke = egui::Stroke::new(1.25_f32, color.gamma_multiply(0.9));
 
                     let cardinal = [
                         egui::vec2(0.0, -oy),
@@ -8360,7 +8327,7 @@ fn draw_vendor_af_box(
                     painter.rect_stroke(
                         rect,
                         egui::CornerRadius::ZERO,
-                        egui::Stroke::new(2.0, color),
+                        egui::Stroke::new(2.0_f32, color),
                         egui::StrokeKind::Middle,
                     );
                     if exif.vendor == Vendor::Nikon
@@ -8470,7 +8437,7 @@ fn draw_af_overlays(
                 &label,
                 egui::Color32::from_rgba_unmultiplied(12, 14, 18, 205),
                 color,
-                egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+                egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
             );
         }
 }
@@ -8523,7 +8490,7 @@ fn draw_heatmap_overlay(
             painter.rect_stroke(
                 screen_rect,
                 egui::CornerRadius::ZERO,
-                egui::Stroke::new(1.0, ui::theme::PRIMARY),
+                egui::Stroke::new(1.0_f32, ui::theme::PRIMARY),
                 egui::StrokeKind::Inside,
             );
         }
@@ -8634,34 +8601,6 @@ fn format_focus_mode(exif: &NikonExifSummary) -> String {
     out
 }
 
-fn format_exif_line(exif: &NikonExifSummary) -> String {
-    let mut parts = Vec::with_capacity(3);
-    if let Some(f) = exif.f_number {
-        parts.push(format!("f/{f:.1}"));
-    }
-    if let Some((num, den)) = exif.exposure_time {
-        if den > 0 {
-            if num == 1 && den > 1 {
-                parts.push(format!("1/{den}s"));
-            } else if num < den && num > 0 {
-                let recip = (den as f64 / num as f64).round() as u32;
-                parts.push(format!("1/{recip}s"));
-            } else {
-                let secs = num as f64 / den as f64;
-                parts.push(format!("{secs:.1}s"));
-            }
-        }
-    }
-    if let Some(iso) = exif.iso {
-        parts.push(format!("ISO {iso}"));
-    }
-    if parts.is_empty() {
-        "EXIF unavailable".to_string()
-    } else {
-        parts.join(" \u{00b7} ")
-    }
-}
-
 fn fit_rect_in_box(img_size: egui::Vec2, box_rect: egui::Rect) -> egui::Rect {
     let iw = img_size.x.max(1.0);
     let ih = img_size.y.max(1.0);
@@ -8684,84 +8623,6 @@ fn file_basename(path: &Path) -> Option<String> {
     path.file_name()
         .and_then(|s| s.to_str())
         .map(ToString::to_string)
-}
-
-fn af_area_mode_pill(mode: AfAreaMode) -> Option<&'static str> {
-    match mode {
-        AfAreaMode::Tracking3D
-        | AfAreaMode::Dynamic3D
-        | AfAreaMode::DynamicWide3D
-        | AfAreaMode::DynamicPoints3D(_) => Some("3D"),
-        AfAreaMode::Single | AfAreaMode::ContrastDetectNormal | AfAreaMode::NormalArea => Some("S"),
-        AfAreaMode::Pinpoint => Some("Pin"),
-        AfAreaMode::Dynamic
-        | AfAreaMode::DynamicS
-        | AfAreaMode::DynamicM
-        | AfAreaMode::DynamicL
-        | AfAreaMode::DynamicClosestSubject
-        | AfAreaMode::GroupDynamic
-        | AfAreaMode::DynamicPoints(_)
-        | AfAreaMode::DynamicWide => Some("Dyn"),
-        AfAreaMode::WideS
-        | AfAreaMode::WideL
-        | AfAreaMode::WideCustom
-        | AfAreaMode::WideArea
-        | AfAreaMode::SingleWide
-        | AfAreaMode::ContrastDetectWide
-        | AfAreaMode::GroupArea
-        | AfAreaMode::GroupAreaHL
-        | AfAreaMode::GroupAreaVL => Some("W"),
-        AfAreaMode::AutoArea
-        | AfAreaMode::AutoPoints(_)
-        | AfAreaMode::AutoPeople
-        | AfAreaMode::AutoAnimal
-        | AfAreaMode::SubjectTracking
-        | AfAreaMode::FacePriority
-        | AfAreaMode::SubjectTrackingPoints(_)
-        | AfAreaMode::FacePriorityPoints(_)
-        | AfAreaMode::ContrastDetectFacePriority
-        | AfAreaMode::ContrastDetectSubjectTracking => Some("Auto"),
-        AfAreaMode::ContrastDetect => Some("CD"),
-        AfAreaMode::Sony(s) => {
-            if s.starts_with("Tracking") {
-                Some("Trk")
-            } else if s.contains("Spot") {
-                Some("Spot")
-            } else if s.contains("Zone") {
-                Some("Zone")
-            } else if s.contains("Wide") {
-                Some("W")
-            } else if s.contains("Center") {
-                Some("C")
-            } else {
-                Some("AF")
-            }
-        }
-        AfAreaMode::Canon(s) => {
-            if s.contains("Tracking") {
-                Some("Trk")
-            } else if s.contains("Face") {
-                Some("Face")
-            } else if s.contains("Spot") {
-                Some("Spot")
-            } else if s.contains("Zone") {
-                Some("Zone")
-            } else if s.contains("Flexizone") {
-                if s.contains("Single") {
-                    Some("S")
-                } else {
-                    Some("Flex")
-                }
-            } else if s.contains("Expand") {
-                Some("Exp")
-            } else if s.contains("Auto") || s.contains("Whole") {
-                Some("Auto")
-            } else {
-                Some("S")
-            }
-        }
-        AfAreaMode::Unknown(_) => None,
-    }
 }
 
 fn format_compact_exif_line(exif: &NikonExifSummary) -> String {
@@ -8793,17 +8654,8 @@ fn format_compact_exif_line(exif: &NikonExifSummary) -> String {
 }
 
 fn header_tags_from_exif(exif: &NikonExifSummary) -> HeaderRawTags {
-    let is_manual = exif.focus_mode == FocusMode::Manual;
-    let is_oof = !is_manual && exif.focus_result == FocusResult::OutOfFocus;
-    let af_mode_short = if is_manual {
-        None
-    } else {
-        exif.af_area_mode.and_then(af_area_mode_pill)
-    };
     HeaderRawTags {
-        is_manual,
-        is_oof,
-        af_mode_short,
+        is_manual: exif.focus_mode == FocusMode::Manual,
         exif_line: format_compact_exif_line(exif),
     }
 }
@@ -8834,16 +8686,16 @@ fn draw_tone_numeric_box(
             visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
             visuals.widgets.active.corner_radius = egui::CornerRadius::same(4);
             visuals.widgets.inactive.bg_stroke =
-                egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT);
+                egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT);
             visuals.widgets.hovered.bg_stroke = egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if enabled {
                     ui::theme::OUTLINE
                 } else {
                     ui::theme::OUTLINE_VARIANT
                 },
             );
-            visuals.selection.stroke = egui::Stroke::new(1.0, ui::theme::PRIMARY);
+            visuals.selection.stroke = egui::Stroke::new(1.0_f32, ui::theme::PRIMARY);
             ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .id_salt(("tone_num_input", field))
@@ -8907,12 +8759,6 @@ fn badge_from_metrics(metrics: &AnalysisMetrics, is_manual: bool) -> PhotoBadge 
         bl_fix_applied: metrics.black_level_fix.as_ref().is_some_and(|b| b.applied),
         is_manual,
     }
-}
-
-fn measure_pill_width(painter: &egui::Painter, text: &str, font_size: f32, pad_x: f32) -> f32 {
-    let font = egui::FontId::proportional(font_size);
-    let galley = painter.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
-    galley.size().x + pad_x * 2.0
 }
 
 fn draw_card_pill(
@@ -9020,11 +8866,11 @@ fn draw_filmstrip_card(
     );
 
     let border = if is_sel {
-        egui::Stroke::new(2.0, ui::theme::PRIMARY)
+        egui::Stroke::new(2.0_f32, ui::theme::PRIMARY)
     } else if resp.hovered() {
-        egui::Stroke::new(1.0, ui::theme::OUTLINE)
+        egui::Stroke::new(1.0_f32, ui::theme::OUTLINE)
     } else {
-        egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT)
+        egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT)
     };
     painter.rect_stroke(rect, cr, border, egui::StrokeKind::Inside);
 
@@ -9122,7 +8968,7 @@ fn draw_grid_card(
     // 1px hairline between thumbnail and footer
     painter.line_segment(
         [img_box.left_bottom(), img_box.right_bottom()],
-        egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT_SUBTLE),
+        egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT_SUBTLE),
     );
 
     // Top-left pills: Triage badge + BL status + MF
@@ -9183,7 +9029,7 @@ fn draw_grid_card(
             painter.rect_stroke(
                 r,
                 egui::CornerRadius::same(4),
-                egui::Stroke::new(1.0, ui::theme::REJECT.linear_multiply(0.55)),
+                egui::Stroke::new(1.0_f32, ui::theme::REJECT.linear_multiply(0.55)),
                 egui::StrokeKind::Inside,
             );
             px = r.right() + 5.0;
@@ -9206,7 +9052,7 @@ fn draw_grid_card(
         painter.rect_stroke(
             r,
             egui::CornerRadius::same(4),
-            egui::Stroke::new(1.0, ui::theme::AMBER.linear_multiply(0.55)),
+            egui::Stroke::new(1.0_f32, ui::theme::AMBER.linear_multiply(0.55)),
             egui::StrokeKind::Inside,
         );
         px = r.right() + 5.0;
@@ -9226,7 +9072,7 @@ fn draw_grid_card(
         painter.rect_stroke(
             r,
             egui::CornerRadius::same(4),
-            egui::Stroke::new(1.0, ui::theme::AMBER.linear_multiply(0.55)),
+            egui::Stroke::new(1.0_f32, ui::theme::AMBER.linear_multiply(0.55)),
             egui::StrokeKind::Inside,
         );
         px = r.right() + 5.0;
@@ -9280,7 +9126,7 @@ fn draw_grid_card(
                 ui::theme::BADGE_SCRIM
             },
             egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if pick_active {
                     ui::theme::PRIMARY_CONTAINER
                 } else {
@@ -9324,7 +9170,7 @@ fn draw_grid_card(
                 ui::theme::BADGE_SCRIM
             },
             egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 if rej_active {
                     ui::theme::REJECT
                 } else {
@@ -9400,20 +9246,20 @@ fn draw_grid_card(
             rect.expand(1.0),
             cr,
             egui::Stroke::new(
-                1.0,
+                1.0_f32,
                 egui::Color32::from_rgba_unmultiplied(78, 222, 163, 76),
             ),
             egui::StrokeKind::Outside,
         );
     }
     let border = if is_sel {
-        egui::Stroke::new(2.0, ui::theme::PRIMARY)
+        egui::Stroke::new(2.0_f32, ui::theme::PRIMARY)
     } else if has_bl_issue {
-        egui::Stroke::new(1.5, ui::theme::AMBER)
+        egui::Stroke::new(1.5_f32, ui::theme::AMBER)
     } else if pointer_in_card {
-        egui::Stroke::new(1.0, ui::theme::OUTLINE)
+        egui::Stroke::new(1.0_f32, ui::theme::OUTLINE)
     } else {
-        egui::Stroke::new(1.0, ui::theme::OUTLINE_VARIANT)
+        egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT)
     };
     painter.rect_stroke(rect, cr, border, egui::StrokeKind::Inside);
 
@@ -10261,7 +10107,6 @@ fn gpu_upload_loop(
             DecodePriority::Low => {
                 if decode_pool.prefetch_gen() != outcome.generation {
                     let _ = evt_tx.send(WorkerEvent::PrefetchAborted {
-                        job_id: meta.job_id,
                         path: outcome.path,
                     });
                     egui_ctx.request_repaint();
@@ -10271,7 +10116,6 @@ fn gpu_upload_loop(
                     match outcome.result {
                         Ok(_) => {
                             let _ = evt_tx.send(WorkerEvent::PrefetchCpuWarmed {
-                                job_id: meta.job_id,
                                 path: outcome.path,
                             });
                         }
@@ -10357,7 +10201,6 @@ fn gpu_upload_loop(
                             }
                             Ok(_) => {
                                 let _ = evt_tx.send(WorkerEvent::PrefetchAborted {
-                                    job_id: meta.job_id,
                                     path: outcome.path,
                                 });
                                 egui_ctx.request_repaint();

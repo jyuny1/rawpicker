@@ -31,7 +31,6 @@ pub const PRIMARY_TINT_BORDER: Color32 = Color32::from_rgba_premultiplied(34, 96
 
 pub const REJECT: Color32 = Color32::from_rgb(252, 124, 120); // #fc7c78
 pub const DANGER_RED: Color32 = Color32::from_rgb(239, 68, 68); // #ef4444
-pub const DANGER_PILL_BG: Color32 = Color32::from_rgb(153, 27, 27); // #991b1b
 pub const REJECT_TINT_BG: Color32 = Color32::from_rgba_premultiplied(32, 16, 15, 32);
 pub const REJECT_TINT_BORDER: Color32 = Color32::from_rgba_premultiplied(101, 50, 48, 102);
 
@@ -192,7 +191,7 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
     visuals.override_text_color = Some(ON_SURFACE);
     visuals.panel_fill = SURFACE;
     visuals.window_fill = SURFACE_LOW;
-    visuals.window_stroke = Stroke::new(1.0, OUTLINE_VARIANT);
+    visuals.window_stroke = Stroke::new(1.0_f32, OUTLINE_VARIANT);
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_shadow = popup_shadow();
     visuals.popup_shadow = popup_shadow();
@@ -204,39 +203,39 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
     visuals.hyperlink_color = PRIMARY;
 
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(16, 185, 129, 72);
-    visuals.selection.stroke = Stroke::new(1.0, PRIMARY);
+    visuals.selection.stroke = Stroke::new(1.0_f32, PRIMARY);
 
     let cr6 = CornerRadius::same(6);
     visuals.widgets.noninteractive.bg_fill = SURFACE_CONTAINER;
     visuals.widgets.noninteractive.weak_bg_fill = SURFACE_CONTAINER;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, OUTLINE_VARIANT);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, ON_SURFACE_VARIANT);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, OUTLINE_VARIANT);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, ON_SURFACE_VARIANT);
     visuals.widgets.noninteractive.corner_radius = cr6;
 
     visuals.widgets.inactive.bg_fill = SURFACE_CONTAINER;
     visuals.widgets.inactive.weak_bg_fill = SURFACE_CONTAINER;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, OUTLINE_VARIANT);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, ON_SURFACE);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, OUTLINE_VARIANT);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, ON_SURFACE);
     visuals.widgets.inactive.corner_radius = cr6;
 
     visuals.widgets.hovered.bg_fill = SURFACE_HIGH;
     visuals.widgets.hovered.weak_bg_fill = SURFACE_HIGH;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, OUTLINE);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, ON_SURFACE);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, OUTLINE);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, ON_SURFACE);
     visuals.widgets.hovered.corner_radius = cr6;
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = SURFACE_HIGH;
     visuals.widgets.active.weak_bg_fill = SURFACE_HIGH;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, PRIMARY);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, PRIMARY);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, PRIMARY);
     visuals.widgets.active.corner_radius = cr6;
     visuals.widgets.active.expansion = 0.0;
 
     visuals.widgets.open.bg_fill = SURFACE_HIGH;
     visuals.widgets.open.weak_bg_fill = SURFACE_HIGH;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, PRIMARY);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, ON_SURFACE);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, ON_SURFACE);
     visuals.widgets.open.corner_radius = cr6;
 
     ctx.set_visuals(visuals);

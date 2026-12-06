@@ -1,7 +1,6 @@
 //! Vendor-specific AF overlay rendering and zoom-anchor policy.
 
 use crate::meta::model::{AfPrecision, AfRegion, AfRegionRole, NormRect};
-use crate::meta::nikon::afinfo2::AfAreaMode;
 use crate::meta::nikon::{FocusMode, NikonExifSummary};
 use crate::meta::quirks::{AfHardwareClass, CameraCaps, Vendor};
 
@@ -126,6 +125,7 @@ pub fn resolve_af_overlay_plan(exif: &NikonExifSummary, caps: &CameraCaps) -> Af
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::nikon::afinfo2::AfAreaMode;
     use crate::meta::quirks::caps_for_vendor_model;
 
     fn region(x0: f32, y0: f32, x1: f32, y1: f32, role: AfRegionRole, precision: AfPrecision) -> AfRegion {
