@@ -69,7 +69,7 @@ jobs:
           cargo build --locked --release --target aarch64-apple-darwin --bin rawpicker
           cargo build --locked --release --target x86_64-apple-darwin --bin rawpicker
 
-      - name: Package macOS arm64 and Universal .app and .dmg
+      - name: Package macOS Apple Silicon and Universal .app and .dmg
         run: |
           set -euo pipefail
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
@@ -127,40 +127,40 @@ jobs:
             cp LICENSE "$app_dir/Contents/Resources/LICENSE"
             cp THIRD_PARTY_LICENSES.md "$app_dir/Contents/Resources/THIRD_PARTY_LICENSES.md"
 
-            sed 's/^            //' > "$app_dir/Contents/Info.plist" <<EOF
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0">
-            <dict>
-              <key>CFBundleDevelopmentRegion</key>
-              <string>en</string>
-              <key>CFBundleDisplayName</key>
-              <string>rawpicker</string>
-              <key>CFBundleExecutable</key>
-              <string>rawpicker</string>
-              <key>CFBundleIconFile</key>
-              <string>AppIcon</string>
-              <key>CFBundleIdentifier</key>
-              <string>io.github.jyuny1.rawpicker</string>
-              <key>CFBundleInfoDictionaryVersion</key>
-              <string>6.0</string>
-              <key>CFBundleName</key>
-              <string>rawpicker</string>
-              <key>CFBundlePackageType</key>
-              <string>APPL</string>
-              <key>CFBundleShortVersionString</key>
-              <string>${VERSION}</string>
-              <key>CFBundleVersion</key>
-              <string>${VERSION}</string>
-              <key>LSMinimumSystemVersion</key>
-              <string>11.0</string>
-              <key>NSHighResolutionCapable</key>
-              <true/>
-              <key>NSSupportsAutomaticGraphicsSwitching</key>
-              <true/>
-            </dict>
-            </plist>
-            EOF
+            cat > "$app_dir/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>rawpicker</string>
+            <key>CFBundleExecutable</key>
+            <string>rawpicker</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.jyuny1.rawpicker</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>rawpicker</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
 
             codesign --force --sign - "$app_dir"
             codesign --verify --strict "$app_dir"
@@ -171,14 +171,14 @@ jobs:
             hdiutil create -volname "rawpicker" -srcfolder "$dmg_root" -ov -format UDZO "$dmg_out"
           }
 
-          package_macos_dmg arm64 "$ARM64_BIN"
+          package_macos_dmg apple-silicon "$ARM64_BIN"
           package_macos_dmg universal "$UNIVERSAL_BIN"
 
-      - name: Upload macOS arm64 DMG
+      - name: Upload macOS Apple Silicon DMG
         uses: actions/upload-artifact@v7
         with:
-          name: rawpicker-macos-arm64
-          path: dist/rawpicker-macos-arm64.dmg
+          name: rawpicker-macos-apple-silicon
+          path: dist/rawpicker-macos-apple-silicon.dmg
           if-no-files-found: error
 
       - name: Upload macOS Universal DMG
@@ -206,9 +206,9 @@ jobs:
         run: |
           set -euo pipefail
           test -f release-artifacts/rawpicker-windows-x86_64.zip
-          test -f release-artifacts/rawpicker-macos-arm64.dmg
+          test -f release-artifacts/rawpicker-macos-apple-silicon.dmg
           test -f release-artifacts/rawpicker-macos-universal.dmg
-          (cd release-artifacts && sha256sum rawpicker-windows-x86_64.zip rawpicker-macos-arm64.dmg rawpicker-macos-universal.dmg > SHA256SUMS.txt)
+          (cd release-artifacts && sha256sum rawpicker-windows-x86_64.zip rawpicker-macos-apple-silicon.dmg rawpicker-macos-universal.dmg > SHA256SUMS.txt)
           cat release-artifacts/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -219,7 +219,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           FILES=(
             release-artifacts/rawpicker-windows-x86_64.zip
-            release-artifacts/rawpicker-macos-arm64.dmg
+            release-artifacts/rawpicker-macos-apple-silicon.dmg
             release-artifacts/rawpicker-macos-universal.dmg
             release-artifacts/SHA256SUMS.txt
           )

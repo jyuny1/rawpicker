@@ -179,7 +179,7 @@
 前往 **[GitHub Releases 最新版本页面](https://github.com/jyuny1/rawpicker/releases/latest)** 下载对应系统的预编译包，开箱即用：
 
 - **Windows（64 位）**：下载并解压 `rawpicker-windows-x86_64.zip`，直接运行 `rawpicker.exe`。需要支持 Vulkan 或 DirectX 12 的显卡驱动。
-- **macOS（Apple Silicon & Intel 通用版）**：下载 `rawpicker-macos-universal.dmg`，将 `rawpicker.app` 拖入“应用程序”文件夹即可。
+- **macOS**：Apple Silicon（M1–M4 / arm64）推荐下载体积更小的 `rawpicker-macos-apple-silicon.dmg`，Intel Mac 或跨架构使用可下载 `rawpicker-macos-universal.dmg`（Apple Silicon & Intel 通用版），打开后将 `rawpicker.app` 拖入“应用程序”文件夹即可。
   - **首次打开提示**：首次启动如遇 macOS Gatekeeper 拦截，请前往 **系统设置 → 隐私与安全性 → 仍要打开**，或在终端执行 `xattr -cr /Applications/rawpicker.app`。请勿修改 `rawpicker.app` 包内文件，以免破坏代码签名。
 - **Linux**：请参考下方开发者专区从源码编译。
 

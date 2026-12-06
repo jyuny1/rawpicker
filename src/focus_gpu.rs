@@ -3822,9 +3822,11 @@ mod tests {
                         .map(|t| (t.index, t.want_gpu))
                         .collect()
                 } else {
+                    let gpu_neighbor_budget = policy.gpu_max_slots.saturating_sub(1);
                     prefetch_candidates(pos, photos.len(), last_dir)
                         .into_iter()
-                        .map(|idx| (idx, true))
+                        .enumerate()
+                        .map(|(rank, idx)| (idx, rank < gpu_neighbor_budget))
                         .collect()
                 };
 
