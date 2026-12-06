@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::dcp_library::{sanitize_path_component, vendor_and_model_from_ucm};
+use crate::dcp_library::{
+    sanitize_path_component, starts_with_known_vendor, vendor_and_model_from_ucm,
+};
 
 const MIN_LUT_SIZE: u32 = 2;
 const MAX_LUT_SIZE: u32 = 129;
@@ -55,6 +57,15 @@ pub struct CubeLutEntry {
     pub size: u32,
     pub input_space: CubeInputSpace,
     pub camera_model: Option<String>,
+}
+
+/// Result of importing a `.cube` LUT via [`import_cube_lut`] or [`import_cube_lut_to_root`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedCubeLut {
+    pub path: PathBuf,
+    pub lut: CubeLut,
+    /// Canonical `"<vendor_lower>:<compact_model_lower>"` key for `CameraRaw` LUTs (`None` for `Srgb`).
+    pub model_key: Option<String>,
 }
 
 /// Returns the monotonic `.cube` LUT library generation counter (starts at `1`).
@@ -1016,38 +1027,111 @@ fn infer_vendor_model_from_title(
     None
 }
 
-fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+fn existing_vendor_dir_matches_prefix(root: &Path, text: &str) -> bool {
+    let Some(first_word) = text.split_whitespace().next() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|e| {
+        let p = e.path();
+        p.is_dir()
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| !n.eq_ignore_ascii_case("luts") && n.eq_ignore_ascii_case(first_word))
+    })
+}
+
+fn resolve_camera_model_header_for_import(
+    root: &Path,
+    cm: &str,
+    active_camera: Option<(&str, &str)>,
+) -> Option<(String, String)> {
+    let trimmed = cm.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if starts_with_known_vendor(trimmed) || existing_vendor_dir_matches_prefix(root, trimmed) {
+        return resolve_vendor_model("", trimmed);
+    }
+    // Vendor-less `# camera_model=` (e.g. `Z 8`): pair with active camera's make first.
+    if let Some((make, _)) = active_camera {
+        if !make.trim().is_empty() {
+            if let Some(vm) = resolve_vendor_model(make, trimmed) {
+                return Some(vm);
+            }
+        }
+    }
+    None
+}
+
+fn atomic_write_new_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = dst
         .parent()
         .ok_or_else(|| format!("Invalid destination path '{}'", dst.display()))?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create '{}': {e}", parent.display()))?;
 
-    let seq = TMP_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".rawpicker_lut_{}_{}.tmp", std::process::id(), seq);
-    let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, bytes)
-        .map_err(|e| format!("Failed to write temp file '{}': {e}", tmp_path.display()))?;
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..64 {
+        let seq = TMP_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".rawpicker_lut_{}_{}.tmp", std::process::id(), seq));
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => {
+                tmp_path = Some(cand);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create temp file '{}': {e}",
+                    cand.display()
+                ));
+            }
+        }
+    }
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, file) else {
+        return Err(format!(
+            "Failed to allocate temp file in '{}'",
+            parent.display()
+        ));
+    };
 
-    if let Err(_rename_err) = fs::rename(&tmp_path, dst) {
-        // On Windows, fs::rename fails when destination already exists.
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
-        fs::write(dst, bytes)
-            .map_err(|e| format!("Failed to write '{}': {e}", dst.display()))?;
+        return Err(format!(
+            "Failed to write temp file '{}': {e}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize '{}': {e}", dst.display()));
     }
     Ok(())
 }
 
 /// Validates and imports a `.cube` file into `root` (testable core of [`import_cube_lut`]).
 ///
-/// - `CubeInputSpace::Srgb` -> `<root>/luts/<filename>.cube`
+/// - `CubeInputSpace::Srgb` -> `<root>/luts/<filename>.cube` (`model_key = None`)
 /// - `CubeInputSpace::CameraRaw` -> `<root>/<Vendor>/<Model>/<filename>.cube`, resolving
-///   `(Vendor, Model)` from `lut.camera_model` -> `TITLE` -> `active_camera`.
+///   `(Vendor, Model)` from `lut.camera_model` -> `TITLE` -> `active_camera`, and returning
+///   the exact canonical `model_key`.
+///
+/// Never silently overwrites an existing LUT with different contents (auto-renames to
+/// `<stem>_1.cube`, `<stem>_2.cube`, ...), reuses identical-byte existing files, rejects
+/// symlink targets, and writes atomically via `create_new(true)` temp file + `rename`.
 pub fn import_cube_lut_to_root(
     root: &Path,
     src: &Path,
     active_camera: Option<(&str, &str)>,
-) -> Result<(PathBuf, CubeLut), String> {
+) -> Result<ImportedCubeLut, String> {
     let bytes =
         fs::read(src).map_err(|e| format!("Failed to read '{}': {e}", src.display()))?;
     let text = std::str::from_utf8(&bytes)
@@ -1066,52 +1150,113 @@ pub fn import_cube_lut_to_root(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("Invalid LUT filename '{}'", src.display()))?;
     let safe_stem = sanitize_path_component(raw_stem);
-    let file_name = format!("{safe_stem}.cube");
 
-    let dst_dir = match lut.input_space {
-        CubeInputSpace::Srgb => root.join("luts"),
+    let (dst_dir, model_key) = match lut.input_space {
+        CubeInputSpace::Srgb => (root.join("luts"), None),
         CubeInputSpace::CameraRaw => {
             let vm = lut
                 .camera_model
                 .as_deref()
-                .and_then(|cm| resolve_vendor_model("", cm))
-                .or_else(|| {
-                    lut.camera_model.as_deref().and_then(|cm| {
-                        active_camera.and_then(|(make, _)| resolve_vendor_model(make, cm))
-                    })
-                })
+                .and_then(|cm| resolve_camera_model_header_for_import(root, cm, active_camera))
                 .or_else(|| infer_vendor_model_from_title(root, &lut.title, active_camera))
-                .or_else(|| active_camera.and_then(|(make, model)| resolve_vendor_model(make, model)));
+                .or_else(|| {
+                    active_camera.and_then(|(make, model)| resolve_vendor_model(make, model))
+                });
 
             let (vendor, model) = vm.ok_or_else(|| {
                 "Camera-calibrated RAW LUT requires a camera model: open a photo from that camera or add `# camera_model=<Make Model>` to the .cube header.".to_string()
             })?;
-            root.join(vendor).join(model)
+            let key = normalized_camera_model_key(&vendor, &model);
+            (root.join(&vendor).join(&model), key)
         }
     };
 
-    let dst = dst_dir.join(file_name);
+    let base_dst = dst_dir.join(format!("{safe_stem}.cube"));
 
-    // Self-copy guard (if src already resides at dst)
-    let is_same = src == dst
+    if let Ok(meta) = fs::symlink_metadata(&base_dst) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to import LUT over symlink '{}'",
+                base_dst.display()
+            ));
+        }
+    }
+
+    // Self-copy guard (if src already resides at base_dst)
+    let is_same = src == base_dst
         || (fs::canonicalize(src)
             .ok()
-            .zip(fs::canonicalize(&dst).ok())
+            .zip(fs::canonicalize(&base_dst).ok())
             .is_some_and(|(a, b)| a == b));
-
-    if !is_same {
-        atomic_write_bytes(&dst, &bytes)?;
+    if is_same {
+        invalidate_library_cache();
+        return Ok(ImportedCubeLut {
+            path: base_dst,
+            lut,
+            model_key,
+        });
     }
+
+    let final_dst = if fs::symlink_metadata(&base_dst).is_ok() {
+        if fs::read(&base_dst).ok().as_deref() == Some(bytes.as_slice()) {
+            invalidate_library_cache();
+            return Ok(ImportedCubeLut {
+                path: base_dst,
+                lut,
+                model_key,
+            });
+        }
+        let mut chosen = None;
+        for suffix in 1u32..=10_000 {
+            let cand = dst_dir.join(format!("{safe_stem}_{suffix}.cube"));
+            match fs::symlink_metadata(&cand) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if fs::read(&cand).ok().as_deref() == Some(bytes.as_slice()) {
+                        invalidate_library_cache();
+                        return Ok(ImportedCubeLut {
+                            path: cand,
+                            lut,
+                            model_key,
+                        });
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    chosen = Some(cand);
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!("Failed to inspect '{}': {e}", cand.display()));
+                }
+            }
+        }
+        chosen.ok_or_else(|| {
+            format!(
+                "Unable to find an unused filename for '{safe_stem}.cube' in '{}'",
+                dst_dir.display()
+            )
+        })?
+    } else {
+        base_dst
+    };
+
+    atomic_write_new_file(&final_dst, &bytes)?;
     invalidate_library_cache();
 
-    Ok((dst, lut))
+    Ok(ImportedCubeLut {
+        path: final_dst,
+        lut,
+        model_key,
+    })
 }
 
 /// Validates and imports a `.cube` file into `crate::dcp::dcp_library_root()`.
 pub fn import_cube_lut(
     src: &Path,
     active_camera: Option<(&str, &str)>,
-) -> Result<(PathBuf, CubeLut), String> {
+) -> Result<ImportedCubeLut, String> {
     let root = crate::dcp::dcp_library_root();
     import_cube_lut_to_root(&root, src, active_camera)
 }
@@ -1410,15 +1555,38 @@ mod tests {
         // 1. Standard sRGB LUT -> <root>/luts/Cinema.cube
         let src_srgb = src_dir.join("Cinema.cube");
         fs::write(&src_srgb, sample_cube_2x2x2("")).unwrap();
-        let (dst_srgb, lut_srgb) = import_cube_lut_to_root(&root, &src_srgb, None).unwrap();
-        assert_eq!(dst_srgb, root.join("luts").join("Cinema.cube"));
-        assert_eq!(lut_srgb.input_space, CubeInputSpace::Srgb);
-        assert!(dst_srgb.is_file());
+        let imp_srgb = import_cube_lut_to_root(&root, &src_srgb, None).unwrap();
+        assert_eq!(imp_srgb.path, root.join("luts").join("Cinema.cube"));
+        assert_eq!(imp_srgb.lut.input_space, CubeInputSpace::Srgb);
+        assert_eq!(imp_srgb.model_key, None);
+        assert!(imp_srgb.path.is_file());
         assert!(library_generation() > gen0);
 
         // Self-copy guard succeeds without error
-        let (dst_same, _) = import_cube_lut_to_root(&root, &dst_srgb, None).unwrap();
-        assert_eq!(dst_same, dst_srgb);
+        let imp_same = import_cube_lut_to_root(&root, &imp_srgb.path, None).unwrap();
+        assert_eq!(imp_same.path, imp_srgb.path);
+
+        // Re-importing identical bytes from another source reuses the existing destination path
+        let src_srgb_dup = src_dir.join("dup_sub");
+        fs::create_dir_all(&src_srgb_dup).unwrap();
+        let src_srgb_identical = src_srgb_dup.join("Cinema.cube");
+        fs::write(&src_srgb_identical, sample_cube_2x2x2("")).unwrap();
+        let imp_identical = import_cube_lut_to_root(&root, &src_srgb_identical, None).unwrap();
+        assert_eq!(imp_identical.path, imp_srgb.path);
+
+        // Re-importing DIFFERENT bytes with same filename auto-renames to Cinema_1.cube (never overwrites!)
+        let src_srgb_diff = src_srgb_dup.join("Cinema.cube");
+        fs::write(
+            &src_srgb_diff,
+            sample_cube_2x2x2("").replace("Test Look", "Cinema v2"),
+        )
+        .unwrap();
+        let imp_renamed = import_cube_lut_to_root(&root, &src_srgb_diff, None).unwrap();
+        assert_eq!(imp_renamed.path, root.join("luts").join("Cinema_1.cube"));
+        assert_eq!(imp_renamed.lut.title, "Cinema v2");
+        assert!(fs::read_to_string(&imp_srgb.path)
+            .unwrap()
+            .contains("Test Look"));
 
         // 2. CameraRaw LUT with # camera_model -> <root>/Nikon/Z 8/MyPC.cube (even with no active photo)
         let src_raw_hdr = src_dir.join("MyPC.cube");
@@ -1427,10 +1595,49 @@ mod tests {
             sample_cube_2x2x2("# wb_applied_cam_rgb\n# camera_model=Nikon Z 8\n"),
         )
         .unwrap();
-        let (dst_raw_hdr, _) = import_cube_lut_to_root(&root, &src_raw_hdr, None).unwrap();
-        assert_eq!(dst_raw_hdr, root.join("Nikon").join("Z 8").join("MyPC.cube"));
+        let imp_raw_hdr = import_cube_lut_to_root(&root, &src_raw_hdr, None).unwrap();
+        assert_eq!(
+            imp_raw_hdr.path,
+            root.join("Nikon").join("Z 8").join("MyPC.cube")
+        );
+        assert_eq!(imp_raw_hdr.model_key.as_deref(), Some("nikon:z8"));
 
-        // 3. CameraRaw LUT without # camera_model or vendor title -> uses active_camera
+        // 3. CameraRaw LUT with vendor-less `# camera_model=Z 8` uses active_camera's make
+        let src_vendorless = src_dir.join("Vendorless.cube");
+        fs::write(
+            &src_vendorless,
+            sample_cube_2x2x2("# wb_applied_cam_rgb\n# camera_model=Z 8\n"),
+        )
+        .unwrap();
+        let imp_vendorless = import_cube_lut_to_root(
+            &root,
+            &src_vendorless,
+            Some(("NIKON CORPORATION", "NIKON Z 8")),
+        )
+        .unwrap();
+        assert_eq!(
+            imp_vendorless.path,
+            root.join("Nikon").join("Z 8").join("Vendorless.cube")
+        );
+        assert_eq!(imp_vendorless.model_key.as_deref(), Some("nikon:z8"));
+
+        // 4. Cross-camera TITLE-detected CameraRaw LUT (Nikon Z8 imported while Sony photo is open)
+        // must keep Nikon Z8 model_key and NEVER mis-bind to Sony!
+        let src_title_z8 = src_dir.join("Z8Look.cube");
+        fs::write(
+            &src_title_z8,
+            sample_cube_2x2x2("# wb_applied_cam_rgb\n").replace("Test Look", "Nikon Z8 NX Studio"),
+        )
+        .unwrap();
+        let imp_cross =
+            import_cube_lut_to_root(&root, &src_title_z8, Some(("SONY", "ILCE-7RM5"))).unwrap();
+        assert_eq!(
+            imp_cross.path,
+            root.join("Nikon").join("Z 8").join("Z8Look.cube")
+        );
+        assert_eq!(imp_cross.model_key.as_deref(), Some("nikon:z8"));
+
+        // 5. CameraRaw LUT without # camera_model or vendor title -> uses active_camera
         let src_raw_active = src_dir.join("DiveBlue.cube");
         fs::write(
             &src_raw_active,
@@ -1441,12 +1648,21 @@ mod tests {
         let err = import_cube_lut_to_root(&root, &src_raw_active, None).unwrap_err();
         assert!(err.contains("camera model"));
         // Succeeds when active_camera is provided
-        let (dst_raw_active, _) =
+        let imp_raw_active =
             import_cube_lut_to_root(&root, &src_raw_active, Some(("SONY", "ILCE-7RM5"))).unwrap();
         assert_eq!(
-            dst_raw_active,
+            imp_raw_active.path,
             root.join("Sony").join("ILCE-7RM5").join("DiveBlue.cube")
         );
+        assert_eq!(imp_raw_active.model_key.as_deref(), Some("sony:ilce-7rm5"));
+
+        // 6. Windows reserved device names are sanitized cleanly
+        assert_eq!(sanitize_path_component("CON"), "_CON");
+        assert_eq!(sanitize_path_component("nul"), "_nul");
+        assert_eq!(sanitize_path_component("COM1"), "_COM1");
+        assert_eq!(sanitize_path_component("lpt9"), "_lpt9");
+        assert_eq!(sanitize_path_component("AUX.foo"), "_AUX.foo");
+        assert_eq!(sanitize_path_component("Cinema"), "Cinema");
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&src_dir);

@@ -86,10 +86,41 @@ pub fn strip_nikon_prefix(model: &str) -> &str {
     }
 }
 
-/// Sanitizes a single path component (`Vendor` or `Model`).
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes a single path component (`Vendor`, `Model`, or filename stem).
 ///
 /// Replaces `/ \ : * ? " < > |` and control chars with `_`, trims leading spaces
-/// and trailing dots/spaces, and falls back to `"_"` if empty or dot-only.
+/// and trailing dots/spaces, prefixes Windows reserved device names (`CON`, `NUL`,
+/// `AUX`, `PRN`, `COM1`–`COM9`, `LPT1`–`LPT9`) with `_`, and falls back to `"_"`
+/// if empty or dot-only.
 pub fn sanitize_path_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -100,6 +131,8 @@ pub fn sanitize_path_component(raw: &str) -> String {
     let trimmed = out.trim_start_matches(' ').trim_end_matches(['.', ' ']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "_".to_string()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }
@@ -167,6 +200,30 @@ fn match_multiword_vendor_prefix<'a>(trimmed: &'a str, prefix: &str) -> Option<&
     } else {
         None
     }
+}
+
+/// Returns `true` if `text` starts with a recognized camera vendor prefix
+/// (multiword such as `OM Digital Solutions` / `Phase One`, or single-word such as `Nikon` / `Sony`).
+pub fn starts_with_known_vendor(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for multi in [
+        "OM Digital Solutions",
+        "OM System",
+        "Konica Minolta",
+        "Phase One",
+    ] {
+        if match_multiword_vendor_prefix(trimmed, multi).is_some() {
+            return true;
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .and_then(map_vendor_first_word)
+        .is_some()
 }
 
 fn starts_with_body_prefix(trimmed: &str, prefix: &str, allow_digit_after: bool) -> bool {

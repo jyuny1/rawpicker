@@ -902,25 +902,38 @@ fn effective_color_mode(raw_use_cube_lut: bool, raw_use_dcp: bool) -> DevelopCol
     }
 }
 
-/// Anti-dead-click transition when the user explicitly selects a DCP profile in TopNavBar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DcpDropdownAction {
+    Off,
+    SelectAuto,
+    SelectManual,
+}
+
+/// Anti-dead-click transition when the user selects an item in the TopNavBar `DCP:` dropdown.
 ///
-/// - If a Camera-RAW LUT is currently active (which bypasses Stage 1 DCP), disables `raw_use_cube_lut`
-///   and enables `raw_use_dcp` so the chosen DCP takes immediate visual effect.
-/// - If a standard sRGB LUT (or no LUT) is active, preserves `raw_use_cube_lut` so DCP + sRGB LUT stack.
+/// - `Off`: disables `raw_use_dcp` while preserving `raw_use_cube_lut`.
+/// - `SelectAuto` / `SelectManual`: always enables `raw_use_dcp` (fixing dead clicks when
+///   `raw_use_dcp` was `false`); disables `raw_use_cube_lut` ONLY if a Camera-RAW LUT is active
+///   (so standard sRGB LUTs keep stacking cleanly as `DCP + LUT`).
 ///
 /// Returns `true` if either `raw_use_dcp` or `raw_use_cube_lut` changed.
 fn apply_dcp_selection_transition(
     raw_use_dcp: &mut bool,
     raw_use_cube_lut: &mut bool,
-    is_manual_dcp: bool,
+    action: DcpDropdownAction,
     camera_raw_lut_active: bool,
 ) -> bool {
     let prev = (*raw_use_dcp, *raw_use_cube_lut);
-    if camera_raw_lut_active {
-        *raw_use_cube_lut = false;
-        *raw_use_dcp = true;
-    } else if is_manual_dcp {
-        *raw_use_dcp = true;
+    match action {
+        DcpDropdownAction::Off => {
+            *raw_use_dcp = false;
+        }
+        DcpDropdownAction::SelectAuto | DcpDropdownAction::SelectManual => {
+            *raw_use_dcp = true;
+            if camera_raw_lut_active {
+                *raw_use_cube_lut = false;
+            }
+        }
     }
     prev != (*raw_use_dcp, *raw_use_cube_lut)
 }
@@ -2420,24 +2433,15 @@ impl RawPickerApp {
             .map(|(make, model)| (make.as_str(), model.as_str()));
 
         match cube_lut::import_cube_lut(&picked, cam_ref) {
-            Ok((dst, lut)) => {
+            Ok(imported) => {
                 self.status_error = None;
-                self.lut_selection = match lut.input_space {
-                    CubeInputSpace::Srgb => LutSelection::GlobalSrgb(dst),
+                self.lut_selection = match imported.lut.input_space {
+                    CubeInputSpace::Srgb => LutSelection::GlobalSrgb(imported.path),
                     CubeInputSpace::CameraRaw => {
-                        let model_key = lut
-                            .camera_model
-                            .as_deref()
-                            .and_then(|cm| cube_lut::normalized_camera_model_key("", cm))
-                            .or_else(|| {
-                                active_cam.as_ref().and_then(|(make, model)| {
-                                    cube_lut::normalized_camera_model_key(make, model)
-                                })
-                            });
-                        if let Some(model_key) = model_key {
+                        if let Some(model_key) = imported.model_key {
                             LutSelection::CameraRaw {
                                 model_key,
-                                path: dst,
+                                path: imported.path,
                             }
                         } else {
                             LutSelection::Auto
@@ -2480,7 +2484,7 @@ impl RawPickerApp {
     }
 
     fn export_color_pipeline_summary(&self) -> String {
-        if let Some(photo) = self.current_photo() {
+        if let Some(photo) = self.current_photo().filter(|p| p.gpu_raw_info.is_some()) {
             let cube = photo
                 .gpu_raw_info
                 .as_ref()
@@ -7107,9 +7111,14 @@ impl RawPickerApp {
                                 cube_lut::normalized_camera_model_key(make, model)
                             });
 
+                        let lut_selected_rt = if !self.raw_use_cube_lut {
+                            egui::RichText::new(lut_label).color(ui::theme::OUTLINE)
+                        } else {
+                            egui::RichText::new(lut_label)
+                        };
                         let lut_combo_resp = egui::ComboBox::from_id_salt("cube_lut_combo")
                             .width(96.0)
-                            .selected_text(lut_label)
+                            .selected_text(lut_selected_rt)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(!lut_next_enabled, "Off")
@@ -7249,12 +7258,12 @@ impl RawPickerApp {
                             self.on_cube_library_updated(ctx);
                         }
 
-                        // Profile combo / Import CTA (always visible in Welcome, Grid, and Detail views)
+                        // DCP combo / Import CTA (always visible in Welcome, Grid, and Detail views)
                         let mut open_dcp_modal_from_topbar = false;
                         if !self.dcp_library_available {
                             if ui::widgets::studio_toggle_pill(
                                 ui,
-                                "Profile: Import...",
+                                "DCP: Import...",
                                 None,
                                 false,
                                 true,
@@ -7278,44 +7287,55 @@ impl RawPickerApp {
                             let prev_choice = model_key
                                 .as_ref()
                                 .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten());
-                            let mut next_choice = prev_choice.clone();
-                            let mut dcp_item_clicked = false;
-                            let profile_label = prev_choice
-                                .as_ref()
-                                .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
-                                .map(|s| format!("Profile: {}", truncate_label(s, 11)))
-                                .unwrap_or_else(|| "Profile: Auto".to_owned());
-                            let selected_rt = if camera_raw_lut_active {
-                                egui::RichText::new(profile_label).color(ui::theme::OUTLINE)
+                            let mut dcp_action: Option<(DcpDropdownAction, Option<PathBuf>)> = None;
+                            let dcp_label = if !self.raw_use_dcp {
+                                "DCP: Off".to_owned()
                             } else {
-                                egui::RichText::new(profile_label)
+                                prev_choice
+                                    .as_ref()
+                                    .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+                                    .map(|s| format!("DCP: {}", truncate_label(s, 10)))
+                                    .unwrap_or_else(|| "DCP: Auto".to_owned())
                             };
-                            let profile_combo_resp =
+                            let selected_rt = if !self.raw_use_dcp || camera_raw_lut_active {
+                                egui::RichText::new(dcp_label).color(ui::theme::OUTLINE)
+                            } else {
+                                egui::RichText::new(dcp_label)
+                            };
+                            let dcp_combo_resp =
                                 egui::ComboBox::from_id_salt("dcp_profile_combo")
-                                    .width(100.0)
+                                    .width(92.0)
                                     .selected_text(selected_rt)
                                     .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(!self.raw_use_dcp, "Off")
+                                            .clicked()
+                                        {
+                                            dcp_action = Some((DcpDropdownAction::Off, None));
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                self.raw_use_dcp && prev_choice.is_none(),
+                                                "Auto",
+                                            )
+                                            .clicked()
+                                        {
+                                            dcp_action =
+                                                Some((DcpDropdownAction::SelectAuto, None));
+                                        }
                                         if model_key.is_some() {
-                                            if ui
-                                                .selectable_value(&mut next_choice, None, "Auto")
-                                                .clicked()
-                                            {
-                                                dcp_item_clicked = true;
-                                            }
                                             for dcp_path in &available_dcps {
                                                 let label = dcp_path
                                                     .file_stem()
                                                     .and_then(|s| s.to_str())
                                                     .unwrap_or("Unknown");
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut next_choice,
+                                                let sel = self.raw_use_dcp
+                                                    && prev_choice.as_ref() == Some(dcp_path);
+                                                if ui.selectable_label(sel, label).clicked() {
+                                                    dcp_action = Some((
+                                                        DcpDropdownAction::SelectManual,
                                                         Some(dcp_path.clone()),
-                                                        label,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    dcp_item_clicked = true;
+                                                    ));
                                                 }
                                             }
                                         } else {
@@ -7334,30 +7354,37 @@ impl RawPickerApp {
                                         }
                                     });
                             if camera_raw_lut_active {
-                                profile_combo_resp.response.on_hover_text(
+                                dcp_combo_resp.response.on_hover_text(
                                     "Bypassed while Camera-RAW LUT is active (select a DCP to switch)",
                                 );
                             }
-                            if let Some(ref model) = model_key {
-                                if next_choice != prev_choice
-                                    || (dcp_item_clicked && camera_raw_lut_active)
-                                {
-                                    let is_manual = next_choice.is_some();
-                                    self.dcp_choice_by_model.insert(model.clone(), next_choice);
-                                    let flags_changed = apply_dcp_selection_transition(
-                                        &mut self.raw_use_dcp,
-                                        &mut self.raw_use_cube_lut,
-                                        is_manual,
-                                        camera_raw_lut_active,
-                                    );
-                                    if flags_changed {
-                                        self.prefs.raw_use_dcp = self.raw_use_dcp;
-                                        self.prefs.raw_use_cube_lut = self.raw_use_cube_lut;
-                                        self.persist_prefs_async();
+                            if let Some((action, manual_path)) = dcp_action {
+                                let choice_changed = match (&model_key, action) {
+                                    (Some(model), DcpDropdownAction::SelectAuto) => {
+                                        let changed = prev_choice.is_some();
+                                        self.dcp_choice_by_model.insert(model.clone(), None);
+                                        changed
                                     }
-                                    if self.raw_use_dcp || flags_changed {
-                                        self.on_raw_grading_changed();
+                                    (Some(model), DcpDropdownAction::SelectManual) => {
+                                        let changed = prev_choice != manual_path;
+                                        self.dcp_choice_by_model.insert(model.clone(), manual_path);
+                                        changed
                                     }
+                                    _ => false,
+                                };
+                                let flags_changed = apply_dcp_selection_transition(
+                                    &mut self.raw_use_dcp,
+                                    &mut self.raw_use_cube_lut,
+                                    action,
+                                    camera_raw_lut_active,
+                                );
+                                if flags_changed {
+                                    self.prefs.raw_use_dcp = self.raw_use_dcp;
+                                    self.prefs.raw_use_cube_lut = self.raw_use_cube_lut;
+                                    self.persist_prefs_async();
+                                }
+                                if choice_changed || flags_changed {
+                                    self.on_raw_grading_changed();
                                 }
                             }
                         }
@@ -7569,12 +7596,12 @@ impl RawPickerApp {
                             open_dcp_modal = true;
                         }
 
-                        // 3D LUT
+                        // LUT
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
-                                    egui::RichText::new("3D LUT")
+                                    egui::RichText::new("LUT")
                                         .font(ui::theme::font_inter_medium(12.5))
                                         .color(ui::theme::ON_SURFACE),
                                 );
@@ -7630,7 +7657,7 @@ impl RawPickerApp {
                                         ui,
                                         &mut self.raw_use_cube_lut,
                                         ui::theme::PRIMARY_CONTAINER,
-                                        "3D LUT",
+                                        "LUT",
                                     )
                                     .changed()
                                     {
@@ -15252,22 +15279,59 @@ mod tests {
     }
 
     #[test]
-    fn apply_dcp_selection_transition_handles_anti_dead_click_and_srgb_stacking() {
-        // Selecting any DCP while Camera-RAW LUT is active disables LUT and enables DCP
+    fn apply_dcp_selection_transition_handles_off_dead_clicks_and_srgb_stacking() {
+        // 1. Clicking Off disables DCP while leaving sRGB LUT untouched
         let (mut dcp, mut lut) = (true, true);
-        assert!(apply_dcp_selection_transition(&mut dcp, &mut lut, false, true));
+        assert!(apply_dcp_selection_transition(
+            &mut dcp,
+            &mut lut,
+            DcpDropdownAction::Off,
+            false,
+        ));
+        assert!(!dcp);
+        assert!(lut);
+
+        // 2. Clicking Auto while raw_use_dcp == false re-enables DCP (no dead click!)
+        let (mut dcp, mut lut) = (false, false);
+        assert!(apply_dcp_selection_transition(
+            &mut dcp,
+            &mut lut,
+            DcpDropdownAction::SelectAuto,
+            false,
+        ));
         assert!(dcp);
         assert!(!lut);
 
-        // Selecting manual DCP while standard sRGB LUT is active keeps LUT enabled (DCP + LUT stack)
+        // 3. Re-clicking already-selected manual DCP while raw_use_dcp == false re-enables DCP and preserves sRGB LUT
         let (mut dcp, mut lut) = (false, true);
-        assert!(apply_dcp_selection_transition(&mut dcp, &mut lut, true, false));
+        assert!(apply_dcp_selection_transition(
+            &mut dcp,
+            &mut lut,
+            DcpDropdownAction::SelectManual,
+            false,
+        ));
         assert!(dcp);
         assert!(lut);
 
-        // Selecting Auto DCP when DCP is already on and sRGB LUT is active leaves both enabled
+        // 4. Selecting Auto or Manual DCP while Camera-RAW LUT is active disables LUT and enables DCP
         let (mut dcp, mut lut) = (true, true);
-        assert!(!apply_dcp_selection_transition(&mut dcp, &mut lut, false, false));
+        assert!(apply_dcp_selection_transition(
+            &mut dcp,
+            &mut lut,
+            DcpDropdownAction::SelectAuto,
+            true,
+        ));
+        assert!(dcp);
+        assert!(!lut);
+
+        // 5. Clicking Auto when DCP is already on and sRGB LUT is active leaves both enabled
+        let (mut dcp, mut lut) = (true, true);
+        assert!(!apply_dcp_selection_transition(
+            &mut dcp,
+            &mut lut,
+            DcpDropdownAction::SelectAuto,
+            false,
+        ));
         assert!(dcp);
         assert!(lut);
     }

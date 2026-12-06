@@ -805,13 +805,18 @@ fn fs_viewport_grade(in: VsOut) -> @location(0) vec4<f32> {
     if (grade.use_cube_lut == 1u && grade.cube_size >= 2u) {
         let cam_clamped = clamp(cam_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         let inv_g = grade.cube_shaper_inv_gamma;
-        let u = select(
+        let u_raw = select(
             vec3<f32>(0.0),
             pow(max(cam_clamped, vec3<f32>(1e-10)), vec3<f32>(inv_g)),
             cam_clamped > vec3<f32>(0.0),
         );
+        let u = clamp(
+            (u_raw - grade.cube_domain_min.xyz) * grade.cube_domain_inv_span.xyz,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
         let sz = f32(grade.cube_size);
-        let coord = (clamp(u, vec3<f32>(0.0), vec3<f32>(1.0)) * (sz - 1.0) + 0.5) / sz;
+        let coord = (u * (sz - 1.0) + 0.5) / sz;
         let srgb_out = clamp(
             textureSampleLevel(cube_lut_tex, lin_sampler, coord, 0.0).xyz,
             vec3<f32>(0.0),

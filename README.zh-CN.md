@@ -116,7 +116,7 @@
 
 ![Color Profiles (DCP) 管理窗口](docs/images/dcp-import-modal.png)
 
-1. **打开配置文件管理窗口**：未导入前，顶部工具栏会直接显示 **`Profile: Import...`**，点击即可打开 `Color Profiles (DCP)` 窗口（之后也可随时通过右上角 **`··· → Manage DCP Profiles...`** 打开）。
+1. **打开配置文件管理窗口**：未导入前，顶部工具栏会直接显示 **`DCP: Import...`**，点击即可打开 `Color Profiles (DCP)` 窗口（之后也可随时通过右上角 **`··· → Manage DCP Profiles...`** 打开）。
 2. **按你的电脑环境选择导入方式**（导入后立即热重载生效，无需重启应用，绝不修改原有 Adobe 文件夹）：
    - **电脑已安装 Lightroom / Adobe Camera Raw**：自动检测本机 Adobe 配置文件目录，直接点击 **`Import from Adobe`** 即可完成（可勾选 `Supported brands only` 仅导入支持的四大品牌，更省空间）。
    - **出行笔记本未安装 Lightroom**：窗口内直接提供免费的 **`Download Adobe DNG Converter`** 入口（Adobe 官方免费工具，无需订阅 Creative Cloud），安装后依次点击 `Re-scan` → `Import from Adobe` 即可获取全套原厂配置（导入完成后可放心卸载 DNG Converter）。
@@ -124,7 +124,7 @@
 
 ![顶部工具栏切换相机 DCP 色彩配置文件](docs/images/dcp-profile-picker.png)
 
-3. **看图时实时切换色彩风格与 3D LUT**：导入完成后，顶部工具栏会变为 **`Profile: Auto`** 下拉菜单，默认按每张照片的机身自动匹配；旁边的 **`LUT: Off`** 下拉菜单支持在应用内直接导入（`Import .cube LUT...`）并切换任意标准 sRGB `.cube` 创意 LUT（与 DCP 或线性矩阵无缝叠加，并同步应用于 `Export JPG`），也支持按机身自动匹配机身校准 RAW LUT。
+3. **看图时实时切换色彩风格与 3D LUT**：导入完成后，顶部工具栏会变为 **`DCP: Auto`** 下拉菜单（可随时在 `Off`、`Auto` 与各机身配置文件间切换）；旁边的 **`LUT: Off`** 下拉菜单支持在应用内直接导入（`Import .cube LUT...`）并切换任意标准 sRGB `.cube` 创意 LUT（与 DCP 或线性矩阵无缝叠加，并同步应用于 `Export JPG`），也支持按机身自动匹配机身校准 RAW LUT。
 
 ---
 
@@ -206,7 +206,7 @@
 <summary>原厂色彩配置：导入 Adobe `.dcp` 与提取 Nikon NX Studio `.cube` 3D LUT</summary>
 
 ### 导入 Adobe `.dcp` 相机色彩配置文件
-- **应用内导入（推荐）**：点击顶部 `Profile: Import...` 或 `··· → Manage DCP Profiles...`，即可自动检测本机 Adobe Camera Raw / Adobe DNG Converter 配置文件目录，也支持手动导入自定义 `.dcp` 文件或文件夹，导入后实时生效无需重启。
+- **应用内导入（推荐）**：点击顶部 `DCP: Import...` 或 `··· → Manage DCP Profiles...`，即可自动检测本机 Adobe Camera Raw / Adobe DNG Converter 配置文件目录，也支持手动导入自定义 `.dcp` 文件或文件夹，导入后实时生效无需重启。
 - **命令行导入**：
   ```bash
   cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run]

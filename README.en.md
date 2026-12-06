@@ -116,7 +116,7 @@ No command line required—import and switch profiles directly inside the app:
 
 ![Color Profiles (DCP) Manager](docs/images/dcp-import-modal.png)
 
-1. **Open the Profile Manager**: Before profiles are imported, the top bar displays **`Profile: Import...`**—click it to open `Color Profiles (DCP)` (you can also reopen it anytime from **`··· → Manage DCP Profiles...`**).
+1. **Open the Profile Manager**: Before profiles are imported, the top bar displays **`DCP: Import...`**—click it to open `Color Profiles (DCP)` (you can also reopen it anytime from **`··· → Manage DCP Profiles...`**).
 2. **Choose the import path that matches your setup** (hot-reloads immediately without restarting, and never modifies original Adobe folders):
    - **Already have Lightroom / Adobe Camera Raw**: `rawpicker` auto-detects your local Adobe profile folder—just click **`Import from Adobe`** (optionally check `Supported brands only` to keep things lean).
    - **No Lightroom on your travel laptop**: Click **`Download Adobe DNG Converter`** right inside the dialog (free from Adobe, no Creative Cloud subscription required), then click `Re-scan` → `Import from Adobe`. You can uninstall DNG Converter afterward.
@@ -124,7 +124,7 @@ No command line required—import and switch profiles directly inside the app:
 
 ![Switching Camera DCP Profiles from Top Bar](docs/images/dcp-profile-picker.png)
 
-3. **Switch camera profiles & 3D LUTs live while culling**: Once imported, the top bar shows a **`Profile: Auto`** dropdown matched per camera model, alongside a **`LUT: Off`** dropdown where you can import (`Import .cube LUT...`) and apply any standard sRGB `.cube` creative LUT stacked on top of DCP or Linear Matrix (reflected live and in `Export JPG`), or switch to camera-calibrated RAW LUTs.
+3. **Switch camera profiles & 3D LUTs live while culling**: Once imported, the top bar shows a **`DCP: Auto`** dropdown (switchable between `Off`, `Auto`, or any per-camera DCP profile), alongside a **`LUT: Off`** dropdown where you can import (`Import .cube LUT...`) and apply any standard sRGB `.cube` creative LUT stacked on top of DCP or Linear Matrix (reflected live and in `Export JPG`), or switch to camera-calibrated RAW LUTs.
 
 ---
 
@@ -206,7 +206,7 @@ Download prebuilt binaries from **[GitHub Releases (Latest)](https://github.com/
 <summary>Camera Color Matching: Import Adobe `.dcp` Profiles & Extract Nikon NX Studio `.cube` LUTs</summary>
 
 ### Import Adobe `.dcp` Camera Profiles
-- **In-App Import (Recommended)**: Click `Profile: Import...` or `··· → Manage DCP Profiles...` to automatically detect local Adobe Camera Raw / Adobe DNG Converter folders (or pick custom `.dcp` files/folders) with instant hot-reload.
+- **In-App Import (Recommended)**: Click `DCP: Import...` or `··· → Manage DCP Profiles...` to automatically detect local Adobe Camera Raw / Adobe DNG Converter folders (or pick custom `.dcp` files/folders) with instant hot-reload.
 - **CLI Import**:
   ```bash
   cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run]

@@ -116,7 +116,7 @@
 
 ![Color Profiles (DCP) 管理画面](docs/images/dcp-import-modal.png)
 
-1. **プロファイル管理画面を開く**：プロファイルを取り込む前は、上部バーに **`Profile: Import...`** が表示されます。クリックするだけで`Color Profiles (DCP)`画面が開きます（取り込み後も右上の **`··· → Manage DCP Profiles...`** からいつでも開けます）。
+1. **プロファイル管理画面を開く**：プロファイルを取り込む前は、上部バーに **`DCP: Import...`** が表示されます。クリックするだけで`Color Profiles (DCP)`画面が開きます（取り込み後も右上の **`··· → Manage DCP Profiles...`** からいつでも開けます）。
 2. **お使いの環境に合わせて取り込む**（取り込み後は再起動なしで即座に反映され、既存のAdobeフォルダを変更することもありません）：
    - **Lightroom / Adobe Camera Rawをお使いの場合**：ローカルのAdobeプロファイルフォルダを自動で検出します。**`Import from Adobe`** を押すだけで取り込みが完了します（対応4メーカーのみに絞るチェックボックスも利用できます）。
    - **旅行用ノートPCにLightroomが入っていない場合**：画面内の **`Download Adobe DNG Converter`**（Adobe公式・無料、Creative Cloud契約不要）からインストールし、`Re-scan` → `Import from Adobe`の順にクリックすれば純正プロファイルを取得できます（取り込み完了後はDNG Converterをアンインストールしても問題ありません）。
@@ -124,7 +124,7 @@
 
 ![上部バーからのカメラ DCP プロファイル切り替え](docs/images/dcp-profile-picker.png)
 
-3. **写真を見ながらリアルタイムに発色・3D LUTを切り替え**：取り込み後は上部バーが **`Profile: Auto`** メニューに変わり、各カメラ機種に合わせて自動適用されます。隣の **`LUT: Off`** メニューからは標準sRGB `.cube` LUTをアプリ内で取り込み（`Import .cube LUT...`）、DCPまたはリニアマトリクスに重ねてリアルタイム表示・`Export JPG`へ反映でき、カメラ専用RAW LUTの自動切り替えにも対応します。
+3. **写真を見ながらリアルタイムに発色・3D LUTを切り替え**：取り込み後は上部バーが **`DCP: Auto`** メニュー（`Off` / `Auto` / 機種別DCPを選択可能）に変わります。隣の **`LUT: Off`** メニューからは標準sRGB `.cube` LUTをアプリ内で取り込み（`Import .cube LUT...`）、DCPまたはリニアマトリクスに重ねてリアルタイム表示・`Export JPG`へ反映でき、カメラ専用RAW LUTの自動切り替えにも対応します。
 
 ---
 
@@ -206,7 +206,7 @@
 <summary>発色合わせ：Adobe `.dcp` 取り込み・Nikon NX Studio `.cube` LUT 抽出</summary>
 
 ### Adobe `.dcp` カメラプロファイルの取り込み
-- **アプリ内取り込み（推奨）**：上部の`Profile: Import...`または`··· → Manage DCP Profiles...`を開くと、ローカルのAdobe Camera Raw / Adobe DNG Converterフォルダを自動検出し、任意の`.dcp`ファイル／フォルダも再起動なしで即時反映できます。
+- **アプリ内取り込み（推奨）**：上部の`DCP: Import...`または`··· → Manage DCP Profiles...`を開くと、ローカルのAdobe Camera Raw / Adobe DNG Converterフォルダを自動検出し、任意の`.dcp`ファイル／フォルダも再起動なしで即時反映できます。
 - **コマンドラインからの取り込み**：
   ```bash
   cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run]
