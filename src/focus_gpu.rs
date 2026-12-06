@@ -3462,9 +3462,26 @@ mod tests {
                 cc.n_r, gc.n_r
             );
             assert_eq!(
-                cc.edge_px, gc.edge_px,
-                "cell {idx} edge_px mismatch: cpu={}, gpu={}",
-                cc.edge_px, gc.edge_px
+                cc.clumps, gc.clumps,
+                "cell {idx} clumps mismatch: cpu={}, gpu={}",
+                cc.clumps, gc.clumps
+            );
+            assert_eq!(
+                cc.clip_px, gc.clip_px,
+                "cell {idx} clip_px mismatch: cpu={}, gpu={}",
+                cc.clip_px, gc.clip_px
+            );
+            assert_eq!(
+                cc.textured, gc.textured,
+                "cell {idx} textured mismatch: cpu={}, gpu={}",
+                cc.textured, gc.textured
+            );
+            let sg_tol = cc.s_g.abs() * 1e-4 + 1e-2;
+            assert!(
+                (cc.s_g - gc.s_g).abs() <= sg_tol,
+                "cell {idx} s_g mismatch: cpu={}, gpu={}, tol={sg_tol}",
+                cc.s_g,
+                gc.s_g
             );
             for b in 0..3 {
                 let c_se = cc.bands[order_g][b].s_e;
