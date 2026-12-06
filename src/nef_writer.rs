@@ -968,23 +968,42 @@ fn parse_nef_lossless_info(orig_nef_bytes: &[u8]) -> Result<ParsedNefInfo, Strin
     })
 }
 
-/// Read-only metadata extracted from a qualifying Nikon Lossless Compressed (`34713`)
-/// NEF for the fast pure-Rust decoder (`crate::decode::fast_nef`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Decoding mode for [`NefFastDecodeInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NefFastMode {
+    /// True lossless Nikon Compressed (`v0 == 0x46`), no linearization curve / dithering.
+    Lossless,
+    /// Nikon Lossy Compressed (`v0 == 0x44`, `v1 ∈ {0x20, 0x40}`) with interpolated
+    /// linearization curve (`len == 1 << real_bps`) and optional `split_row` Huffman switch.
+    LossyCurve {
+        real_bps: u32,
+        split_row: usize,
+        curve: Vec<u16>,
+    },
+}
+
+/// Read-only metadata extracted from a qualifying Nikon Compressed (`34713`)
+/// NEF (single/multi-strip lossless or lossy curve `v0 == 0x44`) for the fast
+/// pure-Rust decoder (`crate::decode::fast_nef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NefFastDecodeInfo {
     pub raw_strip_offset: usize,
     pub raw_strip_length: usize,
+    pub first_strip_length: usize,
     pub width: usize,
     pub height: usize,
     pub bps: u32,
     pub huff_select: usize,
     pub initial_predictors: [[i32; 2]; 2],
+    pub mode: NefFastMode,
 }
 
 /// Fast, zero-copy read-only inspection of TIFF / SubIFD / Nikon MakerNote (`NefMeta2`)
-/// headers to determine whether `data` qualifies for the pure-Rust Nikon Lossless NEF
-/// decoder. Returns `None` cleanly on any non-Nikon, non-lossless, encrypted, multi-strip,
-/// JPEG-XS (HE/HE*), or malformed input so callers can fall back seamlessly to `rawler`.
+/// headers to determine whether `data` qualifies for the pure-Rust Nikon NEF fast decoder
+/// (contiguous single- or multi-strip lossless `v0 == 0x46`, or lossy curve `v0 == 0x44`
+/// with `v1 ∈ {0x20, 0x40}`). Returns `None` cleanly on any non-Nikon, encrypted,
+/// non-contiguous multi-strip, JPEG-XS (HE/HE*), or malformed input so callers can fall
+/// back seamlessly to `rawler`.
 pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInfo> {
     let (main, ifd0_offset) = TiffView::parse_header(data, 0).ok()?;
     let ifd0 = main.read_ifd(data, ifd0_offset).ok()?;
@@ -1000,7 +1019,10 @@ pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInf
         compression: u32,
         raw_strip_offset: usize,
         raw_strip_length: usize,
-        is_single_strip: bool,
+        first_strip_length: usize,
+        strip_count: usize,
+        strips_contiguous: bool,
+        counts_is_long: bool,
         rows_per_strip: Option<usize>,
         is_jpeg_xs: bool,
     }
@@ -1039,8 +1061,9 @@ pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInf
             .transpose()
             .ok()?
             .unwrap_or_default();
-        let counts = main
-            .find_entry(&entries, TAG_STRIP_BYTE_COUNTS)
+        let counts_entry = main.find_entry(&entries, TAG_STRIP_BYTE_COUNTS);
+        let counts_is_long = counts_entry.is_some_and(|e| e.field_type == TYPE_LONG);
+        let counts = counts_entry
             .map(|e| main.entry_u32_array(data, e))
             .transpose()
             .ok()?
@@ -1050,15 +1073,34 @@ pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInf
             continue;
         }
 
-        let strip_offset = offsets.iter().copied().min()? as usize;
-        let mut strip_end = 0usize;
+        // Verify strict contiguity: `offsets[i] + counts[i] == offsets[i + 1]` for all strips,
+        // matching `rawler`'s contiguous multi-strip read (`nef.rs:213-227`).
+        let strip_offset = offsets[0] as usize;
+        let first_strip_length = counts[0] as usize;
+        let mut running_end = strip_offset;
+        let mut strips_contiguous = true;
         for (&o, &c) in offsets.iter().zip(&counts) {
-            let end = (o as usize).checked_add(c as usize)?;
-            if end > strip_end {
-                strip_end = end;
+            if (o as usize) != running_end {
+                strips_contiguous = false;
+                break;
+            }
+            match running_end.checked_add(c as usize) {
+                Some(next) => running_end = next,
+                None => {
+                    strips_contiguous = false;
+                    break;
+                }
             }
         }
-        let strip_length = strip_end.saturating_sub(strip_offset);
+        let strip_length = if strips_contiguous {
+            running_end.saturating_sub(strip_offset)
+        } else {
+            let mut total = 0usize;
+            for &c in &counts {
+                total = total.checked_add(c as usize)?;
+            }
+            total
+        };
         if strip_length == 0 {
             continue;
         }
@@ -1091,7 +1133,10 @@ pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInf
             compression,
             raw_strip_offset: strip_offset,
             raw_strip_length: strip_length,
-            is_single_strip: offsets.len() == 1 && counts.len() == 1,
+            first_strip_length,
+            strip_count: offsets.len(),
+            strips_contiguous,
+            counts_is_long,
             rows_per_strip,
             is_jpeg_xs,
         });
@@ -1100,13 +1145,25 @@ pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInf
     let raw = best_raw?;
     if raw.compression != COMPRESSION_NIKON_LOSSLESS
         || raw.is_jpeg_xs
-        || !raw.is_single_strip
+        || !raw.strips_contiguous
         || (raw.bps != 12 && raw.bps != 14)
         || raw.width == 0
         || raw.height == 0
         || raw.width % 2 != 0
-        || raw.rows_per_strip.is_some_and(|rps| rps != raw.height)
     {
+        return None;
+    }
+
+    // Align with `rawler` `nef.rs:217-227`:
+    // - When `rows_per_strip != height`, `rawler` sums LONG `StripByteCounts`.
+    // - When `rows_per_strip == height` (or tag absent), `rawler` only reads `counts[0]`,
+    //   so multi-strip requires `rows_per_strip` to be present and `!= height` with LONG counts.
+    let rps_matches_height = raw.rows_per_strip.unwrap_or(raw.height) == raw.height;
+    if raw.strip_count > 1 {
+        if rps_matches_height || !raw.counts_is_long {
+            return None;
+        }
+    } else if !rps_matches_height && !raw.counts_is_long {
         return None;
     }
 
@@ -1143,32 +1200,114 @@ pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInf
 
     let v0 = meta_bytes[0];
     let v1 = meta_bytes[1];
-    // Strict lossless-only gate: v0 == 0x46 (70, no linearization curve) and unencrypted
-    // (v0 != 0x49 && v1 != 0x58).
-    if v0 != NEFMETA_VER_LOSSLESS || v1 == NEFMETA_V1_SKIP_2110 {
+    // Reject encrypted NefMeta (`v0 == 0x49 (73)` or `v1 == 0x58 (88)`).
+    if v0 == NEFMETA_V0_SKIP_2110 || v1 == NEFMETA_V1_SKIP_2110 {
         return None;
     }
 
-    let (huff_select, initial_predictors, split_row) =
-        parse_nikon_meta(meta_bytes, &embedded, raw.bps).ok()?;
-    let expected_huff_select = if raw.bps == 14 {
-        HUFF_TABLE_LOSSLESS_12 + HUFF_TABLE_14BIT_OFFSET
-    } else {
-        HUFF_TABLE_LOSSLESS_12
-    };
-    if split_row != 0 || huff_select != expected_huff_select {
-        return None;
+    // Read initial predictors at `meta_bytes[2..10]` (matches `rawler` `nef.rs:626-627`).
+    let val0 = embedded.decode_u16_slice(&meta_bytes[2..4]).ok()? as i32;
+    let val1 = embedded.decode_u16_slice(&meta_bytes[4..6]).ok()? as i32;
+    let val2 = embedded.decode_u16_slice(&meta_bytes[6..8]).ok()? as i32;
+    let val3 = embedded.decode_u16_slice(&meta_bytes[8..10]).ok()? as i32;
+    let initial_predictors = [[val0, val2], [val1, val3]];
+
+    if v0 == NEFMETA_VER_LOSSLESS {
+        let huff_select = if raw.bps == 14 {
+            HUFF_TABLE_LOSSLESS_12 + HUFF_TABLE_14BIT_OFFSET
+        } else {
+            HUFF_TABLE_LOSSLESS_12
+        };
+        return Some(NefFastDecodeInfo {
+            raw_strip_offset: raw.raw_strip_offset,
+            raw_strip_length: raw.raw_strip_length,
+            first_strip_length: raw.first_strip_length,
+            width: raw.width,
+            height: raw.height,
+            bps: raw.bps,
+            huff_select,
+            initial_predictors,
+            mode: NefFastMode::Lossless,
+        });
     }
 
-    Some(NefFastDecodeInfo {
-        raw_strip_offset: raw.raw_strip_offset,
-        raw_strip_length: raw.raw_strip_length,
-        width: raw.width,
-        height: raw.height,
-        bps: raw.bps,
-        huff_select,
-        initial_predictors,
-    })
+    // Nikon Lossy Compressed (`v0 == 0x44 (68)` with `v1 ∈ {0x20 (32), 0x40 (64)}`),
+    // matching `rawler-0.8.0/src/decoders/nef.rs:638-664`.
+    if v0 == NEFMETA_VER_LOSSY_CURVE
+        && (v1 == NEFMETA_V1_CURVE_NORMAL || v1 == NEFMETA_V1_CURVE_QUARTERED)
+    {
+        let huff_select = if raw.bps == 14 {
+            HUFF_TABLE_14BIT_OFFSET
+        } else {
+            0
+        };
+        let real_bps = if v1 == NEFMETA_V1_CURVE_QUARTERED {
+            raw.bps.checked_sub(2)?
+        } else {
+            raw.bps
+        };
+        if !(8..=14).contains(&real_bps) {
+            return None;
+        }
+        let max = 1usize << real_bps;
+
+        // `csize` at offset 10..12, `split` at offset 562..564.
+        if meta_bytes.len() < NEFMETA_SPLIT_ROW_OFFSET + 2 {
+            return None;
+        }
+        let csize = embedded.decode_u16_slice(&meta_bytes[10..12]).ok()? as usize;
+        if csize <= 1 {
+            return None;
+        }
+        let step = max / (csize - 1);
+        if step == 0 || (csize - 1).checked_mul(step) != Some(max) {
+            return None;
+        }
+        let ctrl_bytes = csize.checked_mul(2)?;
+        let ctrl_end = 12usize.checked_add(ctrl_bytes)?;
+        if ctrl_end > meta_bytes.len() {
+            return None;
+        }
+
+        // Allocate `max + 1` so `points[(csize - 1) * step] = points[max]` is in-bounds
+        // for linear interpolation of the final segment `max - step .. max`.
+        let mut points = vec![0u16; max + 1];
+        for i in 0..csize {
+            let off = 12 + i * 2;
+            points[i * step] = embedded.decode_u16_slice(&meta_bytes[off..off + 2]).ok()?;
+        }
+        for i in 0..max {
+            let b_scale = i % step;
+            let a_pos = i - b_scale;
+            let b_pos = a_pos + step;
+            let a_scale = step - b_scale;
+            points[i] = ((a_scale * points[a_pos] as usize + b_scale * points[b_pos] as usize)
+                / step) as u16;
+        }
+        points.truncate(max);
+
+        let split_row = embedded
+            .decode_u16_slice(&meta_bytes[NEFMETA_SPLIT_ROW_OFFSET..NEFMETA_SPLIT_ROW_OFFSET + 2])
+            .ok()? as usize;
+
+        return Some(NefFastDecodeInfo {
+            raw_strip_offset: raw.raw_strip_offset,
+            raw_strip_length: raw.raw_strip_length,
+            first_strip_length: raw.first_strip_length,
+            width: raw.width,
+            height: raw.height,
+            bps: raw.bps,
+            huff_select,
+            initial_predictors,
+            mode: NefFastMode::LossyCurve {
+                real_bps,
+                split_row,
+                curve: points,
+            },
+        });
+    }
+
+    None
 }
 
 // ─── Public Export & Verification API ────────────────────────────────────────

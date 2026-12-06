@@ -1,18 +1,20 @@
-//! Pure-Rust fast Nikon Lossless Compressed (`34713`) NEF decoder with:
-//! - 14-bit `u16` fused Huffman + extra-bits LUT (`[u16; 16384]` = `32 KiB`, L1D-resident,
-//!   `OnceLock`), covering `len = 0..=10` (`diff ∈ [-1023, +1023]`, ~97–99% of Z8/Z9 pixels)
-//!   in a single table lookup
-//! - Inline 8-bit `huff8` fallback for `len >= 11` (no `#[cold]` / `#[inline(never)]` call)
-//! - Local-register 64-bit MSB-first bitstream (`pos`, `buf`, `bits`) refilling only when
-//!   `bits < 22` (~once every 5 pixels), zero copy (avoids `rawler`'s 50 MB strip copy)
-//! - 2-pixel unrolled row decoder with branch-free horizontal predictors
-//! - Const-generic fused 4-bin Nikon Z8/Z9 black-level notch histogram counting
+//! Pure-Rust fast Nikon Compressed (`34713`) NEF decoder supporting:
+//! - **Nikon Lossless (`v0 == 0x46`)**, both single-strip and contiguous multi-strip (e.g. D500):
+//!   - 14-bit `u16` fused Huffman + extra-bits LUT (`[u16; 16384]` = `32 KiB`, L1D-resident,
+//!     `OnceLock`), covering `len = 0..=10` (`diff ∈ [-1023, +1023]`, ~97–99% of Z8/Z9 pixels)
+//!     in a single table lookup
+//!   - Inline 8-bit `huff8` fallback for `len >= 11` (no `#[cold]` / `#[inline(never)]` call)
+//!   - Const-generic fused 4-bin Nikon Z8/Z9 black-level notch histogram counting
+//!   - Outputs true lossless `clampbits(pred, bps)` sensor ADU values (matching
+//!     `crate::nef_writer::nikon_lossless::decode`, LibRaw, Save_Z8, and Nikon NX Studio),
+//!     avoiding `rawler 0.8.0`'s upstream `LookupTable::dither` `-0.75 LSB` shift on
+//!     identity (`v0 == 0x46`) curves.
+//! - **Nikon Lossy Compressed (`v0 == 0x44`, `v1 ∈ {0x20, 0x40}`)**:
+//!   - 14-bit `u32` fused LUT + 11-bit `huff11` fallback (`OnceLock` for tables `0, 1, 3, 4`)
+//!     with exact `shiftval` sign-extension and `split_row` mid-frame table switching
+//!   - 100% bit-exact `LookupTable::dither` linearization curve matching `rawler 0.8.0`
+//! - Local-register 64-bit MSB-first bitstream (`pos`, `buf`, `bits`), zero strip copy
 //! - Periodic (every 128 rows) atomic generation cancellation
-//!
-//! Outputs true lossless `clampbits(pred, bps)` sensor ADU values (matching
-//! `crate::nef_writer::nikon_lossless::decode`, LibRaw, Save_Z8, and Nikon NX Studio),
-//! avoiding `rawler 0.8.0`'s upstream `LookupTable::dither` `-0.75 LSB` shift on
-//! identity (`v0 == 0x46`) curves.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -23,7 +25,7 @@ use rawler::rawsource::RawSource;
 use crate::black_level_fix::{self, BlackLevelFixResult};
 use crate::decode::detect_bayer_layout;
 use crate::meta::quirks;
-use crate::nef_writer::{self, NIKON_TREE};
+use crate::nef_writer::{self, NefFastMode, NIKON_TREE};
 
 /// Number of top bits indexed by the fused Huffman + extra-bits lookup table.
 /// `2^14 = 16384` entries × 2 bytes = `32 KiB` (fits inside Ryzen 32 KiB L1D cache).
@@ -33,6 +35,12 @@ const LUT_SIZE: usize = 1 << LUT_BITS;
 /// Maximum bits required to decode a single lossless Nikon symbol:
 /// `max_code_len (8) + max_extra_len (14) = 22`.
 const MAX_SYMBOL_BITS: u32 = 22;
+
+/// Lossy Nikon tables (`0, 1, 3, 4`) have max code length up to 11 bits (`NIKON_TREE[4]`)
+/// and up to 14 extra bits (`11 + 14 = 25`).
+const LOSSY_HUFF_BITS: u32 = 11;
+const LOSSY_HUFF_SIZE: usize = 1 << LOSSY_HUFF_BITS;
+const MAX_LOSSY_SYMBOL_BITS: u32 = 25;
 
 /// Optional generation-based cancellation token checked before decode and every 128 rows.
 #[derive(Clone, Copy)]
@@ -517,6 +525,371 @@ pub(crate) fn decode_strip_fast(
     }
 }
 
+/// Precomputed 14-bit fused `u32` LUT + 11-bit `huff11` fallback for Nikon Lossy tables
+/// (`0`: 12-bit pre-split, `1`: 12-bit post-split, `3`: 14-bit pre-split, `4`: 14-bit post-split).
+///
+/// `fused` entry encoding (`u32`):
+/// - `0u32` => slow path (`code_len + extra_bits > 14`)
+/// - Nonzero => `((total_bits as u32) << 16) | ((diff as i16 as u16) as u32)`
+///   where `total_bits ∈ [2, 14]` and `diff ∈ [-16383, +16383]` (always fits in `i16`).
+struct FastLossyLut {
+    fused: Box<[u32; LUT_SIZE]>,
+    huff11: Box<[(u8, u8, u8); LOSSY_HUFF_SIZE]>,
+}
+
+static LUT_LOSSY_0: OnceLock<FastLossyLut> = OnceLock::new();
+static LUT_LOSSY_1: OnceLock<FastLossyLut> = OnceLock::new();
+static LUT_LOSSY_3: OnceLock<FastLossyLut> = OnceLock::new();
+static LUT_LOSSY_4: OnceLock<FastLossyLut> = OnceLock::new();
+
+/// Exact Nikon shifted difference sign extension matching
+/// `rawler-0.8.0/src/decompressors/ljpeg/huffman.rs:223-230`.
+#[inline(always)]
+fn extend_diff_shifted(extra: u32, extra_bits: u32, shift: u32) -> i32 {
+    let fulllen = extra_bits + shift;
+    let mut diff = ((((extra as i32) << 1) + 1) << shift) >> 1;
+    if (diff & (1i32 << (fulllen - 1))) == 0 {
+        diff -= (1i32 << fulllen) - ((shift == 0) as i32);
+    }
+    diff
+}
+
+fn build_lossy_lut(table_index: usize) -> FastLossyLut {
+    assert!(
+        matches!(table_index, 0 | 1 | 3 | 4),
+        "FastLossyLut only supports lossy tables 0, 1, 3, 4"
+    );
+    let tree = &NIKON_TREE[table_index];
+    let code_lengths = &tree[0];
+    let symbols = &tree[1];
+
+    let mut fused = vec![0u32; LUT_SIZE];
+    let mut huff11 = vec![(0u8, 0u8, 0u8); LOSSY_HUFF_SIZE];
+
+    let mut code: u32 = 0;
+    let mut sym_idx: usize = 0;
+
+    for bit_len in 1u8..=(LOSSY_HUFF_BITS as u8) {
+        let count = code_lengths[(bit_len - 1) as usize];
+        for _ in 0..count {
+            let symbol = symbols[sym_idx];
+            sym_idx += 1;
+            let fulllen = symbol & 0x0F;
+            let shift = symbol >> 4;
+            debug_assert!(shift <= fulllen, "Nikon lossy symbol shift > fulllen");
+            let extra_bits = fulllen - shift;
+            debug_assert!(fulllen <= 14, "Nikon lossy fulllen > 14");
+
+            let huff_shift = (LOSSY_HUFF_BITS as u8) - bit_len;
+            let huff_prefix = (code as usize) << huff_shift;
+            let huff_fill = 1usize << huff_shift;
+            for s in 0..huff_fill {
+                huff11[huff_prefix | s] = (bit_len, extra_bits, shift);
+            }
+
+            let total_bits = bit_len + extra_bits;
+            if total_bits <= LUT_BITS as u8 {
+                let lut_shift = (LUT_BITS as u8 - total_bits) as usize;
+                let fill = 1usize << lut_shift;
+                if extra_bits == 0 {
+                    let entry = (total_bits as u32) << 16;
+                    let prefix = (code as usize) << lut_shift;
+                    for s in 0..fill {
+                        fused[prefix | s] = entry;
+                    }
+                } else {
+                    let num_extra = 1u32 << extra_bits;
+                    for extra in 0..num_extra {
+                        let diff = extend_diff_shifted(extra, extra_bits as u32, shift as u32);
+                        debug_assert!((i16::MIN as i32..=i16::MAX as i32).contains(&diff));
+                        let entry = ((total_bits as u32) << 16) | ((diff as i16 as u16) as u32);
+                        let combined = ((code as usize) << extra_bits) | (extra as usize);
+                        let prefix = combined << lut_shift;
+                        for s in 0..fill {
+                            fused[prefix | s] = entry;
+                        }
+                    }
+                }
+            }
+
+            code += 1;
+        }
+        code <<= 1;
+    }
+
+    debug_assert!(
+        huff11
+            .iter()
+            .all(|&(cl, eb, sh)| (2..=11).contains(&cl) && (eb + sh) <= 14),
+        "lossy Nikon table {table_index} must be complete"
+    );
+
+    let boxed_fused: Box<[u32; LUT_SIZE]> = fused
+        .into_boxed_slice()
+        .try_into()
+        .expect("lossy fused LUT length matches LUT_SIZE");
+    let boxed_huff11: Box<[(u8, u8, u8); LOSSY_HUFF_SIZE]> = huff11
+        .into_boxed_slice()
+        .try_into()
+        .expect("lossy huff11 length matches LOSSY_HUFF_SIZE");
+
+    FastLossyLut {
+        fused: boxed_fused,
+        huff11: boxed_huff11,
+    }
+}
+
+#[inline]
+fn lossy_lut(table_index: usize) -> Option<&'static FastLossyLut> {
+    match table_index {
+        0 => Some(LUT_LOSSY_0.get_or_init(|| build_lossy_lut(0))),
+        1 => Some(LUT_LOSSY_1.get_or_init(|| build_lossy_lut(1))),
+        3 => Some(LUT_LOSSY_3.get_or_init(|| build_lossy_lut(3))),
+        4 => Some(LUT_LOSSY_4.get_or_init(|| build_lossy_lut(4))),
+        _ => None,
+    }
+}
+
+/// Builds `(base, delta)` pairs matching `rawler-0.8.0/src/bits.rs` `LookupTable::new`.
+/// Returns `None` if the curve is empty or non-monotonic (falling back safely to `rawler`).
+fn build_dither_lut(curve: &[u16]) -> Option<Vec<(u16, u16)>> {
+    if curve.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(curve.len());
+    for i in 0..curve.len() {
+        let center = curve[i];
+        let lower = if i > 0 { curve[i - 1] } else { center };
+        let upper = if i + 1 < curve.len() {
+            curve[i + 1]
+        } else {
+            center
+        };
+        let delta = upper.checked_sub(lower)?;
+        let base = if center == 0 {
+            0
+        } else {
+            let sub = ((delta as u32 + 2) / 4) as u16;
+            center.checked_sub(sub)?
+        };
+        out.push((base, delta));
+    }
+    Some(out)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_lossy_diff_checked(
+    fused: &[u32; LUT_SIZE],
+    huff11: &[(u8, u8, u8); LOSSY_HUFF_SIZE],
+    buf: &mut u64,
+    bits: &mut u32,
+) -> Result<i32, FastNefError> {
+    let entry = fused[(*buf >> (64 - LUT_BITS)) as usize];
+    if entry != 0 {
+        let total = entry >> 16;
+        if *bits < total {
+            return Err(FastNefError::Fallback(
+                "Nikon lossy bitstream truncated at EOF".to_string(),
+            ));
+        }
+        *buf <<= total;
+        *bits -= total;
+        Ok((entry as i16) as i32)
+    } else {
+        let (code_len, extra_bits, shift) = huff11[(*buf >> (64 - LOSSY_HUFF_BITS)) as usize];
+        let cl = code_len as u32;
+        let eb = extra_bits as u32;
+        let sh = shift as u32;
+        if cl == 0 {
+            return Err(FastNefError::Fallback(
+                "Nikon lossy invalid Huffman code".to_string(),
+            ));
+        }
+        let total = cl + eb;
+        if *bits < total {
+            return Err(FastNefError::Fallback(
+                "Nikon lossy bitstream truncated at EOF".to_string(),
+            ));
+        }
+        *buf <<= cl;
+        if eb == 0 {
+            *bits -= cl;
+            return Ok(0);
+        }
+        let extra = (*buf >> (64 - eb)) as u32;
+        *buf <<= eb;
+        *bits -= total;
+        Ok(extend_diff_shifted(extra, eb, sh))
+    }
+}
+
+/// Decodes a validated Nikon Lossy Compressed (`v0 == 0x44`, `v1 ∈ {0x20, 0x40}`) strip
+/// into row-major `u16` Bayer pixels, 100% bit-exact with `rawler 0.8.0`'s `NefDecoder::do_decode`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_lossy_strip_fast(
+    strip: &[u8],
+    width: usize,
+    height: usize,
+    real_bps: u32,
+    huff_select: usize,
+    split_row: usize,
+    initial_predictors: [[i32; 2]; 2],
+    curve: &[u16],
+    cancel: Option<DecodeCancel<'_>>,
+) -> Result<Vec<u16>, FastNefError> {
+    if width == 0 || height == 0 || width % 2 != 0 {
+        return Err(FastNefError::Fallback(format!(
+            "invalid NEF dimensions {width}x{height}"
+        )));
+    }
+    let expected_curve_len = 1usize << real_bps;
+    if curve.len() != expected_curve_len {
+        return Err(FastNefError::Fallback(format!(
+            "Nikon lossy curve length {} != {}",
+            curve.len(),
+            expected_curve_len
+        )));
+    }
+    let pre_lut = lossy_lut(huff_select).ok_or_else(|| {
+        FastNefError::Fallback(format!(
+            "unsupported Nikon lossy huff_select={huff_select}"
+        ))
+    })?;
+    let post_lut = if split_row > 0 && split_row < height {
+        Some(lossy_lut(huff_select + 1).ok_or_else(|| {
+            FastNefError::Fallback(format!(
+                "unsupported Nikon lossy post-split huff_select={}",
+                huff_select + 1
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    let dither_lut = build_dither_lut(curve)
+        .ok_or_else(|| FastNefError::Fallback("Nikon lossy curve invalid for dithering".into()))?;
+
+    if cancel.is_some_and(DecodeCancel::is_cancelled) {
+        return Err(FastNefError::Cancelled);
+    }
+
+    let total = width
+        .checked_mul(height)
+        .ok_or_else(|| FastNefError::Fallback(format!("NEF dimensions overflow: {width}x{height}")))?;
+
+    let max_idx: i32 = (1i32 << real_bps) - 1;
+    let mut pixels = vec![0u16; total];
+
+    let mut fused: &[u32; LUT_SIZE] = &*pre_lut.fused;
+    let mut huff11: &[(u8, u8, u8); LOSSY_HUFF_SIZE] = &*pre_lut.huff11;
+
+    // Seed PRNG identically to `BitPumpMSB::new(src).peek_bits(24)` (with 0-padding at EOF).
+    let b0 = strip.first().copied().unwrap_or(0) as u32;
+    let b1 = strip.get(1).copied().unwrap_or(0) as u32;
+    let b2 = strip.get(2).copied().unwrap_or(0) as u32;
+    let mut rand: u32 = (b0 << 16) | (b1 << 8) | b2;
+
+    let fast_limit = strip.len().saturating_sub(7);
+    let mut pos: usize = 0;
+    let mut buf: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut p_up = initial_predictors;
+
+    macro_rules! decode_one_lossy {
+        () => {{
+            if bits < MAX_LOSSY_SYMBOL_BITS {
+                if pos < fast_limit {
+                    let w = &strip[pos..pos + 8];
+                    let raw = u64::from_be_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+                    // `bits <= 24` => `added` in `40..=64` (multiple of 8); `64 - added` in `0..=24`.
+                    let added = (64 - bits) & !7;
+                    let mask = !0u64 << (64 - added);
+                    buf |= (raw & mask) >> bits;
+                    pos += (added >> 3) as usize;
+                    bits += added;
+                } else {
+                    refill_tail(strip, &mut pos, &mut buf, &mut bits);
+                }
+            }
+            if bits >= MAX_LOSSY_SYMBOL_BITS {
+                let entry = fused[(buf >> (64 - LUT_BITS)) as usize];
+                if entry != 0 {
+                    let total_bits = entry >> 16;
+                    buf <<= total_bits;
+                    bits -= total_bits;
+                    (entry as i16) as i32
+                } else {
+                    let (code_len, extra_bits, shift) =
+                        huff11[(buf >> (64 - LOSSY_HUFF_BITS)) as usize];
+                    let cl = code_len as u32;
+                    let eb = extra_bits as u32;
+                    let sh = shift as u32;
+                    buf <<= cl;
+                    if eb == 0 {
+                        bits -= cl;
+                        0
+                    } else {
+                        let extra = (buf >> (64 - eb)) as u32;
+                        buf <<= eb;
+                        bits -= cl + eb;
+                        extend_diff_shifted(extra, eb, sh)
+                    }
+                }
+            } else {
+                decode_lossy_diff_checked(fused, huff11, &mut buf, &mut bits)?
+            }
+        }};
+    }
+
+    macro_rules! dither_pixel {
+        ($pred:expr) => {{
+            let idx = $pred.clamp(0, max_idx) as usize;
+            let (base, delta) = dither_lut[idx];
+            let px = (base as u32) + (((delta as u32) * (rand & 2047) + 1024) >> 12);
+            rand = 15700u32
+                .wrapping_mul(rand & 65535)
+                .wrapping_add(rand >> 16);
+            px as u16
+        }};
+    }
+
+    for (row, row_slice) in pixels.chunks_exact_mut(width).enumerate() {
+        if (row & 127) == 0 && cancel.is_some_and(DecodeCancel::is_cancelled) {
+            return Err(FastNefError::Cancelled);
+        }
+        if let Some(post) = post_lut {
+            if row == split_row {
+                fused = &*post.fused;
+                huff11 = &*post.huff11;
+            }
+        }
+
+        let row_parity = row & 1;
+
+        let d0 = decode_one_lossy!();
+        let d1 = decode_one_lossy!();
+        let mut pred0 = p_up[row_parity][0].wrapping_add(d0);
+        let mut pred1 = p_up[row_parity][1].wrapping_add(d1);
+        p_up[row_parity] = [pred0, pred1];
+
+        row_slice[0] = dither_pixel!(pred0);
+        row_slice[1] = dither_pixel!(pred1);
+
+        for pair in row_slice[2..].chunks_exact_mut(2) {
+            let d0 = decode_one_lossy!();
+            let d1 = decode_one_lossy!();
+            pred0 = pred0.wrapping_add(d0);
+            pred1 = pred1.wrapping_add(d1);
+
+            pair[0] = dither_pixel!(pred0);
+            pair[1] = dither_pixel!(pred1);
+        }
+    }
+
+    Ok(pixels)
+}
+
 /// Guards against Nikon uncompressed-with-row-padding and sNEF layouts that `rawler`
 /// dispatches before `compression == 34713` (matches `rawler 0.8.0` `NefDecoder::is_uncompressed`).
 fn is_possibly_uncompressed_or_snef(
@@ -547,13 +920,15 @@ fn is_possibly_uncompressed_or_snef(
     false
 }
 
-/// Attempts to decode a RAW file using the fast pure-Rust Nikon Lossless Compressed (`34713`)
-/// decoder with authoritative metadata from `rawler` (`dummy = true`).
+/// Attempts to decode a RAW file using the fast pure-Rust Nikon Compressed (`34713`)
+/// decoder (contiguous single/multi-strip lossless `v0 == 0x46` and lossy curve `v0 == 0x44`)
+/// with authoritative metadata from `rawler` (`dummy = true`).
 ///
 /// Returns:
 /// - `Ok(Some(FastNefOutput))` when the file qualified and decoded cleanly.
-/// - `Ok(None)` when the file is not an eligible Nikon Lossless NEF (zero `dummy` overhead on
-///   non-Nikon, HE/HE*, lossy, uncompressed, or multi-strip files); caller should use `rawler`.
+/// - `Ok(None)` when the file is not an eligible Nikon Compressed NEF (zero `dummy` overhead on
+///   non-Nikon, HE/HE*, encrypted, uncompressed, or non-contiguous multi-strip files); caller
+///   should use `rawler`.
 /// - `Err(FastNefError::Fallback(_))` on unexpected error; caller should fall back to `rawler`.
 /// - `Err(FastNefError::Cancelled)` if cancelled via `cancel`; caller should abort immediately.
 pub fn try_decode_nikon_lossless(
@@ -566,7 +941,7 @@ pub fn try_decode_nikon_lossless(
         return Err(FastNefError::Cancelled);
     }
 
-    // Fast read-only TIFF / SubIFD / MakerNote gate (~10 µs). Non-Nikon and non-lossless files
+    // Fast read-only TIFF / SubIFD / MakerNote gate (~10 µs). Non-Nikon and ineligible files
     // bail out here without invoking `decoder.raw_image(..., true)` at all.
     let Some(info) = nef_writer::parse_nef_fast_decode_info(rawfile.buf()) else {
         return Ok(None);
@@ -577,12 +952,17 @@ pub fn try_decode_nikon_lossless(
         info.height,
         info.bps as usize,
         info.raw_strip_length,
+    ) || is_possibly_uncompressed_or_snef(
+        info.width,
+        info.height,
+        info.bps as usize,
+        info.first_strip_length,
     ) {
         return Ok(None);
     }
 
     // Obtain authoritative camera/WB/black/white/crop/CFA/color-matrix metadata without decoding.
-    let raw_image = decoder
+    let mut raw_image = decoder
         .raw_image(rawfile, &RawDecodeParams::default(), true)
         .map_err(|e| FastNefError::Fallback(format!("rawler dummy metadata failed: {e}")))?;
 
@@ -627,16 +1007,41 @@ pub fn try_decode_nikon_lossless(
         .get(info.raw_strip_offset..strip_end)
         .ok_or_else(|| FastNefError::Fallback("NEF strip out of bounds".to_string()))?;
 
-    let (pixels, bl_fix) = decode_strip_fast(
-        strip,
-        info.width,
-        info.height,
-        info.bps,
-        info.huff_select,
-        info.initial_predictors,
-        bl_detect_level,
-        cancel,
-    )?;
+    let (pixels, bl_fix) = match info.mode {
+        NefFastMode::Lossless => decode_strip_fast(
+            strip,
+            info.width,
+            info.height,
+            info.bps,
+            info.huff_select,
+            info.initial_predictors,
+            bl_detect_level,
+            cancel,
+        )?,
+        NefFastMode::LossyCurve {
+            real_bps,
+            split_row,
+            curve,
+        } => {
+            let pixels = decode_lossy_strip_fast(
+                strip,
+                info.width,
+                info.height,
+                real_bps,
+                info.huff_select,
+                split_row,
+                info.initial_predictors,
+                &curve,
+                cancel,
+            )?;
+            let bl_fix = bl_detect_level.map(|bl| {
+                black_level_fix::detect_black_level_4bin(&pixels, info.width, info.height, bl)
+            });
+            (pixels, bl_fix)
+        }
+    };
+
+    crate::decode::recompute_black_level_from_areas(&mut raw_image, &pixels);
 
     Ok(Some(FastNefOutput {
         raw_image,
@@ -1072,4 +1477,443 @@ mod tests {
             );
         }
     }
+
+    fn push_le_ifd_entry(
+        buf: &mut Vec<u8>,
+        tag: u16,
+        field_type: u16,
+        count: u32,
+        value_or_offset: u32,
+    ) {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&field_type.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&value_or_offset.to_le_bytes());
+    }
+
+    /// Builds a valid synthetic `NIKON Z 7` NEF file parseable by both `rawler::get_decoder`
+    /// and `nef_writer::parse_nef_fast_decode_info`. Supports single-strip, contiguous
+    /// multi-strip, and gapped multi-strip layouts.
+    fn build_synthetic_z7_nef(
+        width: usize,
+        height: usize,
+        bps: u32,
+        rows_per_strip: usize,
+        strip_chunks: &[&[u8]],
+        gap_between_strips: usize,
+        meta_bytes: &[u8],
+    ) -> Vec<u8> {
+        let make = b"NIKON CORPORATION\0";
+        let model = b"NIKON Z 7\0";
+
+        let ifd0_off: u32 = 8;
+        let make_off: u32 = ifd0_off + 2 + 4 * 12 + 4; // 62
+        let model_off: u32 = make_off + make.len() as u32; // 80
+        let subifd_off: u32 = model_off + model.len() as u32; // 90
+        let n_strips = strip_chunks.len();
+        let after_subifd: u32 = subifd_off + 2 + 9 * 12 + 4; // 204
+        let strip_offsets_arr_off = after_subifd;
+        let strip_counts_arr_off = if n_strips > 1 {
+            strip_offsets_arr_off + (n_strips as u32) * 4
+        } else {
+            after_subifd
+        };
+        let exif_ifd_off = if n_strips > 1 {
+            strip_counts_arr_off + (n_strips as u32) * 4
+        } else {
+            after_subifd
+        };
+        let makernote_off: u32 = exif_ifd_off + 2 + 12 + 4;
+        let nikon_ifd_rel: u32 = 8;
+        let nefmeta_rel: u32 = 8 + 2 + 12 + 4; // 26
+        let makernote_size: u32 = 10 + nefmeta_rel + meta_bytes.len() as u32;
+        let raw_start: u32 = makernote_off + makernote_size;
+
+        let mut offsets_u32 = Vec::with_capacity(n_strips);
+        let mut counts_u32 = Vec::with_capacity(n_strips);
+        let mut cur = raw_start;
+        for (idx, ch) in strip_chunks.iter().enumerate() {
+            if idx > 0 {
+                cur += gap_between_strips as u32;
+            }
+            offsets_u32.push(cur);
+            counts_u32.push(ch.len() as u32);
+            cur += ch.len() as u32;
+        }
+
+        let mut buf = Vec::with_capacity(cur as usize);
+
+        // TIFF header (LE)
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&0x002Au16.to_le_bytes());
+        buf.extend_from_slice(&ifd0_off.to_le_bytes());
+        assert_eq!(buf.len(), ifd0_off as usize);
+
+        // IFD0: Make, Model, SubIFDs, ExifIFD
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        push_le_ifd_entry(&mut buf, 0x010F, 2, make.len() as u32, make_off);
+        push_le_ifd_entry(&mut buf, 0x0110, 2, model.len() as u32, model_off);
+        push_le_ifd_entry(&mut buf, 0x014A, 4, 1, subifd_off);
+        push_le_ifd_entry(&mut buf, 0x8769, 4, 1, exif_ifd_off);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), make_off as usize);
+
+        buf.extend_from_slice(make);
+        assert_eq!(buf.len(), model_off as usize);
+        buf.extend_from_slice(model);
+        assert_eq!(buf.len(), subifd_off as usize);
+
+        // SubIFD (9 entries in ascending tag order)
+        let strip_off_val = if n_strips == 1 {
+            offsets_u32[0]
+        } else {
+            strip_offsets_arr_off
+        };
+        let strip_cnt_val = if n_strips == 1 {
+            counts_u32[0]
+        } else {
+            strip_counts_arr_off
+        };
+        buf.extend_from_slice(&9u16.to_le_bytes());
+        push_le_ifd_entry(&mut buf, 0x00FE, 4, 1, 0); // NewSubfileType = 0
+        push_le_ifd_entry(&mut buf, 0x0100, 4, 1, width as u32);
+        push_le_ifd_entry(&mut buf, 0x0101, 4, 1, height as u32);
+        push_le_ifd_entry(&mut buf, 0x0102, 3, 1, bps);
+        push_le_ifd_entry(&mut buf, 0x0103, 3, 1, 34713); // Nikon Lossless/Lossy Compressed
+        push_le_ifd_entry(&mut buf, 0x0111, 4, n_strips as u32, strip_off_val);
+        push_le_ifd_entry(&mut buf, 0x0116, 4, 1, rows_per_strip as u32);
+        push_le_ifd_entry(&mut buf, 0x0117, 4, n_strips as u32, strip_cnt_val);
+        // CFAPattern: RGGB = [0, 1, 1, 2] inline in 4 bytes
+        push_le_ifd_entry(
+            &mut buf,
+            0x828E,
+            1,
+            4,
+            u32::from_le_bytes([0, 1, 1, 2]),
+        );
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), after_subifd as usize);
+
+        if n_strips > 1 {
+            for &o in &offsets_u32 {
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            for &c in &counts_u32 {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        assert_eq!(buf.len(), exif_ifd_off as usize);
+
+        // ExifIFD
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        push_le_ifd_entry(&mut buf, 0x927C, 7, makernote_size, makernote_off);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), makernote_off as usize);
+
+        // Nikon MakerNote
+        buf.extend_from_slice(b"Nikon\0\x02\x10\0\0");
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&0x002Au16.to_le_bytes());
+        buf.extend_from_slice(&nikon_ifd_rel.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        push_le_ifd_entry(&mut buf, 0x0096, 7, meta_bytes.len() as u32, nefmeta_rel);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(meta_bytes);
+        assert_eq!(buf.len(), raw_start as usize);
+
+        for (idx, ch) in strip_chunks.iter().enumerate() {
+            if idx > 0 {
+                buf.resize(buf.len() + gap_between_strips, 0xAA);
+            }
+            buf.extend_from_slice(ch);
+        }
+        buf
+    }
+
+    #[test]
+    fn multi_strip_lossless_nef_matches_rawler_and_rejects_gaps() {
+        let width = 64usize;
+        let height = 64usize;
+        let bps = 14u32;
+        let huff_select = 5usize;
+        let initial_predictors = [[1008, 1020], [1004, 1016]];
+
+        let mut pixels = vec![0u16; width * height];
+        for r in 0..height {
+            for c in 0..width {
+                pixels[r * width + c] =
+                    (1008 + ((r * 5 + c * 3) % 256) + ((r ^ c) & 15)) as u16;
+            }
+        }
+
+        let encoded = nef_writer::nikon_lossless::encode(
+            &pixels,
+            width,
+            height,
+            bps,
+            huff_select,
+            initial_predictors,
+            0,
+        )
+        .expect("encode lossless strip");
+        // Verify compressed strip stays well below uncompressed threshold.
+        assert!(encoded.len() < width * height * (bps as usize) / 8);
+
+        // Split the single contiguous compressed bitstream across 4 contiguous strips.
+        let s1 = encoded.len() / 4;
+        let s2 = encoded.len() / 2;
+        let s3 = (encoded.len() * 3) / 4;
+        let chunks: [&[u8]; 4] = [
+            &encoded[..s1],
+            &encoded[s1..s2],
+            &encoded[s2..s3],
+            &encoded[s3..],
+        ];
+
+        let mut meta = Vec::with_capacity(12);
+        meta.push(0x46);
+        meta.push(0x00);
+        meta.extend_from_slice(&(initial_predictors[0][0] as u16).to_le_bytes());
+        meta.extend_from_slice(&(initial_predictors[1][0] as u16).to_le_bytes());
+        meta.extend_from_slice(&(initial_predictors[0][1] as u16).to_le_bytes());
+        meta.extend_from_slice(&(initial_predictors[1][1] as u16).to_le_bytes());
+        // `rawler` unconditionally reads `csize: u16` at offset 10 even for `v0 == 0x46`.
+        meta.extend_from_slice(&0u16.to_le_bytes());
+
+        // 1. Contiguous multi-strip NEF must hit fast_nef and decode bit-exact.
+        let nef_bytes = build_synthetic_z7_nef(width, height, bps, height / 4, &chunks, 0, &meta);
+        let info = nef_writer::parse_nef_fast_decode_info(&nef_bytes)
+            .expect("contiguous multi-strip NEF must qualify for fast_nef");
+        assert_eq!(info.raw_strip_length, encoded.len());
+        assert_eq!(info.mode, NefFastMode::Lossless);
+
+        let rawfile = RawSource::new_from_slice(&nef_bytes);
+        let decoder = rawler::get_decoder(&rawfile).expect("rawler get_decoder on synthetic NEF");
+        let fast_out = try_decode_nikon_lossless(&rawfile, decoder.as_ref(), false, None)
+            .expect("fast_nef multi-strip decode")
+            .expect("expected multi-strip NEF to hit fast_nef");
+        assert_eq!(fast_out.pixels, pixels);
+
+        let rawler_img = decoder
+            .raw_image(&rawfile, &RawDecodeParams::default(), false)
+            .expect("rawler multi-strip full decode");
+        let rawler_pixels = match rawler_img.data {
+            RawImageData::Integer(v) => v,
+            RawImageData::Float(_) => panic!("expected integer pixels"),
+        };
+        let dithered = apply_rawler_identity_dither(&fast_out.pixels, &encoded, bps);
+        assert_eq!(dithered, rawler_pixels);
+
+        // 2. Non-contiguous multi-strip (4-byte gap) must cleanly return None.
+        let gapped = build_synthetic_z7_nef(width, height, bps, height / 4, &chunks, 4, &meta);
+        assert!(
+            nef_writer::parse_nef_fast_decode_info(&gapped).is_none(),
+            "non-contiguous multi-strip NEF must fall back"
+        );
+
+        // 3. nef_writer's strict single-strip export gate must still reject multi-strip NEF.
+        assert!(
+            nef_writer::build_fixed_nef_bytes(&nef_bytes, 1008, true).is_err(),
+            "nef_writer export path must remain single-strip only"
+        );
+    }
+
+    struct MsbBitWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+
+    impl MsbBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                used: 0,
+            }
+        }
+
+        fn write_bits(&mut self, val: u32, nbits: u8) {
+            for i in (0..nbits).rev() {
+                let bit = ((val >> i) & 1) as u8;
+                self.cur = (self.cur << 1) | bit;
+                self.used += 1;
+                if self.used == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.used = 0;
+                }
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.used > 0 {
+                self.cur <<= 8 - self.used;
+                self.bytes.push(self.cur);
+            }
+            self.bytes
+        }
+    }
+
+    /// Builds canonical `(code, code_len, extra_bits, shift)` entries for `NIKON_TREE[table_idx]`.
+    fn lossy_table_codes(table_idx: usize) -> Vec<(u32, u8, u8, u8)> {
+        let tree = &NIKON_TREE[table_idx];
+        let mut entries = Vec::new();
+        let mut code: u32 = 0;
+        let mut sym_idx: usize = 0;
+        for bit_len in 1u8..=16 {
+            let count = tree[0][(bit_len - 1) as usize];
+            for _ in 0..count {
+                let sym = tree[1][sym_idx];
+                sym_idx += 1;
+                let fulllen = sym & 0x0F;
+                let shift = sym >> 4;
+                let extra_bits = fulllen - shift;
+                entries.push((code, bit_len, extra_bits, shift));
+                code += 1;
+            }
+            code <<= 1;
+        }
+        entries
+    }
+
+    /// Generates a deterministic valid Nikon Lossy bitstream exercising EVERY symbol in both
+    /// pre-split (`huff_select`) and post-split (`huff_select + 1`) tables, including all
+    /// `shift > 0` shifted codes and slow-path (`code_len + extra_bits > 14`) codes.
+    fn encode_synthetic_lossy_stream(
+        width: usize,
+        height: usize,
+        huff_select: usize,
+        split_row: usize,
+    ) -> Vec<u8> {
+        let pre_codes = lossy_table_codes(huff_select);
+        let post_codes = lossy_table_codes(huff_select + 1);
+        let mut writer = MsbBitWriter::new();
+        let mut seed: u32 = 0x1234_5678;
+
+        for row in 0..height {
+            let table = if split_row > 0 && row >= split_row {
+                &post_codes
+            } else {
+                &pre_codes
+            };
+            for col in 0..width {
+                let idx = row * width + col;
+                // Sweep every symbol periodically (exercising all fast LUT, slow huff11,
+                // and shifted symbols) while keeping average code length compact.
+                let sym_pick = if idx % 13 == 0 {
+                    (idx / 13) % table.len()
+                } else {
+                    idx % 6.min(table.len())
+                };
+                let (code, code_len, extra_bits, _shift) = table[sym_pick];
+                writer.write_bits(code, code_len);
+                if extra_bits > 0 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let extra = (seed >> (32 - extra_bits)) & ((1u32 << extra_bits) - 1);
+                    writer.write_bits(extra, extra_bits);
+                }
+            }
+        }
+        writer.finish()
+    }
+
+    #[test]
+    fn lossy_nef_v0_44_matches_rawler_bit_exact() {
+        let width = 64usize;
+        let height = 48usize;
+        let initial_predictors = [[512, 600], [520, 580]];
+
+        // Test all 4 variants:
+        // - (bps=12, v1=0x20, real_bps=12, split=0)
+        // - (bps=12, v1=0x20, real_bps=12, split=20) -> exercises NIKON_TREE[1] with shiftval
+        // - (bps=14, v1=0x20, real_bps=14, split=20) -> exercises NIKON_TREE[4] with shiftval
+        // - (bps=14, v1=0x40, real_bps=12, split=20) -> D780/Z7 quartered real_bps=12 mode
+        let cases: [(u32, u8, u32, usize, usize); 4] = [
+            (12, 0x20, 12, 0, 65),
+            (12, 0x20, 12, 20, 65),
+            (14, 0x20, 14, 20, 129),
+            (14, 0x40, 12, 20, 65),
+        ];
+
+        for (bps, v1, expected_real_bps, split_row, csize) in cases {
+            let huff_select = if bps == 14 { 3 } else { 0 };
+            let strip = encode_synthetic_lossy_stream(width, height, huff_select, split_row);
+            assert!(
+                strip.len() < width * height * (bps as usize) / 8,
+                "synthetic lossy strip must remain smaller than uncompressed"
+            );
+
+            // Build 564-byte NefMeta2 with non-linear monotonic gamma-like curve.
+            let mut meta = vec![0u8; 564];
+            meta[0] = 0x44; // v0 = 68 (lossy curve)
+            meta[1] = v1;
+            meta[2..4].copy_from_slice(&(initial_predictors[0][0] as u16).to_le_bytes());
+            meta[4..6].copy_from_slice(&(initial_predictors[1][0] as u16).to_le_bytes());
+            meta[6..8].copy_from_slice(&(initial_predictors[0][1] as u16).to_le_bytes());
+            meta[8..10].copy_from_slice(&(initial_predictors[1][1] as u16).to_le_bytes());
+            meta[10..12].copy_from_slice(&(csize as u16).to_le_bytes());
+
+            let out_max = ((1u32 << bps) - 1) as f64;
+            for i in 0..csize {
+                let t = (i as f64) / ((csize - 1) as f64);
+                // Strictly non-linear monotonic curve (quadratic-ish) so delta > 1 and
+                // LookupTable::dither is genuinely exercised on every pixel.
+                let val = ((t * t * 0.75 + t * 0.25) * out_max).round() as u16;
+                let off = 12 + i * 2;
+                meta[off..off + 2].copy_from_slice(&val.to_le_bytes());
+            }
+            meta[562..564].copy_from_slice(&(split_row as u16).to_le_bytes());
+
+            let nef_bytes =
+                build_synthetic_z7_nef(width, height, bps, height, &[strip.as_slice()], 0, &meta);
+
+            let info = nef_writer::parse_nef_fast_decode_info(&nef_bytes)
+                .expect("synthetic lossy NEF must qualify for fast_nef");
+            match &info.mode {
+                NefFastMode::LossyCurve {
+                    real_bps,
+                    split_row: parsed_split,
+                    curve,
+                } => {
+                    assert_eq!(*real_bps, expected_real_bps);
+                    assert_eq!(*parsed_split, split_row);
+                    assert_eq!(curve.len(), 1usize << expected_real_bps);
+                }
+                NefFastMode::Lossless => panic!("expected LossyCurve mode"),
+            }
+
+            let rawfile = RawSource::new_from_slice(&nef_bytes);
+            let decoder = rawler::get_decoder(&rawfile).expect("rawler get_decoder on lossy NEF");
+
+            let rawler_img = decoder
+                .raw_image(&rawfile, &RawDecodeParams::default(), false)
+                .expect("rawler full decode on lossy NEF");
+            let rawler_pixels = match rawler_img.data {
+                RawImageData::Integer(v) => v,
+                RawImageData::Float(_) => panic!("expected integer pixels"),
+            };
+
+            let fast_out = try_decode_nikon_lossless(&rawfile, decoder.as_ref(), false, None)
+                .expect("fast_nef lossy decode")
+                .expect("expected lossy NEF to hit fast_nef");
+
+            assert_eq!(
+                fast_out.pixels, rawler_pixels,
+                "lossy NEF (bps={bps}, v1=0x{v1:02x}, split={split_row}) diverged from rawler"
+            );
+
+            // Verify cancellation aborts cleanly on lossy path too.
+            let active_gen = AtomicU64::new(99);
+            let stale = DecodeCancel {
+                current_gen: &active_gen,
+                expected_gen: 98,
+            };
+            let err = try_decode_nikon_lossless(&rawfile, decoder.as_ref(), false, Some(stale))
+                .err()
+                .expect("stale generation must cancel");
+            assert_eq!(err, FastNefError::Cancelled);
+        }
+    }
 }
+
