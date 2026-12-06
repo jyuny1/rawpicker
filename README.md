@@ -1,6 +1,6 @@
 # rawpicker
 
-**繁體中文** | [English](README.en.md) | [日本語](README.ja.md)
+**繁體中文** | [简体中文](README.zh-CN.md) | [English](README.en.md) | [日本語](README.ja.md)
 
 ### 一天 300+ 張、一趟潛旅 3,300+ 張 RAW 不知道怎麼選？進 Lightroom 前的極速選片工具
 

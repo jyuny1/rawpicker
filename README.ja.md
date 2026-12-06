@@ -1,6 +1,6 @@
 # rawpicker
 
-[繁體中文](README.md) | [English](README.en.md) | **日本語**
+[繁體中文](README.md) | [简体中文](README.zh-CN.md) | [English](README.en.md) | **日本語**
 
 ### 1日300枚超、1回の旅行で3,300枚以上。Lightroom読み込み前の水中写真向け高速セレクトツール
 
