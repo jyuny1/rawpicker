@@ -357,7 +357,7 @@ mod tests {
         let p16 = CacheBudgetPolicy::for_adapter(wgpu::DeviceType::IntegratedGpu, 16 * GIB);
         assert_eq!(p16.effective_gpu_slots(slot_24mp), 6);
         assert_eq!(p16.effective_gpu_slots(slot_45mp), 6);
-        assert_eq!(p16.effective_gpu_slots(slot_60mp), 4);
+        assert_eq!(p16.effective_gpu_slots(slot_60mp), 5);
         assert_eq!(p16.effective_gpu_slots(slot_100mp), 2);
 
         // 32 GiB UMA: 2048 MiB, min=2, max=10

@@ -2790,14 +2790,15 @@ mod tests {
             8 * 1024 * 1024 * 1024,
         );
         // 8 GiB UMA: gpu_max_bytes = 650 MiB, min=2, max=4
-        // Slots: A(pinned, 150 MiB), B(seq 2, 200 MiB), C(seq 3, 200 MiB). Incoming D(300 MiB).
-        // Total with D = 850 MiB > 650 MiB -> must evict both B (seq 2) and C (seq 3) to fit A+D (450 MiB),
+        // Slots: A(pinned, 150 MiB), B(seq 2, 200 MiB), C(seq 3, 200 MiB). Incoming D(310 MiB).
+        // Total with D = 860 MiB > 650 MiB; evicting B alone leaves 660 MiB > 650 MiB,
+        // so both B (seq 2) and C (seq 3) must be evicted to fit A + D = 460 MiB <= 650 MiB,
         // skipping pinned A even though seq(A)=1 is oldest.
         let plan = decide_slot_ring_evictions(
             &[(a, 1, 150 * mib), (b, 2, 200 * mib), (c, 3, 200 * mib)],
             &policy,
             d,
-            300 * mib,
+            310 * mib,
             Some(a),
             false,
         );
