@@ -83,7 +83,7 @@ Straight-out-of-camera underwater RAWs often look cyan, dark, or hot on white sa
 - **2-Second Recoverability Check**: The `Tone` panel adjusts `Temp` (`2000K`–`50000K`), `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, and `Blacks` live on the full RAW data. Nudge a slider for two seconds to verify shadow detail and color recovery, then hit `P` or `X` with confidence.
 - **Highlight & Shadow Clipping Alert (`[C]`)**: Press `C` to flag blown highlights (red) and crushed blacks (blue) so you never have to guess.
 - **Instant Camera JPEG Comparison (`[R]`)**: Press `R` anytime to flip between live RAW rendering and the camera's embedded JPEG.
-- **Optional Camera-Matched Color (`.dcp`, Off by Default)**: `Camera Matching DCP` is **disabled by default**—culling and focus checking work smoothly without it. If you want colors to match what Lightroom or other RAW editors show, import your camera's official or Adobe `.dcp` profiles right from the top bar (plus automatic Nikon NX Studio `.cube` matching; see below).
+- **Optional Camera Profiles (`.dcp`) & 3D LUTs (`.cube`, Both Off by Default)**: Both `Camera Matching DCP` and `3D LUT` are **disabled by default**—culling and focus checking work smoothly without them. If you want colors to match Lightroom or preview custom grades across any camera brand, import `.dcp` camera profiles or standard `.cube` 3D LUTs right from the top bar (`DCP + sRGB LUT` stack cleanly, and camera-calibrated RAW LUTs are also supported; see below).
 
 > **How it hands off to Lightroom**: `Tone` adjustments are live previews for culling (and optional for `Export JPG`). `rawpicker` **never modifies original RAWs and does not write Lightroom `.xmp` ratings or Develop settings**—your files enter Lightroom completely clean.
 
@@ -124,7 +124,7 @@ No command line required—import and switch profiles directly inside the app:
 
 ![Switching Camera DCP Profiles from Top Bar](docs/images/dcp-profile-picker.png)
 
-3. **Switch camera profiles live while culling**: Once imported, the top bar turns into a **`Profile: Auto`** dropdown. It automatically matches each camera model by default, or lets you switch live between Adobe Standard, Camera Standard, Vivid, Neutral, and more while you cull.
+3. **Switch camera profiles & 3D LUTs live while culling**: Once imported, the top bar shows a **`Profile: Auto`** dropdown matched per camera model, alongside a **`LUT: Off`** dropdown where you can import (`Import .cube LUT...`) and apply any standard sRGB `.cube` creative LUT stacked on top of DCP or Linear Matrix (reflected live and in `Export JPG`), or switch to camera-calibrated RAW LUTs.
 
 ---
 
@@ -213,18 +213,19 @@ Download prebuilt binaries from **[GitHub Releases (Latest)](https://github.com/
   ```
 See [`docs/dcp-library.md`](docs/dcp-library.md) for library layout and `RAWPICKER_PROFILES` details.
 
-### Extract Nikon NX Studio `.cube` 3D LUTs
-Use `clut_tool` to capture any Nikon NX Studio Picture Control as a `.cube` 3D LUT (`LUT_3D_SIZE 33`, `35,937` patches, `shaper_gamma=2.2`):
+### Import & Create `.cube` 3D LUTs (Standard sRGB LUTs & Camera-Calibrated RAW LUTs)
+- **Standard sRGB Creative `.cube` LUTs (all camera brands, off by default)**: Click **`LUT: Off` → `Import .cube LUT...`** in the top bar to import any standard 3D `.cube` file (saved to `<profiles>/luts/`, or use `Open LUT Folder...` + `Rescan LUTs`). Standard LUTs run in a two-stage pipeline (`DCP or Linear Matrix → sRGB 3D LUT`) and are honored identically in both live preview and `Export JPG`.
+- **Camera-Calibrated RAW `.cube` LUTs (e.g., Nikon NX Studio Picture Controls)**: Use `clut_tool` to capture a camera-specific `.cube` 3D LUT (`LUT_3D_SIZE 33`, `35,937` patches, `shaper_gamma=2.2`, `wb_applied_cam_rgb`):
 1. Generate a HALD CLUT `.NEF` from a template NEF:
    ```bash
    cargo run --release --bin clut_tool -- generate --template <template.NEF> --out <hald.NEF>
    ```
 2. Open `<hald.NEF>` in Nikon NX Studio, apply your Picture Control, and export as an uncompressed 8-bit or 16-bit RGB `.tif`.
-3. Extract the `.cube` file:
+3. Extract the `.cube` file (pass `--camera-model` to tag the camera model):
    ```bash
-   cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>]
+   cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. Place `<PictureControlName>.cube` in `profiles/` (or `RAWPICKER_PROFILES`); `rawpicker` matches `PictureControlName` / `PictureControlBase` case-insensitively.
+4. Import via **`LUT` → `Import .cube LUT...`** (stored under `<profiles>/<Vendor>/<Model>/<name>.cube`); in `LUT: Auto` mode, camera-calibrated RAW LUTs only match photos from that exact camera model.
 
 </details>
 

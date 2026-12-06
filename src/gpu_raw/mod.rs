@@ -22,7 +22,7 @@ use eframe::egui_wgpu;
 use crate::black_level_fix::BlackLevelFixResult;
 use crate::cache_policy::{detect_total_system_ram_bytes, CacheBudgetPolicy};
 use crate::color::{cam_to_dst_rgb_matrix, ColorSpace};
-use crate::cube_lut::CubeLut;
+use crate::cube_lut::{CubeInputSpace, CubeLut};
 use crate::dcp::DcpProfile;
 use crate::focus_gpu::{srgb_to_dst_matrix, DevelopColorMode, RawDevelopParams, ToneAdjustments};
 use crate::wb;
@@ -219,6 +219,9 @@ pub struct GradeUniform {
     pub s2d1: [f32; 4],
     pub s2d2: [f32; 4],
 
+    pub cube_domain_min: [f32; 4],
+    pub cube_domain_inv_span: [f32; 4],
+
     pub use_cube_lut: u32,
     pub cube_size: u32,
     pub dst_is_srgb: u32,
@@ -245,7 +248,7 @@ pub struct GradeUniform {
     pub _pad2: f32,
 }
 
-const _: () = assert!(size_of::<GradeUniform>() == 336);
+const _: () = assert!(size_of::<GradeUniform>() == 368);
 
 /// Rectangle in unrotated crop-space pixel coordinates (`0..out_w`, `0..out_h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -641,6 +644,8 @@ pub(crate) struct ResolvedColorParams {
     pub s2d0: [f32; 4],
     pub s2d1: [f32; 4],
     pub s2d2: [f32; 4],
+    pub cube_domain_min: [f32; 4],
+    pub cube_domain_inv_span: [f32; 4],
     pub use_cube_lut: u32,
     pub cube_size: u32,
     pub dst_is_srgb: u32,
@@ -652,6 +657,20 @@ pub(crate) struct ResolvedColorParams {
     pub look_v_divs: u32,
     pub look_encoding: u32,
     pub has_tone_curve: u32,
+}
+
+fn cube_domain_params(cube: &CubeLut) -> ([f32; 4], [f32; 4]) {
+    let mut min_v = [0.0f32; 4];
+    let mut inv_span = [1.0f32, 1.0, 1.0, 0.0];
+    for i in 0..3 {
+        let lo = cube.domain_min[i];
+        let hi = cube.domain_max[i];
+        if lo.is_finite() && hi.is_finite() && hi > lo {
+            min_v[i] = lo;
+            inv_span[i] = 1.0 / (hi - lo);
+        }
+    }
+    (min_v, inv_span)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -696,23 +715,20 @@ pub(crate) fn resolve_color_params(
         ColorSpace::Srgb | ColorSpace::DisplayP3 => 0u32,
     };
 
-    let use_cube_opt = match color_mode {
+    let active_cube = match color_mode {
         DevelopColorMode::Auto | DevelopColorMode::CubeLut => valid_cube,
         DevelopColorMode::Dcp | DevelopColorMode::Linear => None,
     };
-    let dcp_opt = if use_cube_opt.is_none()
-        && matches!(color_mode, DevelopColorMode::Auto | DevelopColorMode::Dcp)
-    {
-        valid_dcp
-    } else {
-        None
-    };
 
-    if let Some((cube, c_size)) = use_cube_opt {
+    // Camera-calibrated RAW LUT bypasses Stage 1 (DCP / Linear Matrix).
+    if let Some((cube, c_size)) =
+        active_cube.filter(|(c, _)| c.input_space == CubeInputSpace::CameraRaw)
+    {
         let ev = base_ev.clamp(-10.0, 10.0);
         let exposure_scale = 2.0f32.powf(ev);
         let s2d = srgb_to_dst_matrix(dst_color_space);
-        ResolvedColorParams {
+        let (cube_domain_min, cube_domain_inv_span) = cube_domain_params(cube);
+        return ResolvedColorParams {
             wb_r,
             wb_g,
             wb_b,
@@ -726,6 +742,8 @@ pub(crate) fn resolve_color_params(
             s2d0: [s2d[0][0], s2d[0][1], s2d[0][2], 0.0],
             s2d1: [s2d[1][0], s2d[1][1], s2d[1][2], 0.0],
             s2d2: [s2d[2][0], s2d[2][1], s2d[2][2], 0.0],
+            cube_domain_min,
+            cube_domain_inv_span,
             use_cube_lut: 1u32,
             cube_size: c_size,
             dst_is_srgb: u32::from(dst_color_space == ColorSpace::Srgb),
@@ -737,9 +755,47 @@ pub(crate) fn resolve_color_params(
             look_v_divs: 0u32,
             look_encoding: 0u32,
             has_tone_curve: 0u32,
-        }
-    } else if let Some((dcp, look_cap, has_tc_buf)) = dcp_opt {
-        let resolved = dcp.compute_dcp_matrices(effective_wb, dst_color_space);
+        };
+    }
+
+    // Stage 2 (optional): Standard sRGB 3D LUT stacked after Stage 1 (DCP or Linear Matrix).
+    let srgb_cube = active_cube.filter(|(c, _)| c.input_space == CubeInputSpace::Srgb);
+    let stage1_target = if srgb_cube.is_some() {
+        ColorSpace::Srgb
+    } else {
+        dst_color_space
+    };
+    let (use_cube_lut, cube_size, dst_is_srgb, s2d, cube_domain_min, cube_domain_inv_span) =
+        if let Some((cube, c_size)) = srgb_cube {
+            let (dmin, dinv) = cube_domain_params(cube);
+            (
+                2u32,
+                c_size,
+                u32::from(dst_color_space == ColorSpace::Srgb),
+                srgb_to_dst_matrix(dst_color_space),
+                dmin,
+                dinv,
+            )
+        } else {
+            (
+                0u32,
+                0u32,
+                0u32,
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [0.0; 4],
+                [1.0, 1.0, 1.0, 0.0],
+            )
+        };
+
+    // Stage 1: DCP (when enabled by color_mode and available) or Linear Matrix fallback.
+    let dcp_opt = if matches!(color_mode, DevelopColorMode::Auto | DevelopColorMode::Dcp) {
+        valid_dcp
+    } else {
+        None
+    };
+
+    if let Some((dcp, look_cap, has_tc_buf)) = dcp_opt {
+        let resolved = dcp.compute_dcp_matrices(effective_wb, stage1_target);
         let offset_ev = if dcp.baseline_exposure_offset.is_finite() {
             dcp.baseline_exposure_offset
         } else {
@@ -771,12 +827,14 @@ pub(crate) fn resolve_color_params(
             p0: [pm[0][0], pm[0][1], pm[0][2], 0.0],
             p1: [pm[1][0], pm[1][1], pm[1][2], 0.0],
             p2: [pm[2][0], pm[2][1], pm[2][2], 0.0],
-            s2d0: [1.0, 0.0, 0.0, 0.0],
-            s2d1: [0.0, 1.0, 0.0, 0.0],
-            s2d2: [0.0, 0.0, 1.0, 0.0],
-            use_cube_lut: 0u32,
-            cube_size: 0u32,
-            dst_is_srgb: 0u32,
+            s2d0: [s2d[0][0], s2d[0][1], s2d[0][2], 0.0],
+            s2d1: [s2d[1][0], s2d[1][1], s2d[1][2], 0.0],
+            s2d2: [s2d[2][0], s2d[2][1], s2d[2][2], 0.0],
+            cube_domain_min,
+            cube_domain_inv_span,
+            use_cube_lut,
+            cube_size,
+            dst_is_srgb,
             oetf_mode,
             cube_shaper_inv_gamma: 0.0f32,
             use_dcp: 1u32,
@@ -789,7 +847,7 @@ pub(crate) fn resolve_color_params(
     } else {
         let ev = base_ev.clamp(-10.0, 10.0);
         let exposure_scale = 2.0f32.powf(ev);
-        let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, dst_color_space);
+        let mat = cam_to_dst_rgb_matrix(dev_params.cam_to_xyz_norm, stage1_target);
         ResolvedColorParams {
             wb_r,
             wb_g,
@@ -801,12 +859,14 @@ pub(crate) fn resolve_color_params(
             p0: [1.0, 0.0, 0.0, 0.0],
             p1: [0.0, 1.0, 0.0, 0.0],
             p2: [0.0, 0.0, 1.0, 0.0],
-            s2d0: [1.0, 0.0, 0.0, 0.0],
-            s2d1: [0.0, 1.0, 0.0, 0.0],
-            s2d2: [0.0, 0.0, 1.0, 0.0],
-            use_cube_lut: 0u32,
-            cube_size: 0u32,
-            dst_is_srgb: 0u32,
+            s2d0: [s2d[0][0], s2d[0][1], s2d[0][2], 0.0],
+            s2d1: [s2d[1][0], s2d[1][1], s2d[1][2], 0.0],
+            s2d2: [s2d[2][0], s2d[2][1], s2d[2][2], 0.0],
+            cube_domain_min,
+            cube_domain_inv_span,
+            use_cube_lut,
+            cube_size,
+            dst_is_srgb,
             oetf_mode,
             cube_shaper_inv_gamma: 0.0f32,
             use_dcp: 0u32,
@@ -2414,6 +2474,8 @@ impl egui_wgpu::CallbackTrait for GpuRawPaintCallback {
             s2d0: color.s2d0,
             s2d1: color.s2d1,
             s2d2: color.s2d2,
+            cube_domain_min: color.cube_domain_min,
+            cube_domain_inv_span: color.cube_domain_inv_span,
             use_cube_lut: color.use_cube_lut,
             cube_size: color.cube_size,
             dst_is_srgb: color.dst_is_srgb,
@@ -2554,8 +2616,132 @@ mod tests {
         assert_eq!(size_of::<DemosaicUniform>(), 112);
         assert_eq!(size_of::<DemosaicUniform>() % 16, 0);
         assert_eq!(size_of::<MipDownsampleUniform>(), 16);
-        assert_eq!(size_of::<GradeUniform>(), 336);
+        assert_eq!(size_of::<GradeUniform>(), 368);
         assert_eq!(size_of::<GradeUniform>() % 16, 0);
+    }
+
+    #[test]
+    fn resolve_color_params_dual_space_lut_and_dcp_stacking() {
+        let dev_params = RawDevelopParams {
+            cam_to_xyz_norm: [
+                [0.4124, 0.3576, 0.1805, 0.0],
+                [0.2126, 0.7152, 0.0722, 0.0],
+                [0.0193, 0.1192, 0.9505, 0.0],
+            ],
+            xyz_to_cam: [
+                [3.2406, -1.5372, -0.4986],
+                [-0.9689, 1.8758, 0.0415],
+                [0.0557, -0.2040, 1.0570],
+            ],
+            wb_coeffs: [1.0, 1.0, 1.0, 1.0],
+            black_bayer: [0.0; 4],
+            white_bayer: [16383.0; 4],
+            crop_rect: None,
+            layout: crate::focus::BayerLayout {
+                r: (0, 0),
+                g1: (1, 0),
+                g2: (0, 1),
+                b: (1, 1),
+            },
+        };
+        let dcp = DcpProfile {
+            profile_name: "Test DCP".to_string(),
+            color_matrix_1: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            color_matrix_2: Some([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            forward_matrix_1: None,
+            forward_matrix_2: None,
+            illuminant_1: 17,
+            illuminant_2: Some(21),
+            baseline_exposure_offset: 0.5,
+            look_table_dims: [0; 3],
+            look_table_data: Vec::new(),
+            look_table_encoding: 0,
+            tone_curve_lut: Vec::new(),
+            has_tone_curve: false,
+        };
+        let srgb_lut = CubeLut {
+            title: "Film".to_string(),
+            size: 17,
+            shaper_gamma: 2.2,
+            input_space: CubeInputSpace::Srgb,
+            domain_min: [0.1, 0.2, 0.0],
+            domain_max: [0.9, 0.7, 1.0],
+            camera_model: None,
+            data_rgba: Vec::new(),
+        };
+        let raw_lut = CubeLut {
+            title: "Z8 NX".to_string(),
+            size: 33,
+            shaper_gamma: 2.2,
+            input_space: CubeInputSpace::CameraRaw,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            camera_model: Some("Nikon Z 8".to_string()),
+            data_rgba: Vec::new(),
+        };
+
+        // 1. Auto + DCP + Srgb LUT -> Stage 1 DCP (targeting sRGB) + Stage 2 Srgb LUT (use_cube_lut = 2)
+        let stacked = resolve_color_params(
+            &dev_params,
+            None,
+            0.0,
+            ColorSpace::DisplayP3,
+            DevelopColorMode::Auto,
+            Some((&srgb_lut, 17)),
+            Some((&dcp, 0, false)),
+        );
+        assert_eq!(stacked.use_cube_lut, 2);
+        assert_eq!(stacked.use_dcp, 1);
+        assert_eq!(stacked.cube_size, 17);
+        assert_eq!(stacked.dst_is_srgb, 0);
+        assert!((stacked.cube_domain_min[0] - 0.1).abs() < 1e-6);
+        assert!((stacked.cube_domain_inv_span[0] - 1.25).abs() < 1e-6);
+        assert!((stacked.cube_domain_inv_span[1] - 2.0).abs() < 1e-6);
+        assert!((stacked.exposure_scale - 2.0f32.powf(0.5)).abs() < 1e-5);
+
+        // 2. Auto + DCP + CameraRaw LUT -> bypasses DCP (use_cube_lut = 1, use_dcp = 0)
+        let raw_only = resolve_color_params(
+            &dev_params,
+            None,
+            0.0,
+            ColorSpace::Srgb,
+            DevelopColorMode::Auto,
+            Some((&raw_lut, 33)),
+            Some((&dcp, 0, false)),
+        );
+        assert_eq!(raw_only.use_cube_lut, 1);
+        assert_eq!(raw_only.use_dcp, 0);
+        assert_eq!(raw_only.dst_is_srgb, 1);
+        assert!((raw_only.cube_shaper_inv_gamma - (1.0 / 2.2)).abs() < 1e-6);
+        assert!((raw_only.exposure_scale - 1.0).abs() < 1e-6);
+
+        // 3. CubeLut mode + Srgb LUT -> Stage 1 Linear Matrix (use_dcp = 0) + Stage 2 Srgb LUT (use_cube_lut = 2)
+        let lin_lut = resolve_color_params(
+            &dev_params,
+            None,
+            0.0,
+            ColorSpace::AdobeRgb,
+            DevelopColorMode::CubeLut,
+            Some((&srgb_lut, 17)),
+            Some((&dcp, 0, false)),
+        );
+        assert_eq!(lin_lut.use_cube_lut, 2);
+        assert_eq!(lin_lut.use_dcp, 0);
+        assert_eq!(lin_lut.dst_is_srgb, 0);
+        assert_eq!(lin_lut.oetf_mode, 1);
+
+        // 4. Dcp mode ignores LUT even when valid_cube is passed
+        let dcp_only = resolve_color_params(
+            &dev_params,
+            None,
+            0.0,
+            ColorSpace::Srgb,
+            DevelopColorMode::Dcp,
+            Some((&srgb_lut, 17)),
+            Some((&dcp, 0, false)),
+        );
+        assert_eq!(dcp_only.use_cube_lut, 0);
+        assert_eq!(dcp_only.use_dcp, 1);
     }
 
     #[test]

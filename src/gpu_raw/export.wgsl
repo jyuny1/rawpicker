@@ -84,6 +84,10 @@ struct ExportGradeUniform {
     s2d1: vec4<f32>,
     s2d2: vec4<f32>,
 
+    cube_domain_min: vec4<f32>,
+    cube_domain_inv_span: vec4<f32>,
+
+    // 0u = off, 1u = CameraRaw (wb_applied_cam_rgb + shaper_gamma), 2u = Srgb (post-Stage-1)
     use_cube_lut: u32,
     cube_size: u32,
     dst_is_srgb: u32,
@@ -703,7 +707,7 @@ fn grade_linear_rgb(lin_rgb: vec3<f32>) -> vec3<f32> {
 
     var enc: vec3<f32>;
 
-    if (exp_u.use_cube_lut != 0u && exp_u.cube_size >= 2u) {
+    if (exp_u.use_cube_lut == 1u && exp_u.cube_size >= 2u) {
         let cam_clamped = clamp(cam_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         let inv_g = exp_u.cube_shaper_inv_gamma;
         let u = select(
@@ -849,11 +853,54 @@ fn grade_linear_rgb(lin_rgb: vec3<f32>) -> vec3<f32> {
             dst_lin = clamp(gamut_compress_dst(dst_raw), vec3<f32>(0.0), vec3<f32>(1.0));
         }
 
-        enc = vec3<f32>(
-            oetf_encode(dst_lin.x, exp_u.oetf_mode),
-            oetf_encode(dst_lin.y, exp_u.oetf_mode),
-            oetf_encode(dst_lin.z, exp_u.oetf_mode),
-        );
+        if (exp_u.use_cube_lut == 2u && exp_u.cube_size >= 2u) {
+            let srgb_in = vec3<f32>(
+                srgb_oetf_scalar(dst_lin.x),
+                srgb_oetf_scalar(dst_lin.y),
+                srgb_oetf_scalar(dst_lin.z),
+            );
+            let u = clamp(
+                (srgb_in - exp_u.cube_domain_min.xyz) * exp_u.cube_domain_inv_span.xyz,
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            let sz = f32(exp_u.cube_size);
+            let coord = (u * (sz - 1.0) + 0.5) / sz;
+            let srgb_out = clamp(
+                textureSampleLevel(cube_lut_tex, lin_sampler, coord, 0.0).xyz,
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+
+            enc = srgb_out;
+            if (exp_u.dst_is_srgb == 0u) {
+                let srgb_lin = vec3<f32>(
+                    srgb_eotf_scalar(srgb_out.x),
+                    srgb_eotf_scalar(srgb_out.y),
+                    srgb_eotf_scalar(srgb_out.z),
+                );
+                let out_lin = clamp(
+                    vec3<f32>(
+                        dot(exp_u.s2d0.xyz, srgb_lin),
+                        dot(exp_u.s2d1.xyz, srgb_lin),
+                        dot(exp_u.s2d2.xyz, srgb_lin),
+                    ),
+                    vec3<f32>(0.0),
+                    vec3<f32>(1.0),
+                );
+                enc = vec3<f32>(
+                    oetf_encode(out_lin.x, exp_u.oetf_mode),
+                    oetf_encode(out_lin.y, exp_u.oetf_mode),
+                    oetf_encode(out_lin.z, exp_u.oetf_mode),
+                );
+            }
+        } else {
+            enc = vec3<f32>(
+                oetf_encode(dst_lin.x, exp_u.oetf_mode),
+                oetf_encode(dst_lin.y, exp_u.oetf_mode),
+                oetf_encode(dst_lin.z, exp_u.oetf_mode),
+            );
+        }
     }
 
     if (tone_adjust_active()) {

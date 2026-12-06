@@ -158,11 +158,16 @@ pub fn studio_toggle_pill(
     } else {
         theme::ON_SURFACE_VARIANT
     };
+    let icon_only = label.is_empty() && icon.is_some();
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font_inter_medium(12.0), fg);
     let icon_w = if icon.is_some() { 16.0 } else { 0.0 };
-    let w = 10.0 + icon_w + galley.size().x + 10.0;
+    let w = if icon_only {
+        28.0
+    } else {
+        10.0 + icon_w + galley.size().x + 10.0
+    };
     let h = 28.0;
 
     let sense = if enabled {
@@ -194,22 +199,29 @@ pub fn studio_toggle_pill(
         StrokeKind::Inside,
     );
 
-    let mut x = rect.left() + 10.0;
     let draw_fg = if hovered && !active {
         theme::ON_SURFACE
     } else {
         fg
     };
-    if let Some(ic) = icon {
-        let ir = Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
-        paint_icon(ui.painter(), ir, ic, draw_fg);
-        x += icon_w;
+    if icon_only {
+        if let Some(ic) = icon {
+            let ir = Rect::from_center_size(rect.center(), vec2(13.0, 13.0));
+            paint_icon(ui.painter(), ir, ic, draw_fg);
+        }
+    } else {
+        let mut x = rect.left() + 10.0;
+        if let Some(ic) = icon {
+            let ir = Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
+            paint_icon(ui.painter(), ir, ic, draw_fg);
+            x += icon_w;
+        }
+        ui.painter().galley(
+            pos2(x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            draw_fg,
+        );
     }
-    ui.painter().galley(
-        pos2(x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        draw_fg,
-    );
     resp
 }
 

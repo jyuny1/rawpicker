@@ -44,8 +44,6 @@ pub struct CameraCaps {
     pub black_level_notch_fix: bool,
     /// Camera uses lossless-compressed NEF output supported by the NEF writer.
     pub lossless_nef_writer: bool,
-    /// Supports Nikon NX Studio Picture Control `.cube` LUT matching.
-    pub picture_control_lut: bool,
     /// MakerNote records camera in-focus / out-of-focus result.
     pub has_camera_focus_result: bool,
     /// Supports vendor AF box / grid region decoding.
@@ -143,7 +141,6 @@ pub fn caps_for_vendor_model(vendor: Vendor, model: &str) -> CameraCaps {
         vendor,
         black_level_notch_fix: is_z8_z9,
         lossless_nef_writer: is_z8_z9,
-        picture_control_lut: vendor == Vendor::Nikon,
         has_camera_focus_result: vendor == Vendor::Nikon,
         af_regions: matches!(
             vendor,
@@ -259,7 +256,6 @@ mod tests {
                 vendor: Vendor::Nikon,
                 black_level_notch_fix: true,
                 lossless_nef_writer: true,
-                picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
                 af_hardware_class: AfHardwareClass::MirrorlessHybrid,
@@ -276,7 +272,6 @@ mod tests {
                 vendor: Vendor::Nikon,
                 black_level_notch_fix: false,
                 lossless_nef_writer: false,
-                picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
                 af_hardware_class: AfHardwareClass::DslrOvfGrid,
@@ -290,7 +285,6 @@ mod tests {
                 vendor: Vendor::Sony,
                 black_level_notch_fix: false,
                 lossless_nef_writer: false,
-                picture_control_lut: false,
                 has_camera_focus_result: false,
                 af_regions: true,
                 af_hardware_class: AfHardwareClass::MirrorlessHybrid,
@@ -307,7 +301,6 @@ mod tests {
                 vendor: Vendor::Canon,
                 black_level_notch_fix: false,
                 lossless_nef_writer: false,
-                picture_control_lut: false,
                 has_camera_focus_result: false,
                 af_regions: true,
                 af_hardware_class: AfHardwareClass::MirrorlessHybrid,
@@ -321,7 +314,6 @@ mod tests {
                 vendor: Vendor::Olympus,
                 black_level_notch_fix: false,
                 lossless_nef_writer: false,
-                picture_control_lut: false,
                 has_camera_focus_result: false,
                 af_regions: true,
                 af_hardware_class: AfHardwareClass::MirrorlessHybrid,
@@ -337,7 +329,6 @@ mod tests {
                 vendor: Vendor::Nikon,
                 black_level_notch_fix: true,
                 lossless_nef_writer: true,
-                picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
                 af_hardware_class: AfHardwareClass::MirrorlessHybrid,
@@ -350,7 +341,6 @@ mod tests {
                 vendor: Vendor::Nikon,
                 black_level_notch_fix: false,
                 lossless_nef_writer: false,
-                picture_control_lut: true,
                 has_camera_focus_result: true,
                 af_regions: true,
                 af_hardware_class: AfHardwareClass::DslrOvfGrid,

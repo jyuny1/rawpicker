@@ -83,7 +83,7 @@
 - **RAWデータ本体で2秒チェック**：右側の`Tone`パネルでは、色温度（`2000K`〜`50000K`）、露出、コントラスト、ハイライト、シャドウ、白・黒レベルを14-bit RAWデータ上でリアルタイムに仮調整できます。暗部のディテールが残っているか、色味が自然に戻るかをその場で確かめてから、迷わず採用（`P`）・除外（`X`）を決められます。
 - **14-bit 白飛び・黒つぶれ警告（`[C]`）**：`C`キーを押すだけで、階調が飛んでいる箇所（赤）と黒つぶれしている箇所（青）を即座に表示できるため、感覚に頼らず正確に判断できます。
 - **カメラ埋め込みJPEGとのワンキー比較（`[R]`）**：`R`キーで「RAW現像表示」と「カメラ埋め込みJPEG」を瞬時に切り替えられます。
-- **カメラプロファイル（`.dcp`）はオプション対応（初期設定オフ）**：`Camera Matching DCP`は**初期設定ではオフ**になっており、プロファイルなしでもセレクト作業やピント確認に支障はありません。LightroomやほかのRAW現像ソフトと同じ発色を再現したい場合は、上部バーから純正／Adobeの`.dcp`プロファイルを取り込んで切り替えられます（NikonのNX Studio `.cube`にも対応。手順は下記をご覧ください）。
+- **カメラプロファイル（`.dcp`）と3D LUT（`.cube`）はオプション対応（初期設定オフ）**：`Camera Matching DCP`および`3D LUT`は**初期設定ではオフ**になっており、プロファイルなしでもセレクト作業やピント確認に支障はありません。Lightroomの発色再現や好みのカラーグレーディングを確認したい場合は、上部バーから純正／Adobeの`.dcp`プロファイルや標準`.cube` 3D LUTを取り込んで切り替えられます（全メーカー対応・`DCP + sRGB LUT`の重ね掛けやカメラ専用RAW LUTにも対応。手順は下記をご覧ください）。
 
 > **Lightroomとの連携について**：`Tone`の仮調整はセレクト時の確認および`Export JPG`書き出し用のものであり、**元RAWファイルの書き換えやLightroom用`.xmp`レーティング・現像設定の書き出しは行いません**。元データを一切変更せず、そのままの状態でLightroomへ読み込めます。
 
@@ -124,7 +124,7 @@
 
 ![上部バーからのカメラ DCP プロファイル切り替え](docs/images/dcp-profile-picker.png)
 
-3. **写真を見ながらリアルタイムに発色を切り替え**：取り込み後は上部バーが **`Profile: Auto`** メニューに変わります。標準では各カメラ機種に合わせて自動適用され、Adobe StandardやCamera Standard・Vivid・Neutralなどをその場で切り替えながら比較できます。
+3. **写真を見ながらリアルタイムに発色・3D LUTを切り替え**：取り込み後は上部バーが **`Profile: Auto`** メニューに変わり、各カメラ機種に合わせて自動適用されます。隣の **`LUT: Off`** メニューからは標準sRGB `.cube` LUTをアプリ内で取り込み（`Import .cube LUT...`）、DCPまたはリニアマトリクスに重ねてリアルタイム表示・`Export JPG`へ反映でき、カメラ専用RAW LUTの自動切り替えにも対応します。
 
 ---
 
@@ -213,18 +213,19 @@
   ```
 プロファイル配置先および環境変数`RAWPICKER_PROFILES`の詳細は [`docs/dcp-library.md`](docs/dcp-library.md) をご覧ください。
 
-### Nikon NX Studio `.cube` 3D LUT の作成
-`clut_tool`を使うと、任意のNikon NX Studioピクチャーコントロールを`.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937`パッチ、`shaper_gamma=2.2`）として抽出できます。
+### `.cube` 3D LUT の取り込みと作成（標準 sRGB LUT・カメラ専用 RAW LUT）
+- **標準 sRGB クリエイティブ `.cube` LUT（全カメラメーカー対応・初期設定オフ）**：上部バーの **`LUT: Off` → `Import .cube LUT...`** から任意の標準3D `.cube`ファイルを取り込めます（`<profiles>/luts/`に保存。`Open LUT Folder...`と`Rescan LUTs`も利用可能）。2段階パイプライン（`DCPまたはリニアマトリクス → sRGB 3D LUT`）で重ね掛けされ、プレビューと`Export JPG`の双方に反映されます。
+- **カメラ専用 RAW `.cube` LUT（Nikon NX Studio ピクチャーコントロールなど）**：`clut_tool`を使うと、任意のNikon NX Studioピクチャーコントロールを機種別RAW `.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937`パッチ、`shaper_gamma=2.2`、`wb_applied_cam_rgb`）として抽出できます。
 1. テンプレートNEFからHALD CLUT `.NEF`を生成します：
    ```bash
    cargo run --release --bin clut_tool -- generate --template <template.NEF> --out <hald.NEF>
    ```
 2. Nikon NX Studioで`<hald.NEF>`を開き、目的のピクチャーコントロールを適用して非圧縮8-bitまたは16-bit RGB `.tif`として書き出します。
-3. `.cube`ファイルを抽出します：
+3. `.cube`ファイルを抽出します（`--camera-model`で機種名を記録することを推奨します）：
    ```bash
-   cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>]
+   cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. `<PictureControlName>.cube`を`profiles/`（または`RAWPICKER_PROFILES`）に配置すると、各NEFの`PictureControlName` / `PictureControlBase`に自動適用されます。
+4. **`LUT` → `Import .cube LUT...`** から取り込むと`<profiles>/<Vendor>/<Model>/<name>.cube`へ保存され、`LUT: Auto`モードで該当カメラ機種の写真にのみ厳密に自動適用されます。
 
 </details>
 

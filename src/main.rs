@@ -24,7 +24,7 @@ use rawpicker::cache_policy::{
     self, CacheBudgetPolicy, PrefetchTarget, DEFAULT_TYPICAL_GPU_SLOT_BYTES,
 };
 use rawpicker::color::{self, ColorSpace};
-use rawpicker::cube_lut::{self, CubeLut};
+use rawpicker::cube_lut::{self, CubeInputSpace, CubeLut, CubeLutEntry};
 use rawpicker::dcp::{self, DcpProfile};
 use rawpicker::dcp_library::{
     self, DetectedAdobeSource, ImportOptions, ImportProgress, ImportSource, ImportSummary,
@@ -168,6 +168,50 @@ enum WorkerCmd {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LutSelection {
+    Auto,
+    GlobalSrgb(PathBuf),
+    CameraRaw { model_key: String, path: PathBuf },
+}
+
+#[derive(Default)]
+struct LutListCache {
+    seen_gen: u64,
+    global_srgb: Option<Vec<CubeLutEntry>>,
+    by_camera: HashMap<(String, String), Vec<CubeLutEntry>>,
+}
+
+impl LutListCache {
+    fn sync_generation(&mut self) {
+        let current = cube_lut::library_generation();
+        if self.seen_gen != current {
+            self.global_srgb = None;
+            self.by_camera.clear();
+            self.seen_gen = current;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.global_srgb = None;
+        self.by_camera.clear();
+        self.seen_gen = 0;
+    }
+
+    fn global_srgb(&mut self) -> &[CubeLutEntry] {
+        self.sync_generation();
+        self.global_srgb
+            .get_or_insert_with(cube_lut::list_global_srgb_luts)
+    }
+
+    fn camera_raw(&mut self, make: &str, model: &str) -> &[CubeLutEntry] {
+        self.sync_generation();
+        self.by_camera
+            .entry((make.to_string(), model.to_string()))
+            .or_insert_with(|| cube_lut::list_camera_raw_luts(make, model))
+    }
+}
+
 #[derive(Clone)]
 struct DecodeJobMeta {
     job_id: u64,
@@ -175,6 +219,8 @@ struct DecodeJobMeta {
     pin: bool,
     black_level_fix_enabled: bool,
     dcp_choices: HashMap<String, Option<PathBuf>>,
+    raw_use_cube_lut: bool,
+    lut_selection: LutSelection,
     eager_full_res: bool,
 }
 
@@ -367,6 +413,10 @@ struct GpuRawReadyPayload {
     upload_ms: f64,
     cube_lut: Option<Arc<CubeLut>>,
     cube_lut_name: Option<String>,
+    cube_error: Option<String>,
+    cube_enabled: bool,
+    cube_selection: LutSelection,
+    cube_gen: u64,
     dcp_profile: Option<Arc<DcpProfile>>,
     dcp_profile_name: Option<String>,
     dcp_override: Option<PathBuf>,
@@ -802,21 +852,77 @@ impl DcpModalState {
     }
 }
 
-fn effective_color_mode_for_override(
-    raw_use_cube_lut: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePipelineKind {
+    Linear,
+    Dcp,
+    LinearPlusSrgbLut,
+    DcpPlusSrgbLut,
+    CameraRawLut,
+}
+
+fn resolve_active_pipeline(
     raw_use_dcp: bool,
-    has_manual_dcp: bool,
-) -> DevelopColorMode {
-    if raw_use_dcp && has_manual_dcp {
-        DevelopColorMode::Dcp
-    } else {
-        match (raw_use_cube_lut, raw_use_dcp) {
-            (true, true) => DevelopColorMode::Auto,
-            (true, false) => DevelopColorMode::CubeLut,
-            (false, true) => DevelopColorMode::Dcp,
-            (false, false) => DevelopColorMode::Linear,
+    has_dcp: bool,
+    raw_use_cube_lut: bool,
+    cube_space: Option<CubeInputSpace>,
+) -> ActivePipelineKind {
+    let dcp_on = raw_use_dcp && has_dcp;
+    if raw_use_cube_lut {
+        match cube_space {
+            Some(CubeInputSpace::CameraRaw) => ActivePipelineKind::CameraRawLut,
+            Some(CubeInputSpace::Srgb) => {
+                if dcp_on {
+                    ActivePipelineKind::DcpPlusSrgbLut
+                } else {
+                    ActivePipelineKind::LinearPlusSrgbLut
+                }
+            }
+            None => {
+                if dcp_on {
+                    ActivePipelineKind::Dcp
+                } else {
+                    ActivePipelineKind::Linear
+                }
+            }
         }
+    } else if dcp_on {
+        ActivePipelineKind::Dcp
+    } else {
+        ActivePipelineKind::Linear
     }
+}
+
+fn effective_color_mode(raw_use_cube_lut: bool, raw_use_dcp: bool) -> DevelopColorMode {
+    match (raw_use_cube_lut, raw_use_dcp) {
+        (true, true) => DevelopColorMode::Auto,
+        (true, false) => DevelopColorMode::CubeLut,
+        (false, true) => DevelopColorMode::Dcp,
+        (false, false) => DevelopColorMode::Linear,
+    }
+}
+
+/// Anti-dead-click transition when the user explicitly selects a DCP profile in TopNavBar.
+///
+/// - If a Camera-RAW LUT is currently active (which bypasses Stage 1 DCP), disables `raw_use_cube_lut`
+///   and enables `raw_use_dcp` so the chosen DCP takes immediate visual effect.
+/// - If a standard sRGB LUT (or no LUT) is active, preserves `raw_use_cube_lut` so DCP + sRGB LUT stack.
+///
+/// Returns `true` if either `raw_use_dcp` or `raw_use_cube_lut` changed.
+fn apply_dcp_selection_transition(
+    raw_use_dcp: &mut bool,
+    raw_use_cube_lut: &mut bool,
+    is_manual_dcp: bool,
+    camera_raw_lut_active: bool,
+) -> bool {
+    let prev = (*raw_use_dcp, *raw_use_cube_lut);
+    if camera_raw_lut_active {
+        *raw_use_cube_lut = false;
+        *raw_use_dcp = true;
+    } else if is_manual_dcp {
+        *raw_use_dcp = true;
+    }
+    prev != (*raw_use_dcp, *raw_use_cube_lut)
 }
 
 fn format_dcp_library_error(err: &str, root: &Path) -> String {
@@ -935,6 +1041,9 @@ struct JpegPreview {
 struct GpuRawInfo {
     upload_ms: f64,
     cube_lut: Option<Arc<CubeLut>>,
+    cube_enabled: bool,
+    cube_selection: LutSelection,
+    cube_gen: u64,
     dcp_profile: Option<Arc<DcpProfile>>,
     dcp_override: Option<PathBuf>,
 }
@@ -945,6 +1054,7 @@ struct CachedPhoto {
     jpeg_preview: Option<JpegPreview>,
     gpu_raw_info: Option<GpuRawInfo>,
     cube_lut_name: Option<String>,
+    cube_error: Option<String>,
     dcp_profile_name: Option<String>,
     dcp_error: Option<String>,
     orig_w: usize,
@@ -998,6 +1108,7 @@ struct RawPickerApp {
     decode_meta: Arc<Mutex<HashMap<u64, DecodeJobMeta>>>,
     next_decode_tag: u64,
     ui_dcp_cache: DcpResolveCache,
+    ui_cube_cache: CubeResolveCache,
     req_tx: mpsc::Sender<WorkerCmd>,
     evt_rx: mpsc::Receiver<WorkerEvent>,
 
@@ -1038,6 +1149,8 @@ struct RawPickerApp {
     raw_show_clip: bool,
     raw_use_dcp: bool,
     raw_use_cube_lut: bool,
+    lut_selection: LutSelection,
+    lut_list_cache: LutListCache,
     dcp_library_available: bool,
     dcp_library_stats_cached: Option<(usize, usize)>,
     dcp_choice_by_model: HashMap<String, Option<PathBuf>>,
@@ -1321,6 +1434,7 @@ impl RawPickerApp {
         let now = Instant::now();
         let prefs = load_prefs();
         let raw_use_dcp = prefs.raw_use_dcp;
+        let raw_use_cube_lut = prefs.raw_use_cube_lut;
         let dcp_root = dcp::dcp_library_root();
         let dcp_library_stats_cached = dcp::library_stats(&dcp_root);
         let dcp_library_available = dcp_library_stats_cached.is_some_and(|(_, models)| models > 0);
@@ -1350,6 +1464,7 @@ impl RawPickerApp {
             decode_meta,
             next_decode_tag: 1,
             ui_dcp_cache: DcpResolveCache::new(),
+            ui_cube_cache: CubeResolveCache::new(),
             req_tx,
             evt_rx,
             thumbs: Vec::new(),
@@ -1385,7 +1500,9 @@ impl RawPickerApp {
             tone_input_edit: None,
             raw_show_clip: false,
             raw_use_dcp,
-            raw_use_cube_lut: true,
+            raw_use_cube_lut,
+            lut_selection: LutSelection::Auto,
+            lut_list_cache: LutListCache::default(),
             dcp_library_available,
             dcp_library_stats_cached,
             dcp_choice_by_model: HashMap::new(),
@@ -2043,6 +2160,7 @@ impl RawPickerApp {
 
                 if !needs_gpu_load {
                     self.sync_active_photo_dcp();
+                    self.sync_active_photo_cube_lut();
                     self.loading_preview = false;
                     self.loading_analysis = false;
                     self.in_flight_path = None;
@@ -2124,6 +2242,8 @@ impl RawPickerApp {
             pin,
             black_level_fix_enabled: self.black_level_fix_enabled,
             dcp_choices: self.dcp_choice_by_model.clone(),
+            raw_use_cube_lut: self.raw_use_cube_lut,
+            lut_selection: self.lut_selection.clone(),
             eager_full_res,
         };
         if let Ok(mut map) = self.decode_meta.lock() {
@@ -2150,8 +2270,34 @@ impl RawPickerApp {
         }
     }
 
-    fn effective_color_mode_for_photo(&self, has_manual_dcp: bool) -> DevelopColorMode {
-        effective_color_mode_for_override(self.raw_use_cube_lut, self.raw_use_dcp, has_manual_dcp)
+    fn effective_color_mode_for_photo(&self) -> DevelopColorMode {
+        effective_color_mode(self.raw_use_cube_lut, self.raw_use_dcp)
+    }
+
+    fn active_camera_make_model(&self) -> Option<(String, String)> {
+        self.current_photo().and_then(|p| {
+            let model = p.exif.camera_model.as_deref()?.trim();
+            if model.is_empty() {
+                return None;
+            }
+            let make = p
+                .exif
+                .camera_make
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some((make, model.to_string()))
+        })
+    }
+
+    fn is_camera_raw_lut_active_on_current_photo(&self) -> bool {
+        self.raw_use_cube_lut
+            && self
+                .current_photo()
+                .and_then(|p| p.gpu_raw_info.as_ref())
+                .and_then(|info| info.cube_lut.as_deref())
+                .is_some_and(|c| c.input_space == CubeInputSpace::CameraRaw)
     }
 
     fn sync_active_photo_dcp(&mut self) {
@@ -2185,6 +2331,38 @@ impl RawPickerApp {
         }
     }
 
+    fn sync_active_photo_cube_lut(&mut self) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(path) = self.files.get(idx).cloned() else {
+            return;
+        };
+        let current_gen = cube_lut::library_generation();
+        let enabled = self.raw_use_cube_lut;
+        let selection = self.lut_selection.clone();
+        if let Some(entry) = self.cache.iter_mut().find(|c| c.path == path) {
+            let needs_resolve = entry.gpu_raw_info.as_ref().is_some_and(|info| {
+                info.cube_enabled != enabled
+                    || info.cube_selection != selection
+                    || info.cube_gen != current_gen
+            });
+            if needs_resolve {
+                let resolved = self
+                    .ui_cube_cache
+                    .resolve_for_exif_if_enabled(&entry.exif, enabled, &selection);
+                entry.cube_lut_name = resolved.display_name;
+                entry.cube_error = resolved.error;
+                if let Some(ref mut info) = entry.gpu_raw_info {
+                    info.cube_lut = resolved.lut;
+                    info.cube_enabled = enabled;
+                    info.cube_selection = selection;
+                    info.cube_gen = resolved.seen_gen;
+                }
+            }
+        }
+    }
+
     fn refresh_all_cached_dcps(&mut self) {
         let dcp_choices = self.dcp_choice_by_model.clone();
         for entry in &mut self.cache {
@@ -2197,6 +2375,166 @@ impl RawPickerApp {
             if let Some(ref mut info) = entry.gpu_raw_info {
                 info.dcp_profile = resolved.profile;
                 info.dcp_override = resolved.dcp_override;
+            }
+        }
+    }
+
+    fn refresh_all_cached_cube_luts(&mut self) {
+        let enabled = self.raw_use_cube_lut;
+        let selection = self.lut_selection.clone();
+        for entry in &mut self.cache {
+            let resolved = self
+                .ui_cube_cache
+                .resolve_for_exif_if_enabled(&entry.exif, enabled, &selection);
+            entry.cube_lut_name = resolved.display_name;
+            entry.cube_error = resolved.error;
+            if let Some(ref mut info) = entry.gpu_raw_info {
+                info.cube_lut = resolved.lut;
+                info.cube_enabled = enabled;
+                info.cube_selection = selection.clone();
+                info.cube_gen = resolved.seen_gen;
+            }
+        }
+    }
+
+    fn on_cube_library_updated(&mut self, ctx: &egui::Context) {
+        cube_lut::invalidate_library_cache();
+        self.lut_list_cache.clear();
+        self.refresh_all_cached_cube_luts();
+        self.on_raw_grading_changed();
+        ctx.request_repaint();
+    }
+
+    fn import_cube_lut_dialog(&mut self, ctx: &egui::Context) {
+        let Some(picked) = rfd::FileDialog::new()
+            .set_title("Import .cube 3D LUT")
+            .add_filter("3D LUT (.cube)", &["cube", "CUBE"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        let active_cam = self.active_camera_make_model();
+        let cam_ref = active_cam
+            .as_ref()
+            .map(|(make, model)| (make.as_str(), model.as_str()));
+
+        match cube_lut::import_cube_lut(&picked, cam_ref) {
+            Ok((dst, lut)) => {
+                self.status_error = None;
+                self.lut_selection = match lut.input_space {
+                    CubeInputSpace::Srgb => LutSelection::GlobalSrgb(dst),
+                    CubeInputSpace::CameraRaw => {
+                        let model_key = lut
+                            .camera_model
+                            .as_deref()
+                            .and_then(|cm| cube_lut::normalized_camera_model_key("", cm))
+                            .or_else(|| {
+                                active_cam.as_ref().and_then(|(make, model)| {
+                                    cube_lut::normalized_camera_model_key(make, model)
+                                })
+                            });
+                        if let Some(model_key) = model_key {
+                            LutSelection::CameraRaw {
+                                model_key,
+                                path: dst,
+                            }
+                        } else {
+                            LutSelection::Auto
+                        }
+                    }
+                };
+                self.raw_use_cube_lut = true;
+                if !self.prefs.raw_use_cube_lut {
+                    self.prefs.raw_use_cube_lut = true;
+                    self.persist_prefs_async();
+                }
+                self.lut_list_cache.clear();
+                self.refresh_all_cached_cube_luts();
+                self.on_raw_grading_changed();
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                let root = dcp::dcp_library_root();
+                self.status_error = Some(format!(
+                    "LUT import failed: {}",
+                    format_dcp_library_error(&err, &root)
+                ));
+            }
+        }
+    }
+
+    fn open_lut_folder(&mut self) {
+        let root = dcp::dcp_library_root();
+        let luts_dir = root.join("luts");
+        if let Err(err) = std::fs::create_dir_all(&luts_dir) {
+            self.status_error = Some(format!(
+                "Failed to prepare LUT folder: {}",
+                format_dcp_library_error(&err.to_string(), &root)
+            ));
+            return;
+        }
+        if let Err(err) = open_folder_in_file_manager(&luts_dir) {
+            self.status_error = Some(format!("Failed to open LUT folder: {err}"));
+        }
+    }
+
+    fn export_color_pipeline_summary(&self) -> String {
+        if let Some(photo) = self.current_photo() {
+            let cube = photo
+                .gpu_raw_info
+                .as_ref()
+                .and_then(|info| info.cube_lut.as_deref());
+            let has_dcp = photo
+                .gpu_raw_info
+                .as_ref()
+                .is_some_and(|info| info.dcp_profile.is_some())
+                || photo.dcp_profile_name.is_some();
+            let kind = resolve_active_pipeline(
+                self.raw_use_dcp,
+                has_dcp,
+                self.raw_use_cube_lut,
+                cube.map(|c| c.input_space),
+            );
+            let lut_name = photo
+                .cube_lut_name
+                .as_deref()
+                .or_else(|| match &self.lut_selection {
+                    LutSelection::GlobalSrgb(p) | LutSelection::CameraRaw { path: p, .. } => {
+                        p.file_stem().and_then(|s| s.to_str())
+                    }
+                    LutSelection::Auto => None,
+                })
+                .unwrap_or("3D LUT");
+            let dcp_name = photo.dcp_profile_name.as_deref().unwrap_or("DCP");
+            return match kind {
+                ActivePipelineKind::CameraRawLut => format!("{lut_name} (Camera RAW LUT)"),
+                ActivePipelineKind::DcpPlusSrgbLut => format!("{dcp_name} (DCP) + {lut_name} (3D LUT)"),
+                ActivePipelineKind::LinearPlusSrgbLut => {
+                    format!("Linear Matrix + {lut_name} (3D LUT)")
+                }
+                ActivePipelineKind::Dcp => format!("{dcp_name} (DCP)"),
+                ActivePipelineKind::Linear => "Linear Matrix".to_string(),
+            };
+        }
+
+        let dcp_str = if self.raw_use_dcp {
+            "Camera Matching DCP"
+        } else {
+            "Linear Matrix"
+        };
+        if !self.raw_use_cube_lut {
+            return dcp_str.to_string();
+        }
+        match &self.lut_selection {
+            LutSelection::Auto => format!("{dcp_str} + Auto LUT"),
+            LutSelection::GlobalSrgb(p) => {
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("3D LUT");
+                format!("{dcp_str} + {stem} (3D LUT)")
+            }
+            LutSelection::CameraRaw { path, .. } => {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("RAW LUT");
+                format!("{stem} (Camera RAW LUT)")
             }
         }
     }
@@ -2228,6 +2566,7 @@ impl RawPickerApp {
     fn on_raw_grading_changed(&mut self) {
         self.last_grading_at = Instant::now();
         self.sync_active_photo_dcp();
+        self.sync_active_photo_cube_lut();
     }
 
     fn on_black_level_fix_toggled(&mut self) {
@@ -2393,6 +2732,7 @@ impl RawPickerApp {
                             );
                         } else {
                             self.sync_active_photo_dcp();
+                            self.sync_active_photo_cube_lut();
                         }
                     }
                 }
@@ -2651,6 +2991,7 @@ impl RawPickerApp {
                             jpeg_preview: Some(jpeg_preview),
                             gpu_raw_info: None,
                             cube_lut_name: None,
+                            cube_error: None,
                             dcp_profile_name: None,
                             dcp_error: None,
                             orig_w: payload.orig_w,
@@ -2700,6 +3041,7 @@ impl RawPickerApp {
                     if is_current_photo {
                         self.level_req_key = None;
                         self.sync_active_photo_dcp();
+                        self.sync_active_photo_cube_lut();
                     }
                     if job_id == self.active_job_id {
                         self.loading_preview = false;
@@ -2741,6 +3083,7 @@ impl RawPickerApp {
                     self.evict_non_current_oversized();
                     if is_current_photo {
                         self.sync_active_photo_dcp();
+                        self.sync_active_photo_cube_lut();
                     }
                 }
                 WorkerEvent::PyramidLevelsReady {
@@ -2934,6 +3277,9 @@ impl RawPickerApp {
         let gpu_raw_info = GpuRawInfo {
             upload_ms: payload.upload_ms,
             cube_lut: payload.cube_lut,
+            cube_enabled: payload.cube_enabled,
+            cube_selection: payload.cube_selection,
+            cube_gen: payload.cube_gen,
             dcp_profile: payload.dcp_profile,
             dcp_override: payload.dcp_override,
         };
@@ -2953,6 +3299,7 @@ impl RawPickerApp {
             jpeg_preview: existing_jpeg,
             gpu_raw_info: Some(gpu_raw_info),
             cube_lut_name: payload.cube_lut_name,
+            cube_error: payload.cube_error,
             dcp_profile_name: payload.dcp_profile_name,
             dcp_error: payload.dcp_error,
             orig_w: payload.orig_w,
@@ -3804,6 +4151,7 @@ impl RawPickerApp {
         };
         let wb_temp_by_path = self.raw_wb_temp_by_path.clone();
         let raw_use_cube_lut = self.raw_use_cube_lut;
+        let lut_selection = self.lut_selection.clone();
         let raw_use_dcp = self.raw_use_dcp;
         let bl_fix_enabled = self.black_level_fix_enabled;
         let dcp_choices = self.dcp_choice_by_model.clone();
@@ -3937,13 +4285,13 @@ impl RawPickerApp {
                     }
                 };
 
-                let cube_lut = cube_cache.resolve_for_exif(&payload.exif);
-                let manual_dcp = selected_dcp_for_exif(&payload.exif, &dcp_choices);
-                let color_mode = effective_color_mode_for_override(
+                let resolved_cube = cube_cache.resolve_for_exif_if_enabled(
+                    &payload.exif,
                     raw_use_cube_lut,
-                    raw_use_dcp,
-                    manual_dcp.is_some(),
+                    &lut_selection,
                 );
+                let manual_dcp = selected_dcp_for_exif(&payload.exif, &dcp_choices);
+                let color_mode = effective_color_mode(raw_use_cube_lut, raw_use_dcp);
                 let resolved_dcp = dcp_cache.resolve_for_exif(&payload.exif, manual_dcp.as_deref());
                 let bl_thresholds = effective_bl_thresholds_from_opt(
                     payload.decoded.bl_fix.as_ref(),
@@ -3967,7 +4315,7 @@ impl RawPickerApp {
                     wb_temp_kelvin,
                     dst_color_space: options.color_space,
                     color_mode,
-                    cube_lut,
+                    cube_lut: resolved_cube.lut,
                     dcp_profile: resolved_dcp.profile,
                     long_edge: options.long_edge,
                     sharpen_for_screen: options.sharpen_for_screen,
@@ -4147,6 +4495,21 @@ impl RawPickerApp {
                                 }
                             });
                     });
+                });
+
+                ui.add_space(6.0);
+                let pipeline_summary = self.export_color_pipeline_summary();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Color Pipeline:")
+                            .font(ui::theme::font_inter_medium(11.5))
+                            .color(ui::theme::ON_SURFACE_VARIANT),
+                    );
+                    ui.label(
+                        egui::RichText::new(pipeline_summary)
+                            .font(ui::theme::font_mono(11.5))
+                            .color(ui::theme::ON_SURFACE),
+                    );
                 });
 
                 ui.add_space(8.0);
@@ -6685,10 +7048,14 @@ impl RawPickerApp {
                                 });
                         });
 
+                        let compact_pills = bar_rect.width() < 1280.0;
+                        let current_cam = self.active_camera_make_model();
+                        let camera_raw_lut_active = self.is_camera_raw_lut_active_on_current_photo();
+
                         // AF Box toggle
                         if ui::widgets::studio_toggle_pill(
                             ui,
-                            "AF Box",
+                            if compact_pills { "" } else { "AF Box" },
                             Some(ui::icons::Icon::Focus),
                             self.show_af_box,
                             has_files,
@@ -6702,7 +7069,7 @@ impl RawPickerApp {
                         // Heatmap toggle
                         if ui::widgets::studio_toggle_pill(
                             ui,
-                            "Heatmap",
+                            if compact_pills { "" } else { "Heatmap" },
                             Some(ui::icons::Icon::Heatmap),
                             self.show_heatmap,
                             in_single,
@@ -6711,6 +7078,175 @@ impl RawPickerApp {
                         .clicked()
                         {
                             self.toggle_heatmap();
+                        }
+
+                        // 3D LUT selector (always visible)
+                        let lut_label = if !self.raw_use_cube_lut {
+                            "LUT: Off".to_owned()
+                        } else {
+                            match &self.lut_selection {
+                                LutSelection::Auto => "LUT: Auto".to_owned(),
+                                LutSelection::GlobalSrgb(p)
+                                | LutSelection::CameraRaw { path: p, .. } => {
+                                    let stem = p
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("LUT");
+                                    format!("LUT: {}", truncate_label(stem, 10))
+                                }
+                            }
+                        };
+                        let mut lut_next_enabled = self.raw_use_cube_lut;
+                        let mut lut_next_selection = self.lut_selection.clone();
+                        let mut import_lut_clicked = false;
+                        let mut open_lut_folder_clicked = false;
+                        let mut rescan_luts_clicked = false;
+                        let active_cam_model_key = current_cam
+                            .as_ref()
+                            .and_then(|(make, model)| {
+                                cube_lut::normalized_camera_model_key(make, model)
+                            });
+
+                        let lut_combo_resp = egui::ComboBox::from_id_salt("cube_lut_combo")
+                            .width(96.0)
+                            .selected_text(lut_label)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(!lut_next_enabled, "Off")
+                                    .clicked()
+                                {
+                                    lut_next_enabled = false;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        lut_next_enabled
+                                            && lut_next_selection == LutSelection::Auto,
+                                        "Auto",
+                                    )
+                                    .on_hover_text(
+                                        "Auto-match camera-calibrated RAW LUTs by camera model & Picture Control / Style",
+                                    )
+                                    .clicked()
+                                {
+                                    lut_next_enabled = true;
+                                    lut_next_selection = LutSelection::Auto;
+                                }
+
+                                let global_luts: Vec<CubeLutEntry> =
+                                    self.lut_list_cache.global_srgb().to_vec();
+                                let camera_luts: Vec<CubeLutEntry> =
+                                    if let Some((ref make, ref model)) = current_cam {
+                                        self.lut_list_cache.camera_raw(make, model).to_vec()
+                                    } else {
+                                        Vec::new()
+                                    };
+
+                                if !global_luts.is_empty() {
+                                    ui.separator();
+                                    ui.weak("Creative LUTs (sRGB)");
+                                    for entry in &global_luts {
+                                        let sel = lut_next_enabled
+                                            && matches!(
+                                                &lut_next_selection,
+                                                LutSelection::GlobalSrgb(p) if p == &entry.path
+                                            );
+                                        let resp = ui.selectable_label(sel, &entry.stem);
+                                        let resp = resp.on_hover_text(format!(
+                                            "{} ({}³ sRGB LUT)",
+                                            entry.title, entry.size
+                                        ));
+                                        if resp.clicked() {
+                                            lut_next_enabled = true;
+                                            lut_next_selection =
+                                                LutSelection::GlobalSrgb(entry.path.clone());
+                                        }
+                                    }
+                                }
+
+                                if !camera_luts.is_empty() {
+                                    if let Some(ref model_key) = active_cam_model_key {
+                                        ui.separator();
+                                        let cam_hdr = current_cam
+                                            .as_ref()
+                                            .map(|(_, m)| format!("Camera RAW LUTs ({m})"))
+                                            .unwrap_or_else(|| "Camera RAW LUTs".to_string());
+                                        ui.weak(cam_hdr);
+                                        for entry in &camera_luts {
+                                            let sel = lut_next_enabled
+                                                && matches!(
+                                                    &lut_next_selection,
+                                                    LutSelection::CameraRaw { path, .. }
+                                                        if path == &entry.path
+                                                );
+                                            let item_label = format!("{} [RAW]", entry.stem);
+                                            let resp = ui
+                                                .selectable_label(sel, item_label)
+                                                .on_hover_text(format!(
+                                                    "{} ({}³ camera-calibrated RAW LUT — bypasses DCP)",
+                                                    entry.title, entry.size
+                                                ));
+                                            if resp.clicked() {
+                                                lut_next_enabled = true;
+                                                lut_next_selection = LutSelection::CameraRaw {
+                                                    model_key: model_key.clone(),
+                                                    path: entry.path.clone(),
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if global_luts.is_empty() && camera_luts.is_empty() {
+                                    ui.separator();
+                                    ui.weak("No .cube LUTs installed");
+                                }
+
+                                ui.separator();
+                                if ui
+                                    .selectable_label(false, "Import .cube LUT...")
+                                    .clicked()
+                                {
+                                    import_lut_clicked = true;
+                                    ui.close();
+                                }
+                                if ui
+                                    .selectable_label(false, "Open LUT Folder...")
+                                    .clicked()
+                                {
+                                    open_lut_folder_clicked = true;
+                                    ui.close();
+                                }
+                                if ui.selectable_label(false, "Rescan LUTs").clicked() {
+                                    rescan_luts_clicked = true;
+                                    ui.close();
+                                }
+                            });
+                        if let Some(err) = self
+                            .current_photo()
+                            .filter(|_| self.raw_use_cube_lut)
+                            .and_then(|p| p.cube_error.as_deref())
+                        {
+                            lut_combo_resp.response.on_hover_text(format!("LUT error: {err}"));
+                        }
+
+                        if lut_next_enabled != self.raw_use_cube_lut
+                            || lut_next_selection != self.lut_selection
+                        {
+                            let enabled_changed = lut_next_enabled != self.raw_use_cube_lut;
+                            self.raw_use_cube_lut = lut_next_enabled;
+                            self.lut_selection = lut_next_selection;
+                            if enabled_changed {
+                                self.prefs.raw_use_cube_lut = self.raw_use_cube_lut;
+                                self.persist_prefs_async();
+                            }
+                            self.on_raw_grading_changed();
+                        }
+                        if import_lut_clicked {
+                            self.import_cube_lut_dialog(ctx);
+                        } else if open_lut_folder_clicked {
+                            self.open_lut_folder();
+                        } else if rescan_luts_clicked {
+                            self.on_cube_library_updated(ctx);
                         }
 
                         // Profile combo / Import CTA (always visible in Welcome, Grid, and Detail views)
@@ -6729,20 +7265,6 @@ impl RawPickerApp {
                                 open_dcp_modal_from_topbar = true;
                             }
                         } else {
-                            let current_cam = self.current_photo().and_then(|p| {
-                                let model = p.exif.camera_model.as_deref()?.trim();
-                                if model.is_empty() {
-                                    return None;
-                                }
-                                let make = p
-                                    .exif
-                                    .camera_make
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string();
-                                Some((make, model.to_string()))
-                            });
                             let available_dcps: Vec<PathBuf> =
                                 if let Some((ref make, ref model)) = current_cam {
                                     self.dcp_list_cache
@@ -6757,50 +7279,83 @@ impl RawPickerApp {
                                 .as_ref()
                                 .and_then(|m| self.dcp_choice_by_model.get(m).cloned().flatten());
                             let mut next_choice = prev_choice.clone();
+                            let mut dcp_item_clicked = false;
                             let profile_label = prev_choice
                                 .as_ref()
                                 .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
-                                .map(|s| format!("Profile: {}", truncate_label(s, 14)))
+                                .map(|s| format!("Profile: {}", truncate_label(s, 11)))
                                 .unwrap_or_else(|| "Profile: Auto".to_owned());
-                            egui::ComboBox::from_id_salt("dcp_profile_combo")
-                                .width(108.0)
-                                .selected_text(profile_label)
-                                .show_ui(ui, |ui| {
-                                    if model_key.is_some() {
-                                        ui.selectable_value(&mut next_choice, None, "Auto");
-                                        for dcp_path in &available_dcps {
-                                            let label = dcp_path
-                                                .file_stem()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("Unknown");
-                                            ui.selectable_value(
-                                                &mut next_choice,
-                                                Some(dcp_path.clone()),
-                                                label,
-                                            );
+                            let selected_rt = if camera_raw_lut_active {
+                                egui::RichText::new(profile_label).color(ui::theme::OUTLINE)
+                            } else {
+                                egui::RichText::new(profile_label)
+                            };
+                            let profile_combo_resp =
+                                egui::ComboBox::from_id_salt("dcp_profile_combo")
+                                    .width(100.0)
+                                    .selected_text(selected_rt)
+                                    .show_ui(ui, |ui| {
+                                        if model_key.is_some() {
+                                            if ui
+                                                .selectable_value(&mut next_choice, None, "Auto")
+                                                .clicked()
+                                            {
+                                                dcp_item_clicked = true;
+                                            }
+                                            for dcp_path in &available_dcps {
+                                                let label = dcp_path
+                                                    .file_stem()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("Unknown");
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut next_choice,
+                                                        Some(dcp_path.clone()),
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    dcp_item_clicked = true;
+                                                }
+                                            }
+                                        } else {
+                                            ui.weak("Open a photo to override profile");
                                         }
-                                    } else {
-                                        ui.weak("Open a photo to override profile");
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .selectable_label(false, "Manage / Import DCP Profiles...")
-                                        .clicked()
-                                    {
-                                        open_dcp_modal_from_topbar = true;
-                                        ui.close();
-                                    }
-                                });
+                                        ui.separator();
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                "Manage / Import DCP Profiles...",
+                                            )
+                                            .clicked()
+                                        {
+                                            open_dcp_modal_from_topbar = true;
+                                            ui.close();
+                                        }
+                                    });
+                            if camera_raw_lut_active {
+                                profile_combo_resp.response.on_hover_text(
+                                    "Bypassed while Camera-RAW LUT is active (select a DCP to switch)",
+                                );
+                            }
                             if let Some(ref model) = model_key {
-                                if next_choice != prev_choice {
+                                if next_choice != prev_choice
+                                    || (dcp_item_clicked && camera_raw_lut_active)
+                                {
                                     let is_manual = next_choice.is_some();
                                     self.dcp_choice_by_model.insert(model.clone(), next_choice);
-                                    if is_manual && !self.raw_use_dcp {
-                                        self.raw_use_dcp = true;
-                                        self.prefs.raw_use_dcp = true;
+                                    let flags_changed = apply_dcp_selection_transition(
+                                        &mut self.raw_use_dcp,
+                                        &mut self.raw_use_cube_lut,
+                                        is_manual,
+                                        camera_raw_lut_active,
+                                    );
+                                    if flags_changed {
+                                        self.prefs.raw_use_dcp = self.raw_use_dcp;
+                                        self.prefs.raw_use_cube_lut = self.raw_use_cube_lut;
                                         self.persist_prefs_async();
                                     }
-                                    if self.raw_use_dcp {
+                                    if self.raw_use_dcp || flags_changed {
                                         self.on_raw_grading_changed();
                                     }
                                 }
@@ -6810,15 +7365,12 @@ impl RawPickerApp {
                             self.open_dcp_modal(ctx);
                         }
 
-                        // Color Space combo
+                        // Color Space combo (compact, no "Color: " prefix)
                         let prev_cs = self.display_color_space;
                         ui.add_enabled_ui(has_files, |ui| {
                             egui::ComboBox::from_id_salt("display_color_space")
-                                .width(102.0)
-                                .selected_text(format!(
-                                    "Color: {}",
-                                    self.display_color_space.label()
-                                ))
+                                .width(78.0)
+                                .selected_text(self.display_color_space.label())
                                 .show_ui(ui, |ui| {
                                     for cs in [
                                         ColorSpace::Srgb,
@@ -6831,7 +7383,9 @@ impl RawPickerApp {
                                             cs.label(),
                                         );
                                     }
-                                });
+                                })
+                                .response
+                                .on_hover_text("Display Color Space");
                         });
                         if self.display_color_space != prev_cs {
                             self.on_display_color_space_changed(ctx);
@@ -6890,9 +7444,11 @@ impl RawPickerApp {
 
         let mut redevelop = false;
         let mut dcp_toggled = false;
+        let mut lut_toggled = false;
         let mut bl_toggled = false;
         let mut open_dcp_modal = false;
         let mut open_gdrive = false;
+        let camera_raw_lut_active = self.is_camera_raw_lut_active_on_current_photo();
 
         let resp = egui::Area::new(egui::Id::new("topnav_overflow_popover"))
             .order(egui::Order::Foreground)
@@ -6924,15 +7480,20 @@ impl RawPickerApp {
                                         .font(ui::theme::font_inter_medium(12.5))
                                         .color(ui::theme::ON_SURFACE),
                                 );
-                                let active_profile = self
-                                    .current_photo()
-                                    .and_then(|p| p.gpu_raw_info.as_ref())
-                                    .and_then(|r| r.dcp_override.as_deref())
-                                    .and_then(|p| p.file_stem())
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("Auto");
+                                let active_profile_sub = if camera_raw_lut_active {
+                                    "Bypassed by Camera RAW LUT".to_string()
+                                } else {
+                                    let active_profile = self
+                                        .current_photo()
+                                        .and_then(|p| p.gpu_raw_info.as_ref())
+                                        .and_then(|r| r.dcp_override.as_deref())
+                                        .and_then(|p| p.file_stem())
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("Auto");
+                                    format!("Active: {active_profile}")
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!("Active: {active_profile}"))
+                                    egui::RichText::new(active_profile_sub)
                                         .font(ui::theme::font_mono(10.5))
                                         .color(ui::theme::OUTLINE),
                                 );
@@ -7008,24 +7569,72 @@ impl RawPickerApp {
                             open_dcp_modal = true;
                         }
 
-                        // Picture Control LUT
+                        // 3D LUT
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Picture Control LUT")
-                                    .font(ui::theme::font_inter_medium(12.5))
-                                    .color(ui::theme::ON_SURFACE),
-                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    egui::RichText::new("3D LUT")
+                                        .font(ui::theme::font_inter_medium(12.5))
+                                        .color(ui::theme::ON_SURFACE),
+                                );
+                                let lut_sub = if !self.raw_use_cube_lut {
+                                    "Active: Off".to_string()
+                                } else {
+                                    match &self.lut_selection {
+                                        LutSelection::Auto => {
+                                            if let Some(name) = self
+                                                .current_photo()
+                                                .and_then(|p| p.cube_lut_name.as_deref())
+                                            {
+                                                format!(
+                                                    "Active: {} (Auto)",
+                                                    truncate_label(name, 16)
+                                                )
+                                            } else {
+                                                "Active: Auto".to_string()
+                                            }
+                                        }
+                                        LutSelection::GlobalSrgb(p) => {
+                                            let stem = p
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("LUT");
+                                            format!(
+                                                "Active: {} (sRGB)",
+                                                truncate_label(stem, 16)
+                                            )
+                                        }
+                                        LutSelection::CameraRaw { path, .. } => {
+                                            let stem = path
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("LUT");
+                                            format!(
+                                                "Active: {} (RAW)",
+                                                truncate_label(stem, 16)
+                                            )
+                                        }
+                                    }
+                                };
+                                ui.label(
+                                    egui::RichText::new(lut_sub)
+                                        .font(ui::theme::font_mono(10.5))
+                                        .color(ui::theme::OUTLINE),
+                                );
+                            });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let mut lut = self.raw_use_cube_lut;
-                                    if ui::widgets::studio_segmented_control(
+                                    if ui::widgets::studio_switch(
                                         ui,
-                                        &mut lut,
-                                        &[(true, None, "Auto (NX)"), (false, None, "Off")],
-                                        true,
-                                    ) {
-                                        self.raw_use_cube_lut = lut;
+                                        &mut self.raw_use_cube_lut,
+                                        ui::theme::PRIMARY_CONTAINER,
+                                        "3D LUT",
+                                    )
+                                    .changed()
+                                    {
+                                        lut_toggled = true;
                                         redevelop = true;
                                     }
                                 },
@@ -7180,10 +7789,14 @@ impl RawPickerApp {
                     });
             });
 
-        if dcp_toggled {
+        if dcp_toggled || lut_toggled {
+            if dcp_toggled && self.raw_use_dcp && camera_raw_lut_active {
+                self.raw_use_cube_lut = false;
+            }
             self.prefs.raw_use_dcp = self.raw_use_dcp;
+            self.prefs.raw_use_cube_lut = self.raw_use_cube_lut;
             self.persist_prefs_async();
-            if self.raw_use_dcp && !self.dcp_library_available {
+            if dcp_toggled && self.raw_use_dcp && !self.dcp_library_available {
                 open_dcp_modal = true;
             }
         }
@@ -8253,35 +8866,22 @@ impl RawPickerApp {
             )
         };
 
-        let has_manual_dcp =
-            selected_dcp_for_exif(&photo.exif, &self.dcp_choice_by_model).is_some();
-        let requested_mode = self.effective_color_mode_for_photo(has_manual_dcp);
-        let active_raw_mode = match requested_mode {
-            DevelopColorMode::Auto => {
-                if photo.cube_lut_name.is_some() {
-                    DevelopColorMode::CubeLut
-                } else if photo.dcp_profile_name.is_some() {
-                    DevelopColorMode::Dcp
-                } else {
-                    DevelopColorMode::Linear
-                }
-            }
-            DevelopColorMode::CubeLut => {
-                if photo.cube_lut_name.is_some() {
-                    DevelopColorMode::CubeLut
-                } else {
-                    DevelopColorMode::Linear
-                }
-            }
-            DevelopColorMode::Dcp => {
-                if photo.dcp_profile_name.is_some() {
-                    DevelopColorMode::Dcp
-                } else {
-                    DevelopColorMode::Linear
-                }
-            }
-            DevelopColorMode::Linear => DevelopColorMode::Linear,
-        };
+        let cube_space = photo
+            .gpu_raw_info
+            .as_ref()
+            .and_then(|info| info.cube_lut.as_deref())
+            .map(|c| c.input_space);
+        let has_dcp = photo
+            .gpu_raw_info
+            .as_ref()
+            .is_some_and(|info| info.dcp_profile.is_some())
+            || photo.dcp_profile_name.is_some();
+        let active_pipeline = resolve_active_pipeline(
+            self.raw_use_dcp,
+            has_dcp,
+            self.raw_use_cube_lut,
+            cube_space,
+        );
 
         let view_line = match self.display_source {
             DisplaySource::EmbeddedJpeg => match photo_caps.vendor {
@@ -8293,10 +8893,12 @@ impl RawPickerApp {
             },
             DisplaySource::GpuRaw => match photo.gpu_raw_info {
                 Some(ref info) => {
-                    let mode_tag = match active_raw_mode {
-                        DevelopColorMode::CubeLut => "NX LUT",
-                        DevelopColorMode::Dcp => "DCP",
-                        DevelopColorMode::Linear | DevelopColorMode::Auto => "Linear",
+                    let mode_tag = match active_pipeline {
+                        ActivePipelineKind::CameraRawLut => "RAW LUT",
+                        ActivePipelineKind::DcpPlusSrgbLut => "DCP + LUT",
+                        ActivePipelineKind::LinearPlusSrgbLut => "LUT",
+                        ActivePipelineKind::Dcp => "DCP",
+                        ActivePipelineKind::Linear => "Linear",
                     };
                     format!(
                         "View: GPU 14-bit RAW ({}, EV {:+.1}, ~{:.1} ms){}",
@@ -8323,25 +8925,46 @@ impl RawPickerApp {
         };
 
         let mut active_dcp_error: Option<&str> = None;
+        let mut active_cube_error: Option<&str> = None;
         let profile_line = if self.display_source == DisplaySource::GpuRaw {
-            let active_mode = active_raw_mode;
-            let active_dcp = active_mode == DevelopColorMode::Dcp;
-            if (active_dcp || self.raw_use_dcp) && active_mode != DevelopColorMode::CubeLut {
+            if self.raw_use_dcp && active_pipeline != ActivePipelineKind::CameraRawLut {
                 active_dcp_error = photo.dcp_error.as_deref();
             }
-            Some(match active_mode {
-                DevelopColorMode::CubeLut => {
-                    let name = photo.cube_lut_name.as_deref().unwrap_or("NX Studio");
-                    format!("Profile: {name} (NX Studio 3D LUT)")
+            if self.raw_use_cube_lut {
+                active_cube_error = photo.cube_error.as_deref();
+            }
+            let lut_name = photo.cube_lut_name.as_deref().unwrap_or("3D LUT");
+            let dcp_name = photo.dcp_profile_name.as_deref().unwrap_or("DCP");
+            Some(match active_pipeline {
+                ActivePipelineKind::CameraRawLut => {
+                    format!("Profile: {lut_name} (Camera RAW LUT)")
                 }
-                DevelopColorMode::Dcp => {
+                ActivePipelineKind::DcpPlusSrgbLut => {
                     if let Some(ref err) = photo.dcp_error {
-                        if let Some(ref dcp_name) = photo.dcp_profile_name {
-                            format!("Profile: {dcp_name} (DCP, fallback: {err})")
+                        format!("Profile: {dcp_name} (DCP, fallback: {err}) + {lut_name} (3D LUT)")
+                    } else {
+                        format!("Profile: {dcp_name} (DCP) + {lut_name} (3D LUT)")
+                    }
+                }
+                ActivePipelineKind::LinearPlusSrgbLut => {
+                    if self.raw_use_dcp {
+                        if let Some(ref err) = photo.dcp_error {
+                            format!("Profile: Linear Matrix ({err}) + {lut_name} (3D LUT)")
+                        } else {
+                            format!("Profile: Linear Matrix + {lut_name} (3D LUT)")
+                        }
+                    } else {
+                        format!("Profile: Linear Matrix + {lut_name} (3D LUT)")
+                    }
+                }
+                ActivePipelineKind::Dcp => {
+                    if let Some(ref err) = photo.dcp_error {
+                        if let Some(ref name) = photo.dcp_profile_name {
+                            format!("Profile: {name} (DCP, fallback: {err})")
                         } else {
                             format!("Profile: Linear Matrix ({err})")
                         }
-                    } else if let Some(ref dcp_name) = photo.dcp_profile_name {
+                    } else if let Some(ref name) = photo.dcp_profile_name {
                         let look_tag = match photo_caps.vendor {
                             Vendor::Sony => photo.exif.creative_style.as_deref(),
                             Vendor::Canon => photo.exif.picture_style.as_deref(),
@@ -8349,17 +8972,19 @@ impl RawPickerApp {
                             _ => photo.exif.picture_control_name.as_deref(),
                         };
                         match look_tag.map(str::trim).filter(|s| !s.is_empty()) {
-                            Some(look) if !look.eq_ignore_ascii_case(dcp_name) => {
-                                format!("Profile: {dcp_name} (DCP · {look})")
+                            Some(look) if !look.eq_ignore_ascii_case(name) => {
+                                format!("Profile: {name} (DCP · {look})")
                             }
-                            _ => format!("Profile: {dcp_name} (DCP)"),
+                            _ => format!("Profile: {name} (DCP)"),
                         }
                     } else {
                         "Profile: Linear Matrix".to_string()
                     }
                 }
-                DevelopColorMode::Linear | DevelopColorMode::Auto => {
-                    if self.raw_use_dcp {
+                ActivePipelineKind::Linear => {
+                    if let Some(err) = active_cube_error {
+                        format!("Profile: Linear Matrix (LUT: {err})")
+                    } else if self.raw_use_dcp {
                         if let Some(ref err) = photo.dcp_error {
                             format!("Profile: Linear Matrix ({err})")
                         } else {
@@ -8649,7 +9274,7 @@ impl RawPickerApp {
                 None
             };
 
-        if raw_state_badge.is_some() || active_dcp_error.is_some() {
+        if raw_state_badge.is_some() || active_dcp_error.is_some() || active_cube_error.is_some() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if let Some((label, bg, fg, tip)) = raw_state_badge {
@@ -8657,6 +9282,16 @@ impl RawPickerApp {
                 }
                 if let Some(err) = active_dcp_error {
                     let short = format!("DCP: {}", truncate_label(err, 26));
+                    draw_pill_tooltip(
+                        ui,
+                        &short,
+                        ui::theme::AMBER_DARK_BG,
+                        ui::theme::AMBER,
+                        Some(err),
+                    );
+                }
+                if let Some(err) = active_cube_error {
+                    let short = format!("LUT: {}", truncate_label(err, 26));
                     draw_pill_tooltip(
                         ui,
                         &short,
@@ -9816,9 +10451,7 @@ impl RawPickerApp {
         let jpeg_zoom_phys = eff_zoom_phys * (photo_ow as f32 / jpeg_dims[0] as f32);
         let desired_level =
             viewer::pyramid::choose_level(jpeg_zoom_phys, viewer::pyramid::MAX_PYRAMID_LEVEL);
-        let has_manual_dcp =
-            selected_dcp_for_exif(&photo.exif, &self.dcp_choice_by_model).is_some();
-        let desired_color_mode = self.effective_color_mode_for_photo(has_manual_dcp);
+        let desired_color_mode = self.effective_color_mode_for_photo();
         let desired_wb_temp = self.wb_temp_kelvin_for_path(&photo_path);
 
         let gpu_slot_resident = photo.gpu_raw_info.is_some()
@@ -12194,58 +12827,167 @@ fn effective_bl_thresholds_from_opt(bl: Option<&BlackLevelFixResult>, enabled: b
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CubeResolveKey {
-    vendor: Vendor,
+struct AutoCubeKey {
+    make: String,
     model: String,
-    pc_name: Option<String>,
-    pc_base: Option<String>,
+    look_name: Option<String>,
+    look_base: Option<String>,
+}
+
+struct ResolvedCube {
+    lut: Option<Arc<CubeLut>>,
+    display_name: Option<String>,
+    error: Option<String>,
+    seen_gen: u64,
+}
+
+fn exif_look_names(exif: &NikonExifSummary) -> (Option<&str>, Option<&str>) {
+    let make = exif.camera_make.as_deref().unwrap_or("");
+    let vendor = if exif.vendor != Vendor::Other {
+        exif.vendor
+    } else {
+        vendor_from_make(make)
+    };
+    match vendor {
+        Vendor::Nikon => (
+            exif.picture_control_name.as_deref(),
+            exif.picture_control_base.as_deref(),
+        ),
+        Vendor::Sony => (exif.creative_style.as_deref(), None),
+        Vendor::Canon => (exif.picture_style.as_deref(), None),
+        Vendor::Olympus => (exif.picture_mode.as_deref(), None),
+        Vendor::Other => (
+            exif.picture_control_name.as_deref(),
+            exif.picture_control_base.as_deref(),
+        ),
+    }
 }
 
 struct CubeResolveCache {
-    by_path: HashMap<PathBuf, Option<Arc<CubeLut>>>,
-    by_key: HashMap<CubeResolveKey, Option<Arc<CubeLut>>>,
+    seen_gen: u64,
+    by_path: HashMap<PathBuf, Result<Arc<CubeLut>, String>>,
+    auto_cache: HashMap<AutoCubeKey, Option<PathBuf>>,
 }
 
 impl CubeResolveCache {
     fn new() -> Self {
         Self {
+            seen_gen: cube_lut::library_generation(),
             by_path: HashMap::new(),
-            by_key: HashMap::new(),
+            auto_cache: HashMap::new(),
         }
     }
 
-    fn resolve_for_exif(&mut self, exif: &NikonExifSummary) -> Option<Arc<CubeLut>> {
-        let model = exif.camera_model.as_deref().unwrap_or("");
-        let caps = caps_for_vendor_model(exif.vendor, model);
-        if !caps.picture_control_lut {
-            return None;
+    fn sync_generation(&mut self) {
+        let current = cube_lut::library_generation();
+        if self.seen_gen != current {
+            self.by_path.clear();
+            self.auto_cache.clear();
+            self.seen_gen = current;
         }
-        let key = CubeResolveKey {
-            vendor: exif.vendor,
-            model: model.to_string(),
-            pc_name: exif.picture_control_name.clone(),
-            pc_base: exif.picture_control_base.clone(),
-        };
-        if let Some(cached) = self.by_key.get(&key) {
+    }
+
+    fn load_path(&mut self, path: &Path) -> Result<Arc<CubeLut>, String> {
+        if let Some(cached) = self.by_path.get(path) {
             return cached.clone();
         }
-        let resolved = match cube_lut::find_picture_control_cube(
-            exif.picture_control_name.as_deref(),
-            exif.picture_control_base.as_deref(),
-        ) {
-            Some(cube_path) => {
-                if let Some(cached) = self.by_path.get(&cube_path) {
-                    cached.clone()
-                } else {
-                    let loaded = cube_lut::load_cube_file(&cube_path).ok().map(Arc::new);
-                    self.by_path.insert(cube_path, loaded.clone());
-                    loaded
+        let res = cube_lut::load_cube_file(path).map(Arc::new);
+        self.by_path.insert(path.to_path_buf(), res.clone());
+        res
+    }
+
+    fn resolve_path(&mut self, path: &Path) -> ResolvedCube {
+        match self.load_path(path) {
+            Ok(loaded) => {
+                let name = path_file_stem(path)
+                    .or_else(|| cube_display_name(Some(loaded.as_ref())));
+                ResolvedCube {
+                    lut: Some(loaded),
+                    display_name: name,
+                    error: None,
+                    seen_gen: self.seen_gen,
                 }
             }
-            None => None,
-        };
-        self.by_key.insert(key, resolved.clone());
-        resolved
+            Err(err) => {
+                let stem = path_file_stem(path).unwrap_or_else(|| "LUT".to_string());
+                ResolvedCube {
+                    lut: None,
+                    display_name: None,
+                    error: Some(format!("Failed to load {stem}: {err}")),
+                    seen_gen: self.seen_gen,
+                }
+            }
+        }
+    }
+
+    fn resolve_for_exif_if_enabled(
+        &mut self,
+        exif: &NikonExifSummary,
+        enabled: bool,
+        selection: &LutSelection,
+    ) -> ResolvedCube {
+        self.sync_generation();
+        if !enabled {
+            return ResolvedCube {
+                lut: None,
+                display_name: None,
+                error: None,
+                seen_gen: self.seen_gen,
+            };
+        }
+
+        let make = exif.camera_make.as_deref().unwrap_or("");
+        let model = exif.camera_model.as_deref().unwrap_or("");
+
+        match selection {
+            LutSelection::GlobalSrgb(path) => self.resolve_path(path),
+            LutSelection::CameraRaw { model_key, path } => {
+                let photo_key = cube_lut::normalized_camera_model_key(make, model);
+                if photo_key.as_deref() == Some(model_key.as_str()) {
+                    self.resolve_path(path)
+                } else {
+                    ResolvedCube {
+                        lut: None,
+                        display_name: None,
+                        error: None,
+                        seen_gen: self.seen_gen,
+                    }
+                }
+            }
+            LutSelection::Auto => {
+                if model.trim().is_empty() {
+                    return ResolvedCube {
+                        lut: None,
+                        display_name: None,
+                        error: None,
+                        seen_gen: self.seen_gen,
+                    };
+                }
+                let (look_name, look_base) = exif_look_names(exif);
+                let key = AutoCubeKey {
+                    make: make.to_string(),
+                    model: model.to_string(),
+                    look_name: look_name.map(ToString::to_string),
+                    look_base: look_base.map(ToString::to_string),
+                };
+                let found_path = if let Some(cached) = self.auto_cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let p = cube_lut::find_auto_camera_lut(make, model, look_name, look_base);
+                    self.auto_cache.insert(key, p.clone());
+                    p
+                };
+                match found_path {
+                    Some(path) => self.resolve_path(&path),
+                    None => ResolvedCube {
+                        lut: None,
+                        display_name: None,
+                        error: None,
+                        seen_gen: self.seen_gen,
+                    },
+                }
+            }
+        }
     }
 }
 
@@ -12255,7 +12997,7 @@ fn cube_display_name(cube: Option<&CubeLut>) -> Option<String> {
         if !trimmed.is_empty() {
             trimmed.to_string()
         } else {
-            "NX Studio".to_string()
+            "3D LUT".to_string()
         }
     })
 }
@@ -12684,8 +13426,11 @@ fn gpu_upload_loop(
                                 if latest_job_id.load(Ordering::Relaxed) != meta.job_id {
                                     continue;
                                 }
-                                let active_cube = cube_cache.resolve_for_exif(&decoded.exif);
-                                let cube_lut_name = cube_display_name(active_cube.as_deref());
+                                let resolved_cube = cube_cache.resolve_for_exif_if_enabled(
+                                    &decoded.exif,
+                                    meta.raw_use_cube_lut,
+                                    &meta.lut_selection,
+                                );
                                 let manual_dcp =
                                     selected_dcp_for_exif(&decoded.exif, &meta.dcp_choices);
                                 let resolved_dcp = dcp_cache
@@ -12715,8 +13460,12 @@ fn gpu_upload_loop(
                                         path: outcome.path,
                                         exif: decoded.exif.clone(),
                                         upload_ms: up.upload_ms,
-                                        cube_lut: active_cube,
-                                        cube_lut_name,
+                                        cube_lut: resolved_cube.lut,
+                                        cube_lut_name: resolved_cube.display_name,
+                                        cube_error: resolved_cube.error,
+                                        cube_enabled: meta.raw_use_cube_lut,
+                                        cube_selection: meta.lut_selection,
+                                        cube_gen: resolved_cube.seen_gen,
                                         dcp_profile: resolved_dcp.profile,
                                         dcp_profile_name: resolved_dcp.file_stem,
                                         dcp_override: resolved_dcp.dcp_override,
@@ -12830,8 +13579,11 @@ fn gpu_upload_loop(
                                 if dedup_cpu_on_gpu_upload {
                                     decode_pool.remove_cached_cpu(&outcome.path);
                                 }
-                                let active_cube = cube_cache.resolve_for_exif(&decoded.exif);
-                                let cube_lut_name = cube_display_name(active_cube.as_deref());
+                                let resolved_cube = cube_cache.resolve_for_exif_if_enabled(
+                                    &decoded.exif,
+                                    meta.raw_use_cube_lut,
+                                    &meta.lut_selection,
+                                );
                                 let manual_dcp =
                                     selected_dcp_for_exif(&decoded.exif, &meta.dcp_choices);
                                 let resolved_dcp = dcp_cache
@@ -12861,8 +13613,12 @@ fn gpu_upload_loop(
                                         path: outcome.path,
                                         exif: decoded.exif.clone(),
                                         upload_ms: up.upload_ms,
-                                        cube_lut: active_cube,
-                                        cube_lut_name,
+                                        cube_lut: resolved_cube.lut,
+                                        cube_lut_name: resolved_cube.display_name,
+                                        cube_error: resolved_cube.error,
+                                        cube_enabled: meta.raw_use_cube_lut,
+                                        cube_selection: meta.lut_selection,
+                                        cube_gen: resolved_cube.seen_gen,
                                         dcp_profile: resolved_dcp.profile,
                                         dcp_profile_name: resolved_dcp.file_stem,
                                         dcp_override: resolved_dcp.dcp_override,
@@ -14452,25 +15208,68 @@ mod tests {
     }
 
     #[test]
-    fn effective_color_mode_for_override_covers_all_8_combinations() {
-        // When both raw_use_dcp and manual override are active, DCP must win over Cube LUT.
-        let cases = [
-            (false, false, false, DevelopColorMode::Linear),
-            (false, false, true, DevelopColorMode::Linear),
-            (false, true, false, DevelopColorMode::Dcp),
-            (false, true, true, DevelopColorMode::Dcp),
-            (true, false, false, DevelopColorMode::CubeLut),
-            (true, false, true, DevelopColorMode::CubeLut),
-            (true, true, false, DevelopColorMode::Auto),
-            (true, true, true, DevelopColorMode::Dcp),
-        ];
-        for (cube, dcp, manual, expected) in cases {
-            assert_eq!(
-                effective_color_mode_for_override(cube, dcp, manual),
-                expected,
-                "cube={cube}, dcp={dcp}, manual={manual}"
-            );
-        }
+    fn effective_color_mode_covers_all_combinations() {
+        assert_eq!(effective_color_mode(false, false), DevelopColorMode::Linear);
+        assert_eq!(effective_color_mode(false, true), DevelopColorMode::Dcp);
+        assert_eq!(effective_color_mode(true, false), DevelopColorMode::CubeLut);
+        assert_eq!(effective_color_mode(true, true), DevelopColorMode::Auto);
+    }
+
+    #[test]
+    fn resolve_active_pipeline_covers_all_five_modes_and_fallbacks() {
+        assert_eq!(
+            resolve_active_pipeline(false, false, false, None),
+            ActivePipelineKind::Linear
+        );
+        assert_eq!(
+            resolve_active_pipeline(true, false, false, None),
+            ActivePipelineKind::Linear
+        );
+        assert_eq!(
+            resolve_active_pipeline(true, true, false, None),
+            ActivePipelineKind::Dcp
+        );
+        assert_eq!(
+            resolve_active_pipeline(false, true, true, Some(CubeInputSpace::Srgb)),
+            ActivePipelineKind::LinearPlusSrgbLut
+        );
+        assert_eq!(
+            resolve_active_pipeline(true, false, true, Some(CubeInputSpace::Srgb)),
+            ActivePipelineKind::LinearPlusSrgbLut
+        );
+        assert_eq!(
+            resolve_active_pipeline(true, true, true, Some(CubeInputSpace::Srgb)),
+            ActivePipelineKind::DcpPlusSrgbLut
+        );
+        assert_eq!(
+            resolve_active_pipeline(true, true, true, Some(CubeInputSpace::CameraRaw)),
+            ActivePipelineKind::CameraRawLut
+        );
+        assert_eq!(
+            resolve_active_pipeline(true, true, true, None),
+            ActivePipelineKind::Dcp
+        );
+    }
+
+    #[test]
+    fn apply_dcp_selection_transition_handles_anti_dead_click_and_srgb_stacking() {
+        // Selecting any DCP while Camera-RAW LUT is active disables LUT and enables DCP
+        let (mut dcp, mut lut) = (true, true);
+        assert!(apply_dcp_selection_transition(&mut dcp, &mut lut, false, true));
+        assert!(dcp);
+        assert!(!lut);
+
+        // Selecting manual DCP while standard sRGB LUT is active keeps LUT enabled (DCP + LUT stack)
+        let (mut dcp, mut lut) = (false, true);
+        assert!(apply_dcp_selection_transition(&mut dcp, &mut lut, true, false));
+        assert!(dcp);
+        assert!(lut);
+
+        // Selecting Auto DCP when DCP is already on and sRGB LUT is active leaves both enabled
+        let (mut dcp, mut lut) = (true, true);
+        assert!(!apply_dcp_selection_transition(&mut dcp, &mut lut, false, false));
+        assert!(dcp);
+        assert!(lut);
     }
 
     #[test]

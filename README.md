@@ -83,7 +83,7 @@
 - **花 2 秒驗證可救性**：右側 `Tone` 面板直接對真實 14-bit RAW 即時調整色溫（`2000K`–`50000K`）、曝光、對比、高光、陰影、白色、黑色。隨手拉一下就看得出暗部細節還在不在、顏色拉回後好不好看，馬上決定留或刪。
 - **高光過曝／暗部死黑警示（`[C]`）**：按 `C` 直接標出救不回來的死白（紅）與死黑（藍）區域，不必憑感覺猜。
 - **隨時對照機身預覽（`[R]`）**：按 `R` 在「真實 RAW 顯影」與「機身內嵌 JPEG」間即時切換。
-- **可選配相機色彩設定檔（`.dcp`，預設關閉）**：`Camera Matching DCP` **預設不會開啟**（不影響選片與檢焦流程）；若想在選片時還原 Lightroom 或其他 RAW 編輯軟體顯示的色彩，可從上方工具列直接匯入並切換原廠／Adobe `.dcp` 設定檔，Nikon 也支援自動套用 NX Studio `.cube` 色調（詳細步驟見下方）。
+- **可選配相機色彩設定檔（`.dcp`）與 3D LUT（`.cube`，皆預設關閉）**：`Camera Matching DCP` 與 `3D LUT` **預設皆關閉**（不影響選片與檢焦流程）；若想在選片時還原 Lightroom 色彩或套用個人調色風格，可從上方工具列直接匯入並切換原廠／Adobe `.dcp` 設定檔與標準 `.cube` 3D LUT（兩者可自由疊加，所有相機廠牌皆適用；亦支援機身校準 RAW `.cube` LUT，詳細步驟見下方）。
 
 > **與 Lightroom 的銜接方式**：右側 `Tone` 試調僅用於選片即時判斷與 `Export JPG`，**不會修改原始 RAW，也不會寫入 Lightroom `.xmp` 星等或調色參數**，讓你把乾淨的原檔交給 Lightroom 精修。
 
@@ -124,7 +124,7 @@
 
 ![頂部工具列切換相機 DCP 色彩設定檔](docs/images/dcp-profile-picker.png)
 
-3. **看圖時隨時切換色彩**：匯入完成後，上方工具列會變成 **`Profile: Auto`** 下拉選單，預設依每張照片的機身自動對應，你也可以針對不同機身即時切換 Adobe Standard、Camera Standard、Vivid、Neutral 等風格，邊看圖邊對照最準。
+3. **看圖時隨時切換色彩與 3D LUT**：匯入完成後，上方工具列會變成 **`Profile: Auto`** 下拉選單，預設依每張照片的機身自動對應；旁邊的 **`LUT: Off`** 下拉選單則可從 App 內直接匯入（`Import .cube LUT...`）並切換任意標準 sRGB `.cube` 創意 LUT（與 DCP 或線性矩陣自動疊加，並同步套用於 `Export JPG`），或依機身自動對應機身校準 RAW LUT。
 
 ---
 
@@ -213,18 +213,19 @@
   ```
 預設設定檔庫位置與環境變數 `RAWPICKER_PROFILES` 說明請參閱 [`docs/dcp-library.md`](docs/dcp-library.md)。
 
-### 製作 Nikon NX Studio `.cube` 3D LUT
-使用 `clut_tool` 可將任意 Nikon NX Studio Picture Control（含自訂 Creative Picture Control）擷取為 `.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937` 個色塊、`shaper_gamma=2.2`）：
+### 匯入與製作 `.cube` 3D LUT（全廠牌標準 sRGB LUT 與機身校準 RAW LUT）
+- **標準 sRGB 創意 `.cube` LUT（適用所有相機廠牌，預設關閉）**：點選上方工具列 **`LUT: Off` → `Import .cube LUT...`** 即可匯入任意標準 3D `.cube` 檔（存於設定檔庫 `luts/` 資料夾，也可直接用 `Open LUT Folder...` 放入後按 `Rescan LUTs`）。套用時會以兩段式管線（`DCP 或線性矩陣 → sRGB 3D LUT`）與相機色彩設定檔自由疊加，並即時同步於檢視與 `Export JPG`。
+- **機身校準 RAW `.cube` LUT（如 Nikon NX Studio Picture Control）**：使用 `clut_tool` 可將任意 Nikon NX Studio Picture Control（含自訂 Creative Picture Control）擷取為機身專屬 RAW `.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937` 個色塊、`shaper_gamma=2.2`、`wb_applied_cam_rgb`）：
 1. 從範本 NEF 產生 HALD CLUT `.NEF`：
    ```bash
    cargo run --release --bin clut_tool -- generate --template <template.NEF> --out <hald.NEF>
    ```
 2. 於 Nikon NX Studio 開啟 `<hald.NEF>`，套用目標 Picture Control 並匯出為未壓縮 8-bit 或 16-bit RGB `.tif`。
-3. 擷取 `.cube` 檔：
+3. 擷取 `.cube` 檔（建議加上 `--camera-model` 標記機身型號）：
    ```bash
-   cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>]
+   cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. 將 `<PictureControlName>.cube` 放入設定檔目錄（`profiles/` 或 `RAWPICKER_PROFILES`），`rawpicker` 會自動不分大小寫對應每張 NEF 的 `PictureControlName` / `PictureControlBase`。
+4. 透過 **`LUT` → `Import .cube LUT...`** 匯入（自動歸檔至 `<profiles>/<Vendor>/<Model>/<name>.cube`），在 `LUT: Auto` 模式下僅會嚴格套用於對應機身型號。
 
 </details>
 

@@ -44,6 +44,8 @@ pub struct UserPrefs {
     pub include_paired_jpg: bool,
     #[serde(default)]
     pub raw_use_dcp: bool,
+    #[serde(default)]
+    pub raw_use_cube_lut: bool,
 }
 
 impl Default for UserPrefs {
@@ -54,6 +56,7 @@ impl Default for UserPrefs {
             include_sidecars: true,
             include_paired_jpg: false,
             raw_use_dcp: false,
+            raw_use_cube_lut: false,
         }
     }
 }
@@ -146,6 +149,7 @@ mod tests {
         assert!(prefs.include_sidecars);
         assert!(!prefs.include_paired_jpg);
         assert!(!prefs.raw_use_dcp);
+        assert!(!prefs.raw_use_cube_lut);
     }
 
     #[test]
@@ -158,6 +162,7 @@ mod tests {
             include_sidecars: false,
             include_paired_jpg: true,
             raw_use_dcp: true,
+            raw_use_cube_lut: true,
         };
         save_prefs_to_path(&path, &expected).unwrap();
         let loaded = load_prefs_from_path(&path);
@@ -189,14 +194,17 @@ mod tests {
         assert!(loaded.include_sidecars);
         assert!(!loaded.include_paired_jpg);
         assert!(!loaded.raw_use_dcp);
+        assert!(!loaded.raw_use_cube_lut);
 
         let with_dcp = UserPrefs {
             raw_use_dcp: true,
+            raw_use_cube_lut: true,
             ..loaded
         };
         save_prefs_to_path(&partial, &with_dcp).unwrap();
         let reloaded = load_prefs_from_path(&partial);
         assert!(reloaded.raw_use_dcp);
+        assert!(reloaded.raw_use_cube_lut);
         let _ = fs::remove_dir_all(&dir); // Best-effort test dir cleanup.
     }
 
@@ -222,6 +230,7 @@ mod tests {
                     include_sidecars: i % 3 != 0,
                     include_paired_jpg: i % 2 == 1,
                     raw_use_dcp: i % 2 == 0,
+                    raw_use_cube_lut: i % 2 == 1,
                 };
                 save_prefs_to_path(&p, &prefs)
             }));

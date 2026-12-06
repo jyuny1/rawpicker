@@ -72,6 +72,9 @@ pub(crate) struct ExportGradeUniform {
     pub s2d1: [f32; 4],
     pub s2d2: [f32; 4],
 
+    pub cube_domain_min: [f32; 4],
+    pub cube_domain_inv_span: [f32; 4],
+
     pub use_cube_lut: u32,
     pub cube_size: u32,
     pub dst_is_srgb: u32,
@@ -98,7 +101,7 @@ pub(crate) struct ExportGradeUniform {
     pub _pad2: f32,
 }
 
-const _: () = assert!(size_of::<ExportGradeUniform>() == 304);
+const _: () = assert!(size_of::<ExportGradeUniform>() == 336);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1346,6 +1349,8 @@ impl GpuExportEngine {
                 s2d0: color.s2d0,
                 s2d1: color.s2d1,
                 s2d2: color.s2d2,
+                cube_domain_min: color.cube_domain_min,
+                cube_domain_inv_span: color.cube_domain_inv_span,
                 use_cube_lut: color.use_cube_lut,
                 cube_size: color.cube_size,
                 dst_is_srgb: color.dst_is_srgb,
@@ -1514,7 +1519,7 @@ mod tests {
 
     #[test]
     fn export_uniform_sizes_are_16_byte_aligned() {
-        assert_eq!(size_of::<ExportGradeUniform>(), 304);
+        assert_eq!(size_of::<ExportGradeUniform>(), 336);
         assert_eq!(size_of::<ExportGradeUniform>() % 16, 0);
         assert_eq!(size_of::<ExportUsmUniform>(), 32);
         assert_eq!(size_of::<ExportUsmUniform>() % 16, 0);
@@ -1698,6 +1703,47 @@ mod tests {
         assert!(
             (usm_r as i32 - usm_l as i32) > (plain_r as i32 - plain_l as i32),
             "expected USM to increase step contrast: plain=({plain_l},{plain_r}), usm=({usm_l},{usm_r})"
+        );
+
+        // 3) Stage 2 standard sRGB 3D LUT (swap R and B channels) applied over Stage 1 Linear Matrix
+        let swap_rb_cube = crate::cube_lut::parse_cube(
+            "TITLE \"SwapRB\"\nLUT_3D_SIZE 2\n\
+             0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n",
+        )
+        .unwrap();
+        let mut red_raw = vec![1000u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if x % 2 == 0 && y % 2 == 0 {
+                    // R channel high, G/B near black
+                    red_raw[y * w + x] = 10000;
+                }
+            }
+        }
+        let out_srgb_lut = gpu
+            .export_photo(&GpuExportRequest {
+                raw_pixels: &red_raw,
+                width: w,
+                height: h,
+                orientation: 1,
+                dev_params,
+                bl_thresholds: [0; 4],
+                exposure_ev: 0.0,
+                tone: ToneAdjustments::default(),
+                wb_temp_kelvin: None,
+                dst_color_space: ColorSpace::Srgb,
+                color_mode: DevelopColorMode::CubeLut,
+                cube_lut: Some(Arc::new(swap_rb_cube)),
+                dcp_profile: None,
+                long_edge: ResizeLongEdge::Custom(32),
+                sharpen_for_screen: false,
+            })
+            .expect("srgb 3D LUT export");
+        let center_px = &out_srgb_lut.rgba[(12 * 32 + 16) * 4..][..4];
+        assert!(
+            center_px[2] > center_px[0] + 60,
+            "sRGB swap-RB LUT should map red input to blue output: got {:?}",
+            center_px
         );
     }
 }

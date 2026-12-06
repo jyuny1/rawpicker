@@ -35,8 +35,8 @@ pub enum DevelopColorMode {
 impl DevelopColorMode {
     pub fn ui_label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto (NX LUT / DCP)",
-            Self::CubeLut => "NX 3D LUT",
+            Self::Auto => "Auto (LUT / DCP)",
+            Self::CubeLut => "3D LUT",
             Self::Dcp => "DCP",
             Self::Linear => "Linear",
         }
