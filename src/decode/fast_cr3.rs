@@ -381,7 +381,6 @@ struct CrxPlaneMeta {
 #[derive(Debug, Clone)]
 struct CrxTileMeta {
     tile_width: usize,
-    tile_height: usize,
     plane_width: usize,
     plane_height: usize,
     planes: [CrxPlaneMeta; 4],
@@ -638,7 +637,6 @@ fn parse_crx_mdat_header(
 
                 tiles.push(CrxTileMeta {
                     tile_width,
-                    tile_height,
                     plane_width: tile_width >> 1,
                     plane_height: tile_height >> 1,
                     planes: planes_arr,

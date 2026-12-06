@@ -1670,13 +1670,15 @@ mod tests {
             &encoded[s3..],
         ];
 
-        let mut meta = Vec::with_capacity(10);
+        let mut meta = Vec::with_capacity(12);
         meta.push(0x46);
         meta.push(0x00);
         meta.extend_from_slice(&(initial_predictors[0][0] as u16).to_le_bytes());
         meta.extend_from_slice(&(initial_predictors[1][0] as u16).to_le_bytes());
         meta.extend_from_slice(&(initial_predictors[0][1] as u16).to_le_bytes());
         meta.extend_from_slice(&(initial_predictors[1][1] as u16).to_le_bytes());
+        // `rawler` unconditionally reads `csize: u16` at offset 10 even for `v0 == 0x46`.
+        meta.extend_from_slice(&0u16.to_le_bytes());
 
         // 1. Contiguous multi-strip NEF must hit fast_nef and decode bit-exact.
         let nef_bytes = build_synthetic_z7_nef(width, height, bps, height / 4, &chunks, 0, &meta);

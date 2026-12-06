@@ -497,11 +497,6 @@ pub(crate) fn decode_orf_compressed(
     let mut bits: u32 = 0;
     let mut pad_bytes: usize = 0;
 
-    let mut left0: i32 = 0;
-    let mut left1: i32 = 0;
-    let mut nw0: i32 = 0;
-    let mut nw1: i32 = 0;
-
     macro_rules! decode_residual {
         ($ac0:ident, $ac1:ident, $ac2:ident) => {{
             if bits < 32 {
@@ -596,11 +591,9 @@ pub(crate) fn decode_orf_compressed(
         let cur_row = &mut out[row * width..(row + 1) * width];
 
         // col == 0 (`s = 0, 1`): top-left corner, pred = 0
-        let d0 = decode_residual!(ac0_0, ac1_0, ac2_0);
-        left0 = d0;
+        let mut left0 = decode_residual!(ac0_0, ac1_0, ac2_0);
         cur_row[0] = left0 as u16;
-        let d1 = decode_residual!(ac0_1, ac1_1, ac2_1);
-        left1 = d1;
+        let mut left1 = decode_residual!(ac0_1, ac1_1, ac2_1);
         cur_row[1] = left1 as u16;
 
         // col >= 2: top border, pred = left[s]
@@ -635,13 +628,13 @@ pub(crate) fn decode_orf_compressed(
 
         // col == 0 (`s = 0, 1`): start of line, `nw[s] = prev2_row[s]`, `pred = nw[s]`
         let d0 = decode_residual!(ac0_0, ac1_0, ac2_0);
-        nw0 = prev2_row[0] as i32;
-        left0 = nw0.wrapping_add(d0);
+        let mut nw0 = prev2_row[0] as i32;
+        let mut left0 = nw0.wrapping_add(d0);
         cur_row[0] = left0 as u16;
 
         let d1 = decode_residual!(ac0_1, ac1_1, ac2_1);
-        nw1 = prev2_row[1] as i32;
-        left1 = nw1.wrapping_add(d1);
+        let mut nw1 = prev2_row[1] as i32;
+        let mut left1 = nw1.wrapping_add(d1);
         cur_row[1] = left1 as u16;
 
         // col >= 2: full adaptive gradient predictor
