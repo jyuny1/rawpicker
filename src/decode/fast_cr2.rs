@@ -8,7 +8,7 @@
 //!   [`crate::decode::fast_ljpeg`].
 //! - Supporting periodic (every 128 rows) generation cancellation via [`DecodeCancel`].
 //!
-//! Any unsupported CR2 variant (sRAW/mRAW YUV 4:2:2/4:2:0, `linearization`, `double_line`,
+//! Any unsupported CR2 variant (sRAW/mRAW YUV 4:2:2/4:2:0, `linearization`,
 //! old MakerNote-offset TIFs, non-1 predictors) returns `Ok(None)` to fall back seamlessly
 //! to `rawler`.
 
@@ -330,7 +330,6 @@ pub fn try_decode_cr2_lossless(
         || raw_image.width == 0
         || raw_image.height == 0
         || raw_image.camera.find_hint("linearization")
-        || raw_image.camera.find_hint("double_line")
     {
         return Ok(None);
     }
@@ -340,9 +339,16 @@ pub fn try_decode_cr2_lossless(
     let Some(total_pixels) = width.checked_mul(height) else {
         return Ok(None);
     };
-    if ljpeg.header.width.checked_mul(ljpeg.header.components) != Some(width)
-        || ljpeg.header.height != height
-    {
+    let double_line = raw_image.camera.find_hint("double_line");
+    let dims_ok = if double_line {
+        height % 2 == 0
+            && ljpeg.header.width.checked_mul(ljpeg.header.components) == width.checked_mul(2)
+            && ljpeg.header.height == height / 2
+    } else {
+        ljpeg.header.width.checked_mul(ljpeg.header.components) == Some(width)
+            && ljpeg.header.height == height
+    };
+    if !dims_ok {
         return Ok(None);
     }
 
@@ -423,28 +429,21 @@ mod tests {
 
     #[test]
     fn fused_cr2_sliced_and_linear_match_rawler_bit_exact() {
-        // Test both ncomp = 2 and ncomp = 4, unsliced and 3-slice vertical slicing
-        // (including slices whose widths are not multiples of 4 and streams with 0xFF 0x00 stuffing).
-        let cases: &[(usize, usize, usize, &[usize])] = &[
-            (2, 64, 32, &[]),
-            (4, 64, 32, &[]),
-            (2, 94, 48, &[30, 30, 34]),
-            (4, 96, 48, &[30, 30, 36]),
-            (4, 70, 36, &[22, 22, 26]),
-            (2, 51, 24, &[15, 15, 21]),
+        // Test ncomp = 2 and ncomp = 4, unsliced, 3-slice, and `double_line` 2-slice (5D4 layout:
+        // sof_w * ncomp == img_w * 2, sof_h == img_h / 2) with 0xFF 0x00 stuffing.
+        let cases: &[(usize, usize, usize, usize, usize, &[usize])] = &[
+            (2, 32, 32, 64, 32, &[]),
+            (4, 16, 32, 64, 32, &[]),
+            (2, 47, 48, 94, 48, &[30, 30, 34]),
+            (4, 24, 48, 96, 48, &[30, 30, 36]),
+            (4, 32, 16, 64, 32, &[32, 32]), // double_line (e.g. Canon 5D Mark IV)
+            (4, 35, 18, 70, 36, &[22, 22, 26]), // double_line 3-slice
+            (2, 51, 12, 51, 24, &[15, 15, 21]), // double_line odd width
         ];
 
-        for &(ncomp, img_w, img_h, slices) in cases {
+        for &(ncomp, sof_w, sof_h, img_w, img_h, slices) in cases {
             let total = img_w * img_h;
-            // Choose LJPEG (sof_w, sof_h) with sof_w * ncomp * sof_h == total.
-            // When img_w is not divisible by ncomp (e.g. 51 with ncomp=2, img_h=24),
-            // reshape into (sof_w = 51, sof_h = 12) just like real CR2 files can!
-            let (sof_w, sof_h) = if img_w % ncomp == 0 {
-                (img_w / ncomp, img_h)
-            } else {
-                assert_eq!(img_h % ncomp, 0);
-                (img_w, img_h / ncomp)
-            };
+            assert_eq!(sof_w * ncomp * sof_h, total);
 
             let mut ljpeg_samples = vec![0u16; total];
             let mut acc = 8192u16;
