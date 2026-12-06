@@ -83,7 +83,7 @@ Straight-out-of-camera underwater RAWs often look cyan, dark, or hot on white sa
 - **2-Second Recoverability Check**: The `Tone` panel adjusts `Temp` (`2000K`–`50000K`), `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, and `Blacks` live on the full RAW data. Nudge a slider for two seconds to verify shadow detail and color recovery, then hit `P` or `X` with confidence.
 - **Highlight & Shadow Clipping Alert (`[C]`)**: Press `C` to flag blown highlights (red) and crushed blacks (blue) so you never have to guess.
 - **Instant Camera JPEG Comparison (`[R]`)**: Press `R` anytime to flip between live RAW rendering and the camera's embedded JPEG.
-- **In-App Camera-Matched Color (`.dcp`)**: Import and switch Adobe Camera Raw / DNG Converter `.dcp` camera profiles directly from the top bar (plus automatic Nikon NX Studio `.cube` matching), so your culling preview stays close to your Lightroom starting point (see below).
+- **Optional Camera-Matched Color (`.dcp`, Off by Default)**: `Camera Matching DCP` is **disabled by default**—culling and focus checking work smoothly without it. If you want colors to match what Lightroom or other RAW editors show, import your camera's official or Adobe `.dcp` profiles right from the top bar (plus automatic Nikon NX Studio `.cube` matching; see below).
 
 > **How it hands off to Lightroom**: `Tone` adjustments are live previews for culling (and optional for `Export JPG`). `rawpicker` **never modifies original RAWs and does not write Lightroom `.xmp` ratings or Develop settings**—your files enter Lightroom completely clean.
 
@@ -107,9 +107,12 @@ Straight-out-of-camera underwater RAWs often look cyan, dark, or hot on white sa
 
 ## Built-In Dive-Trip Tools
 
-### Match Lightroom Color While Culling: Import & Switch `.dcp` Profiles In-App
+### Match Lightroom & RAW Editor Color: Import & Switch `.dcp` Profiles In-App (Off by Default)
 
-Many photographers skip external cullers because colors don't match Lightroom. With `rawpicker`, you can bring in your camera profiles right inside the app—no command line required:
+> **Why is DCP off by default?**  
+> `rawpicker` keeps **`Camera Matching DCP` disabled by default** (and does not bundle third-party `.dcp` files), because the author considers camera-profile matching unnecessary for fast culling—you can browse, check focus, and evaluate exposure and white balance right out of the box. However, if you want to reproduce the colors shown in Lightroom or other RAW editors, simply import your camera manufacturer's or Adobe's `.dcp` profiles below (in-app import enables `Camera Matching DCP` automatically, and you can toggle it anytime from the top-right `···` menu).
+
+No command line required—import and switch profiles directly inside the app:
 
 ![Color Profiles (DCP) Manager](docs/images/dcp-import-modal.png)
 
