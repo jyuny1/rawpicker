@@ -2508,4 +2508,17 @@ mod tests {
         tiny_wg.max_compute_workgroup_storage_size = 4096;
         assert!(validate_device_limits(&tiny_wg).is_err());
     }
+
+    #[test]
+    fn shaders_wgsl_parses_and_validates_with_naga() {
+        let module = wgpu::naga::front::wgsl::parse_str(SHADER_SOURCE)
+            .expect("shaders.wgsl failed WGSL parsing");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        validator
+            .validate(&module)
+            .expect("shaders.wgsl failed naga validation");
+    }
 }

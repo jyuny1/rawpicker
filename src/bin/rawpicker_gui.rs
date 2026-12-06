@@ -7275,7 +7275,8 @@ impl RawPickerApp {
         let jpeg_dims = photo
             .jpeg_preview
             .as_ref()
-            .map(|jp| [jp.pyramid.all_sizes[0][0].max(1), jp.pyramid.all_sizes[0][1].max(1)])
+            .and_then(|jp| jp.pyramid.sizes.first().copied())
+            .map(|sz| [sz[0].max(1), sz[1].max(1)])
             .unwrap_or([photo_ow, photo_oh]);
         let jpeg_zoom_phys = eff_zoom_phys * (photo_ow as f32 / jpeg_dims[0] as f32);
         let desired_level =
