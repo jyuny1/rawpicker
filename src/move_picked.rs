@@ -101,7 +101,10 @@ pub fn scan_companions(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
         {
-            stem_targets.entry(stem_lower).or_default().push(raw.clone());
+            stem_targets
+                .entry(stem_lower)
+                .or_default()
+                .push(raw.clone());
         }
     }
 
@@ -331,14 +334,11 @@ pub fn aligned_companion_filename(
 }
 
 fn is_transient_lock_error(err: &io::Error) -> bool {
-    if err.kind() == ErrorKind::PermissionDenied {
-        return true;
-    }
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
-        return true;
-    }
-    false
+    let win_lock = matches!(err.raw_os_error(), Some(5 | 32 | 33));
+    #[cfg(not(windows))]
+    let win_lock = false;
+    err.kind() == ErrorKind::PermissionDenied || win_lock
 }
 
 fn is_cross_device_error(err: &io::Error) -> bool {
@@ -365,36 +365,36 @@ fn make_unique_temp_path(target: &Path) -> PathBuf {
 }
 
 fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
-    for attempt in 0..=RETRY_DELAYS_MS.len() {
+    for &delay_ms in &RETRY_DELAYS_MS {
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                if attempt < RETRY_DELAYS_MS.len() && is_transient_lock_error(&e) {
-                    thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
-                    continue;
-                }
-                return Err(e);
+            Err(e) if is_transient_lock_error(&e) => {
+                thread::sleep(Duration::from_millis(delay_ms));
             }
+            Err(e) => return Err(e),
         }
     }
-    Err(io::Error::other("unreachable rename retry exit"))
+    fs::rename(src, dst)
 }
 
 fn remove_file_with_retry(path: &Path) -> Result<(), String> {
-    for attempt in 0..=RETRY_DELAYS_MS.len() {
+    for &delay_ms in &RETRY_DELAYS_MS {
         match fs::remove_file(path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_lock_error(&e) => {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
             Err(e) => {
-                if attempt < RETRY_DELAYS_MS.len() && is_transient_lock_error(&e) {
-                    thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
-                    continue;
-                }
                 return Err(format!("Failed to remove '{}': {e}", path.display()));
             }
         }
     }
-    Ok(())
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed to remove '{}': {e}", path.display())),
+    }
 }
 
 /// Copies `src` to `dst` via a unique sibling `.rawpicker.tmp` file, checking byte count and
@@ -515,6 +515,7 @@ pub enum UndoEntry {
         src: PathBuf,
         dst: PathBuf,
         is_raw: bool,
+        was_bl_fixed: bool,
     },
     BlFixedExport {
         exported_dst: PathBuf,
@@ -675,6 +676,10 @@ fn transfer_normal_item(
         return;
     }
 
+    if item.already_bl_fixed {
+        summary.dest_bl_fixed_basenames.push(file_name_string(&dst));
+    }
+
     match config.mode {
         MoveMode::Move => {
             summary.moved_raw_count += 1;
@@ -684,6 +689,7 @@ fn transfer_normal_item(
                 src: item.path.clone(),
                 dst,
                 is_raw: true,
+                was_bl_fixed: item.already_bl_fixed,
             });
         }
         MoveMode::Copy => {
@@ -721,6 +727,7 @@ fn transfer_normal_item(
                         src: comp_src.clone(),
                         dst: comp_dst,
                         is_raw: false,
+                        was_bl_fixed: false,
                     });
                 }
             }
@@ -810,18 +817,18 @@ pub fn execute_move_picked(
                     .filter(|s| !s.is_empty())
                     .unwrap_or("photo");
                 let bl_target_name = format!("{stem}_BLFixed.NEF");
-                let final_dst = match resolve_dest_path(&dest_dir, &bl_target_name, config.collision)
-                {
-                    Ok(Some(p)) => p,
-                    Ok(None) => {
-                        summary.skipped_count += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        summary.errors.push(e);
-                        continue;
-                    }
-                };
+                let final_dst =
+                    match resolve_dest_path(&dest_dir, &bl_target_name, config.collision) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => {
+                            summary.skipped_count += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            summary.errors.push(e);
+                            continue;
+                        }
+                    };
 
                 if let Err(e) = write_verified_nef_atomic(&final_dst, &fixed_bytes) {
                     summary.errors.push(format!("{orig_basename}: {e}"));
@@ -956,33 +963,35 @@ pub fn execute_undo_batch(manifest: &BatchMoveManifest) -> UndoResult {
 
     for entry in &manifest.entries {
         match entry {
-            UndoEntry::MovedFile { src, dst, is_raw } => {
+            UndoEntry::MovedFile {
+                src,
+                dst,
+                is_raw,
+                was_bl_fixed,
+            } => {
                 let dst_exists = match dst.try_exists() {
                     Ok(v) => v,
                     Err(e) => {
-                        result.errors.push(format!(
-                            "Failed to inspect '{}': {e}",
-                            dst.display()
-                        ));
+                        result
+                            .errors
+                            .push(format!("Failed to inspect '{}': {e}", dst.display()));
                         continue;
                     }
                 };
                 if !dst_exists {
                     result.skipped_count += 1;
-                    result.warnings.push(format!(
-                        "Skipped undo for missing file '{}'",
-                        dst.display()
-                    ));
+                    result
+                        .warnings
+                        .push(format!("Skipped undo for missing file '{}'", dst.display()));
                     continue;
                 }
 
                 let src_exists = match src.try_exists() {
                     Ok(v) => v,
                     Err(e) => {
-                        result.errors.push(format!(
-                            "Failed to inspect '{}': {e}",
-                            src.display()
-                        ));
+                        result
+                            .errors
+                            .push(format!("Failed to inspect '{}': {e}", src.display()));
                         continue;
                     }
                 };
@@ -1000,7 +1009,14 @@ pub fn execute_undo_batch(manifest: &BatchMoveManifest) -> UndoResult {
                         if *is_raw {
                             result.restored_raw_count += 1;
                             let name = file_name_string(src);
-                            parent_triage.marks.insert(name, TriageMark::Picked);
+                            parent_triage.marks.insert(name.clone(), TriageMark::Picked);
+                            if *was_bl_fixed {
+                                parent_triage.bl_fixed_files.insert(name);
+                                let dst_name = file_name_string(dst);
+                                if dest_triage.bl_fixed_files.remove(&dst_name) {
+                                    dest_dirty = true;
+                                }
+                            }
                             parent_dirty = true;
                         } else {
                             result.restored_companion_count += 1;
@@ -1138,8 +1154,12 @@ mod tests {
 
     #[test]
     fn already_picked_subfolder_is_case_insensitive() {
-        assert!(is_already_picked_subfolder(Path::new("/shoot/_Picked_RAWs")));
-        assert!(is_already_picked_subfolder(Path::new("/shoot/_picked_raws/")));
+        assert!(is_already_picked_subfolder(Path::new(
+            "/shoot/_Picked_RAWs"
+        )));
+        assert!(is_already_picked_subfolder(Path::new(
+            "/shoot/_picked_raws/"
+        )));
         assert!(!is_already_picked_subfolder(Path::new("/shoot/RAWs")));
     }
 
@@ -1175,10 +1195,19 @@ mod tests {
         assert_eq!(move_scan.sidecar_count, 2); // exact_dop + cr3_xmp
         assert_eq!(move_scan.paired_jpg_count, 1); // cr3_jpg
         assert_eq!(move_scan.shared_stem_skipped_count, 2); // shared_xmp + shared_jpg
-        assert_eq!(move_scan.sidecars_by_raw.get(&picked_nef), Some(&vec![exact_dop.clone()]));
-        assert!(move_scan.paired_jpgs_by_raw.get(&picked_nef).is_none());
-        assert_eq!(move_scan.sidecars_by_raw.get(&picked_cr3), Some(&vec![cr3_xmp.clone()]));
-        assert_eq!(move_scan.paired_jpgs_by_raw.get(&picked_cr3), Some(&vec![cr3_jpg.clone()]));
+        assert_eq!(
+            move_scan.sidecars_by_raw.get(&picked_nef),
+            Some(&vec![exact_dop.clone()])
+        );
+        assert!(!move_scan.paired_jpgs_by_raw.contains_key(&picked_nef));
+        assert_eq!(
+            move_scan.sidecars_by_raw.get(&picked_cr3),
+            Some(&vec![cr3_xmp.clone()])
+        );
+        assert_eq!(
+            move_scan.paired_jpgs_by_raw.get(&picked_cr3),
+            Some(&vec![cr3_jpg.clone()])
+        );
 
         let copy_scan = scan_companions(&dir, &picked, MoveMode::Copy).unwrap();
         assert_eq!(copy_scan.shared_stem_skipped_count, 0);
@@ -1379,8 +1408,12 @@ mod tests {
         // Seed post-Move triage state: originals unmarked + marked BL Fixed in parent;
         // exported files marked BL Fixed in destination alongside an unrelated entry.
         let mut parent_triage = crate::triage::FolderTriageState::default();
-        parent_triage.bl_fixed_files.insert("Z8_0001.NEF".to_string());
-        parent_triage.bl_fixed_files.insert("Z9_0002.NEF".to_string());
+        parent_triage
+            .bl_fixed_files
+            .insert("Z8_0001.NEF".to_string());
+        parent_triage
+            .bl_fixed_files
+            .insert("Z9_0002.NEF".to_string());
         save_folder_triage(&dir, &parent_triage).unwrap();
 
         let mut dest_triage = crate::triage::FolderTriageState::default();

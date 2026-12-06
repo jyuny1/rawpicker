@@ -3941,7 +3941,7 @@ impl RawPickerApp {
             if is_nef && !already_bl_fixed {
                 if self.has_bl_issue_path(path) {
                     confirmed_bl += 1;
-                } else if self.analyzed_badges.get(path).is_none()
+                } else if !self.analyzed_badges.contains_key(path)
                     && known_z8_z9 != Some(false)
                 {
                     unchecked_z8_z9 += 1;
