@@ -36,7 +36,7 @@ pub struct NefExportReport {
 
 /// Predefined Nikon Huffman trees (`0..=2` 12-bit, `3..=5` 14-bit).
 /// Within each bit depth: `[lossy, lossy-after-split, lossless]`.
-const NIKON_TREE: [[[u8; 16]; 2]; 6] = [
+pub(crate) const NIKON_TREE: [[[u8; 16]; 2]; 6] = [
     [
         // 0: 12-bit lossy
         [0, 1, 5, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0],
@@ -475,6 +475,7 @@ const TAG_IMAGE_LENGTH: u16 = 0x0101;
 const TAG_BITS_PER_SAMPLE: u16 = 0x0102;
 const TAG_COMPRESSION: u16 = 0x0103;
 const TAG_STRIP_OFFSETS: u16 = 0x0111;
+const TAG_ROWS_PER_STRIP: u16 = 0x0116;
 const TAG_STRIP_BYTE_COUNTS: u16 = 0x0117;
 const TAG_SUB_IFDS: u16 = 0x014A;
 const TAG_EXIF_IFD: u16 = 0x8769;
@@ -964,6 +965,209 @@ fn parse_nef_lossless_info(orig_nef_bytes: &[u8]) -> Result<ParsedNefInfo, Strin
         huff_select,
         initial_predictors,
         split_row,
+    })
+}
+
+/// Read-only metadata extracted from a qualifying Nikon Lossless Compressed (`34713`)
+/// NEF for the fast pure-Rust decoder (`crate::decode::fast_nef`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NefFastDecodeInfo {
+    pub raw_strip_offset: usize,
+    pub raw_strip_length: usize,
+    pub width: usize,
+    pub height: usize,
+    pub bps: u32,
+    pub huff_select: usize,
+    pub initial_predictors: [[i32; 2]; 2],
+}
+
+/// Fast, zero-copy read-only inspection of TIFF / SubIFD / Nikon MakerNote (`NefMeta2`)
+/// headers to determine whether `data` qualifies for the pure-Rust Nikon Lossless NEF
+/// decoder. Returns `None` cleanly on any non-Nikon, non-lossless, encrypted, multi-strip,
+/// JPEG-XS (HE/HE*), or malformed input so callers can fall back seamlessly to `rawler`.
+pub(crate) fn parse_nef_fast_decode_info(data: &[u8]) -> Option<NefFastDecodeInfo> {
+    let (main, ifd0_offset) = TiffView::parse_header(data, 0).ok()?;
+    let ifd0 = main.read_ifd(data, ifd0_offset).ok()?;
+
+    let subifds_entry = main.find_entry(&ifd0, TAG_SUB_IFDS)?;
+    let subifd_offsets = main.entry_u32_array(data, subifds_entry).ok()?;
+
+    struct FastRawCandidate {
+        area: u64,
+        width: usize,
+        height: usize,
+        bps: u32,
+        compression: u32,
+        raw_strip_offset: usize,
+        raw_strip_length: usize,
+        is_single_strip: bool,
+        rows_per_strip: Option<usize>,
+        is_jpeg_xs: bool,
+    }
+
+    let mut best_raw: Option<FastRawCandidate> = None;
+
+    for offset in subifd_offsets {
+        let Ok(entries) = main.read_ifd(data, offset) else {
+            continue;
+        };
+
+        let compression = main
+            .find_entry(&entries, TAG_COMPRESSION)
+            .and_then(|e| main.entry_scalar(e))
+            .unwrap_or(1);
+
+        if compression != COMPRESSION_NIKON_LOSSLESS && compression != 1 {
+            continue;
+        }
+
+        let width = main
+            .find_entry(&entries, TAG_IMAGE_WIDTH)
+            .and_then(|e| main.entry_scalar(e))
+            .unwrap_or(0) as usize;
+        let height = main
+            .find_entry(&entries, TAG_IMAGE_LENGTH)
+            .and_then(|e| main.entry_scalar(e))
+            .unwrap_or(0) as usize;
+        if width == 0 || height == 0 {
+            continue;
+        }
+
+        let offsets = main
+            .find_entry(&entries, TAG_STRIP_OFFSETS)
+            .map(|e| main.entry_u32_array(data, e))
+            .transpose()
+            .ok()?
+            .unwrap_or_default();
+        let counts = main
+            .find_entry(&entries, TAG_STRIP_BYTE_COUNTS)
+            .map(|e| main.entry_u32_array(data, e))
+            .transpose()
+            .ok()?
+            .unwrap_or_default();
+
+        if offsets.is_empty() || offsets.len() != counts.len() {
+            continue;
+        }
+
+        let strip_offset = offsets.iter().copied().min()? as usize;
+        let mut strip_end = 0usize;
+        for (&o, &c) in offsets.iter().zip(&counts) {
+            let end = (o as usize).checked_add(c as usize)?;
+            if end > strip_end {
+                strip_end = end;
+            }
+        }
+        let strip_length = strip_end.saturating_sub(strip_offset);
+        if strip_length == 0 {
+            continue;
+        }
+
+        let bps = main
+            .find_entry(&entries, TAG_BITS_PER_SAMPLE)
+            .and_then(|e| main.entry_scalar(e))
+            .unwrap_or(0);
+
+        let area = (width as u64).checked_mul(height as u64)?;
+        if best_raw.as_ref().is_some_and(|r| area <= r.area) {
+            continue;
+        }
+
+        let rows_per_strip = main
+            .find_entry(&entries, TAG_ROWS_PER_STRIP)
+            .and_then(|e| main.entry_scalar(e))
+            .map(|v| v as usize);
+
+        let is_jpeg_xs = strip_offset
+            .checked_add(4)
+            .and_then(|end| data.get(strip_offset..end))
+            .is_some_and(|hdr| hdr == JPEG_XS_SOC_CAP);
+
+        best_raw = Some(FastRawCandidate {
+            area,
+            width,
+            height,
+            bps,
+            compression,
+            raw_strip_offset: strip_offset,
+            raw_strip_length: strip_length,
+            is_single_strip: offsets.len() == 1 && counts.len() == 1,
+            rows_per_strip,
+            is_jpeg_xs,
+        });
+    }
+
+    let raw = best_raw?;
+    if raw.compression != COMPRESSION_NIKON_LOSSLESS
+        || raw.is_jpeg_xs
+        || !raw.is_single_strip
+        || (raw.bps != 12 && raw.bps != 14)
+        || raw.width == 0
+        || raw.height == 0
+        || raw.width % 2 != 0
+        || raw.rows_per_strip.is_some_and(|rps| rps != raw.height)
+    {
+        return None;
+    }
+
+    let strip_end = raw.raw_strip_offset.checked_add(raw.raw_strip_length)?;
+    if strip_end > data.len() {
+        return None;
+    }
+
+    let exif_entry = main.find_entry(&ifd0, TAG_EXIF_IFD)?;
+    let exif_offset = main.entry_scalar(exif_entry)?;
+    let exif_ifd = main.read_ifd(data, exif_offset).ok()?;
+
+    let makernote_entry = main.find_entry(&exif_ifd, TAG_MAKERNOTE)?;
+    let (embedded, nikon_ifd) = open_nikon_makernote(&main, data, makernote_entry).ok()?;
+
+    // Match rawler's endianness invariant between outer TIFF and MakerNote TIFF.
+    if main.little_endian != embedded.little_endian {
+        return None;
+    }
+
+    let meta_entry = embedded
+        .find_entry(&nikon_ifd, TAG_NEFMETA2)
+        .or_else(|| embedded.find_entry(&nikon_ifd, TAG_NEFMETA1))?;
+
+    let meta_byte_size = meta_entry.byte_size().ok()?;
+    if meta_byte_size < 10 {
+        return None;
+    }
+    let meta_offset = embedded
+        .abs_from_ifd_offset(embedded.decode_u32(meta_entry.value_bytes))
+        .ok()?;
+    let meta_end = meta_offset.checked_add(meta_byte_size)?;
+    let meta_bytes = data.get(meta_offset..meta_end)?;
+
+    let v0 = meta_bytes[0];
+    let v1 = meta_bytes[1];
+    // Strict lossless-only gate: v0 == 0x46 (70, no linearization curve) and unencrypted
+    // (v0 != 0x49 && v1 != 0x58).
+    if v0 != NEFMETA_VER_LOSSLESS || v1 == NEFMETA_V1_SKIP_2110 {
+        return None;
+    }
+
+    let (huff_select, initial_predictors, split_row) =
+        parse_nikon_meta(meta_bytes, &embedded, raw.bps).ok()?;
+    let expected_huff_select = if raw.bps == 14 {
+        HUFF_TABLE_LOSSLESS_12 + HUFF_TABLE_14BIT_OFFSET
+    } else {
+        HUFF_TABLE_LOSSLESS_12
+    };
+    if split_row != 0 || huff_select != expected_huff_select {
+        return None;
+    }
+
+    Some(NefFastDecodeInfo {
+        raw_strip_offset: raw.raw_strip_offset,
+        raw_strip_length: raw.raw_strip_length,
+        width: raw.width,
+        height: raw.height,
+        bps: raw.bps,
+        huff_select,
+        initial_predictors,
     })
 }
 
