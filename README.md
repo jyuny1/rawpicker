@@ -62,7 +62,7 @@
 
 ---
 
-### 3. 不確定這張救不救得回來？選片當場試拉水下色溫、直接對齊原廠發色
+### 3. 不確定這張救不救得回來？選片當場試拉水下色溫、直接對齊原廠色彩
 
 ![色彩與檢視工具選單](docs/images/pipeline-menu.png)
 
@@ -71,7 +71,7 @@
 - **花 2 秒驗證可救性**：右側 `Tone` 面板直接對真實 14-bit RAW 即時調整色溫（`2000K`–`50000K`）、曝光、對比、高光、陰影、白色、黑色。隨手拉一下就看得出暗部細節還在不在、顏色拉回後好不好看，馬上決定留或刪。
 - **高光過曝／暗部死黑警示（`[C]`）**：按 `C` 直接標出救不回來的死白（紅）與死黑（藍）區域，不必憑感覺猜。
 - **隨時對照機身預覽（`[R]`）**：按 `R` 在「真實 RAW 顯影」與「機身內嵌 JPEG」間即時切換。
-- **直接在 App 裡套用相機色彩設定檔（`.dcp`）**：上方工具列就能匯入並切換 Adobe CameraRaw / DNG Converter 的原廠 `.dcp` 色彩設定檔，Nikon 也支援自動套用 NX Studio `.cube` 色調，讓你選片時看到的發色貼近進 Lightroom 後的基準（詳細步驟見下方）。
+- **直接在 App 裡套用相機色彩設定檔（`.dcp`）**：上方工具列就能匯入並切換 Adobe CameraRaw / DNG Converter 的原廠 `.dcp` 色彩設定檔，Nikon 也支援自動套用 NX Studio `.cube` 色調，讓你選片時看到的色彩貼近進 Lightroom 後的基準（詳細步驟見下方）。
 
 > **與 Lightroom 的銜接方式**：右側 `Tone` 試調僅用於選片即時判斷與 `Export JPG`，**不會修改原始 RAW，也不會寫入 Lightroom `.xmp` 星等或調色參數**，讓你把乾淨的原檔交給 Lightroom 精修。
 
@@ -95,9 +95,9 @@
 
 ## 潛旅額外實用工具
 
-### 讓選片發色跟 Lightroom 一致：在 App 內就能匯入並切換 `.dcp` 色彩設定檔
+### 讓選片色彩跟 Lightroom 一致：在 App 內就能匯入並切換 `.dcp` 色彩設定檔
 
-很多人不敢在 Lightroom 以外選片，最常擔心的就是「顏色看起來跟進 Lightroom 差太多，怕誤判」。在 `rawpicker` 裡完全不用開終端機，照下面兩步就能把熟悉的原廠發色搬進來：
+很多人不敢在 Lightroom 以外選片，最常擔心的就是「顏色看起來跟進 Lightroom 差太多，怕誤判」。在 `rawpicker` 裡完全不用開終端機，照下面兩步就能把熟悉的原廠色彩搬進來：
 
 ![Color Profiles (DCP) 管理視窗](docs/images/dcp-import-modal.png)
 
@@ -109,7 +109,7 @@
 
 ![頂部工具列切換相機 DCP 色彩設定檔](docs/images/dcp-profile-picker.png)
 
-3. **看圖時隨時切換發色**：匯入完成後，上方工具列會變成 **`Profile: Auto`** 下拉選單，預設依每張照片的機身自動對應，你也可以針對不同機身即時切換 Adobe Standard、Camera Standard、Vivid、Neutral 等風格，邊看圖邊對照最準。
+3. **看圖時隨時切換色彩**：匯入完成後，上方工具列會變成 **`Profile: Auto`** 下拉選單，預設依每張照片的機身自動對應，你也可以針對不同機身即時切換 Adobe Standard、Camera Standard、Vivid、Neutral 等風格，邊看圖邊對照最準。
 
 ---
 
@@ -188,7 +188,7 @@
 ## 進階設定與開發者專區
 
 <details>
-<summary>設定原廠發色：匯入 Adobe `.dcp` 與製作 Nikon NX Studio `.cube` 3D LUT</summary>
+<summary>設定原廠色彩：匯入 Adobe `.dcp` 與製作 Nikon NX Studio `.cube` 3D LUT</summary>
 
 ### 匯入 Adobe `.dcp` 相機色彩設定檔
 - **在 App 內直接匯入（推薦）**：點選頂部 `Profile: Import...` 或 `··· → Manage DCP Profiles...`，會自動偵測本機 Adobe CameraRaw / Adobe DNG Converter 的設定檔資料夾，也支援手動選擇自訂 `.dcp` 檔案或資料夾，匯入後即時生效免重開。
