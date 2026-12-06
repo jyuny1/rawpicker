@@ -645,12 +645,10 @@ struct FocusScratch {
     cells_staging_buf: wgpu::Buffer,
     bg_dilate_clip: wgpu::BindGroup,
     bg_gate_conv_x: wgpu::BindGroup,
-    bg_gate_conv_y: wgpu::BindGroup,
-    bg_gate_edge: wgpu::BindGroup,
+    bg_gate_conv_y_edge: wgpu::BindGroup,
     bg_dilate_edge: wgpu::BindGroup,
-    bg_grad_conv_x: wgpu::BindGroup,
-    bg_b1_conv_y: wgpu::BindGroup,
-    bg_b2_conv_y: wgpu::BindGroup,
+    bg_b12_conv_x: wgpu::BindGroup,
+    bg_b12_conv_y: wgpu::BindGroup,
     bg_cell_reduce: wgpu::BindGroup,
 }
 
@@ -681,12 +679,10 @@ pub struct FocusGpuEngine {
     bgl_preprocess_bl: wgpu::BindGroupLayout,
     bgl_dilate_clip: wgpu::BindGroupLayout,
     bgl_gate_conv_x: wgpu::BindGroupLayout,
-    bgl_gate_conv_y: wgpu::BindGroupLayout,
-    bgl_gate_edge: wgpu::BindGroupLayout,
+    bgl_gate_conv_y_edge: wgpu::BindGroupLayout,
     bgl_dilate_edge: wgpu::BindGroupLayout,
-    bgl_grad_conv_x: wgpu::BindGroupLayout,
-    bgl_b1_conv_y: wgpu::BindGroupLayout,
-    bgl_b2_conv_y: wgpu::BindGroupLayout,
+    bgl_b12_conv_x: wgpu::BindGroupLayout,
+    bgl_b12_conv_y: wgpu::BindGroupLayout,
     bgl_cell_reduce: wgpu::BindGroupLayout,
     bgl_develop_raw: wgpu::BindGroupLayout,
 
@@ -695,14 +691,11 @@ pub struct FocusGpuEngine {
     pipe_dilate_clip_x: wgpu::ComputePipeline,
     pipe_dilate_clip_y: wgpu::ComputePipeline,
     pipe_gate_conv_x: wgpu::ComputePipeline,
-    pipe_gate_conv_y: wgpu::ComputePipeline,
-    pipe_gate_edge: wgpu::ComputePipeline,
+    pipe_gate_conv_y_edge: wgpu::ComputePipeline,
     pipe_dilate_edge_x: wgpu::ComputePipeline,
     pipe_dilate_edge_y: wgpu::ComputePipeline,
-    pipe_b1_conv_x: wgpu::ComputePipeline,
-    pipe_b1_conv_y: wgpu::ComputePipeline,
-    pipe_b2_conv_x: wgpu::ComputePipeline,
-    pipe_b2_conv_y: wgpu::ComputePipeline,
+    pipe_b12_conv_x: wgpu::ComputePipeline,
+    pipe_b12_conv_y: wgpu::ComputePipeline,
     pipe_cell_reduce: wgpu::ComputePipeline,
     pipe_develop_raw: wgpu::ComputePipeline,
 
@@ -752,13 +745,16 @@ impl FocusGpuEngine {
             let limits = adapter.limits();
             let max_buf = limits.max_buffer_size;
             let max_bind = limits.max_storage_buffer_binding_size as u64;
-            if max_buf >= MIN_REQUIRED_BUFFER_BYTES && max_bind >= MIN_REQUIRED_BUFFER_BYTES {
+            if max_buf >= MIN_REQUIRED_BUFFER_BYTES
+                && max_bind >= MIN_REQUIRED_BUFFER_BYTES
+                && limits.max_storage_buffers_per_shader_stage >= 7
+            {
                 chosen = Some((adapter, info, limits));
                 break;
             }
             limit_errors.push(format!(
-                "{} ({:?}): max_buffer_size={}, max_storage_buffer_binding_size={}",
-                info.name, info.backend, max_buf, max_bind
+                "{} ({:?}): max_buffer_size={}, max_storage_buffer_binding_size={}, max_storage_buffers={}",
+                info.name, info.backend, max_buf, max_bind, limits.max_storage_buffers_per_shader_stage
             ));
         }
 
@@ -819,6 +815,14 @@ impl FocusGpuEngine {
         adapter_limits: wgpu::Limits,
         is_shared_device: bool,
     ) -> Result<Self, String> {
+        if adapter_limits.max_storage_buffers_per_shader_stage < 7 {
+            return Err(format!(
+                "wgpu device {} ({:?}) supports only {} storage buffers per shader stage (need >= 7)",
+                adapter_info.name,
+                adapter_info.backend,
+                adapter_limits.max_storage_buffers_per_shader_stage
+            ));
+        }
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("focus_v12_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("focus_v12.wgsl").into()),
@@ -891,25 +895,17 @@ impl FocusGpuEngine {
             ],
         );
 
-        let (bgl_gate_conv_y, pipe_gate_conv_y) = create_bgl_and_pipeline(
+        let (bgl_gate_conv_y_edge, pipe_gate_conv_y_edge) = create_bgl_and_pipeline(
             &device,
             &shader,
-            "gate_conv_y",
-            "cs_gate_conv_y",
+            "gate_conv_y_edge",
+            "cs_gate_conv_y_edge",
             &[
                 bgl_entry(0, ty_u),
                 bgl_entry(1, ty_ro),
+                bgl_entry(7, ty_rw),
                 bgl_entry(8, ty_rw),
-                bgl_entry(9, ty_rw),
             ],
-        );
-
-        let (bgl_gate_edge, pipe_gate_edge) = create_bgl_and_pipeline(
-            &device,
-            &shader,
-            "gate_edge",
-            "cs_gate_edge",
-            &[bgl_entry(0, ty_u), bgl_entry(7, ty_rw), bgl_entry(9, ty_rw)],
         );
 
         let (bgl_dilate_edge, pipe_dilate_edge_x) = create_bgl_and_pipeline(
@@ -927,52 +923,36 @@ impl FocusGpuEngine {
             &bgl_dilate_edge,
         );
 
-        let (bgl_grad_conv_x, pipe_b1_conv_x) = create_bgl_and_pipeline(
+        let (bgl_b12_conv_x, pipe_b12_conv_x) = create_bgl_and_pipeline(
             &device,
             &shader,
-            "b1_conv_x",
-            "cs_b1_conv_x",
+            "b12_conv_x",
+            "cs_b12_conv_x",
             &[
                 bgl_entry(0, ty_u),
                 bgl_entry(1, ty_ro),
                 bgl_entry(3, ty_rw),
                 bgl_entry(8, ty_rw),
                 bgl_entry(9, ty_rw),
+                bgl_entry(12, ty_rw),
+                bgl_entry(13, ty_rw),
             ],
         );
-        let pipe_b2_conv_x = create_pipeline_with_bgl(
-            &device,
-            &shader,
-            "b2_conv_x",
-            "cs_b2_conv_x",
-            &bgl_grad_conv_x,
-        );
 
-        let (bgl_b1_conv_y, pipe_b1_conv_y) = create_bgl_and_pipeline(
+        let (bgl_b12_conv_y, pipe_b12_conv_y) = create_bgl_and_pipeline(
             &device,
             &shader,
-            "b1_conv_y",
-            "cs_b1_conv_y",
+            "b12_conv_y",
+            "cs_b12_conv_y",
             &[
                 bgl_entry(0, ty_u),
                 bgl_entry(1, ty_ro),
                 bgl_entry(5, ty_rw),
-                bgl_entry(8, ty_rw),
-                bgl_entry(9, ty_rw),
-            ],
-        );
-
-        let (bgl_b2_conv_y, pipe_b2_conv_y) = create_bgl_and_pipeline(
-            &device,
-            &shader,
-            "b2_conv_y",
-            "cs_b2_conv_y",
-            &[
-                bgl_entry(0, ty_u),
-                bgl_entry(1, ty_ro),
                 bgl_entry(6, ty_rw),
                 bgl_entry(8, ty_rw),
                 bgl_entry(9, ty_rw),
+                bgl_entry(12, ty_rw),
+                bgl_entry(13, ty_rw),
             ],
         );
 
@@ -1098,12 +1078,10 @@ impl FocusGpuEngine {
             bgl_preprocess_bl,
             bgl_dilate_clip,
             bgl_gate_conv_x,
-            bgl_gate_conv_y,
-            bgl_gate_edge,
+            bgl_gate_conv_y_edge,
             bgl_dilate_edge,
-            bgl_grad_conv_x,
-            bgl_b1_conv_y,
-            bgl_b2_conv_y,
+            bgl_b12_conv_x,
+            bgl_b12_conv_y,
             bgl_cell_reduce,
             bgl_develop_raw,
             pipe_preprocess,
@@ -1111,14 +1089,11 @@ impl FocusGpuEngine {
             pipe_dilate_clip_x,
             pipe_dilate_clip_y,
             pipe_gate_conv_x,
-            pipe_gate_conv_y,
-            pipe_gate_edge,
+            pipe_gate_conv_y_edge,
             pipe_dilate_edge_x,
             pipe_dilate_edge_y,
-            pipe_b1_conv_x,
-            pipe_b1_conv_y,
-            pipe_b2_conv_x,
-            pipe_b2_conv_y,
+            pipe_b12_conv_x,
+            pipe_b12_conv_y,
             pipe_cell_reduce,
             pipe_develop_raw,
             raw_slots: Vec::with_capacity(max_raw_slots),
@@ -1303,6 +1278,8 @@ impl FocusGpuEngine {
         let buf_flags = make_hr("focus_flags");
         let buf_tmp1 = make_hr("focus_tmp1");
         let buf_tmp2 = make_hr("focus_tmp2");
+        let buf_tmp3 = make_hr("focus_tmp3");
+        let buf_tmp4 = make_hr("focus_tmp4");
 
         let cells_out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("focus_cells_out"),
@@ -1359,9 +1336,9 @@ impl FocusGpuEngine {
             ],
         });
 
-        let bg_gate_conv_y = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_gate_conv_y"),
-            layout: &self.bgl_gate_conv_y,
+        let bg_gate_conv_y_edge = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_gate_conv_y_edge"),
+            layout: &self.bgl_gate_conv_y_edge,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1372,31 +1349,12 @@ impl FocusGpuEngine {
                     resource: self.kernels_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: buf_tmp1.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: buf_tmp2.as_entire_binding(),
-                },
-            ],
-        });
-
-        let bg_gate_edge = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_gate_edge"),
-            layout: &self.bgl_gate_edge,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
                     binding: 7,
                     resource: buf_flags.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: buf_tmp2.as_entire_binding(),
+                    binding: 8,
+                    resource: buf_tmp1.as_entire_binding(),
                 },
             ],
         });
@@ -1420,9 +1378,9 @@ impl FocusGpuEngine {
             ],
         });
 
-        let bg_grad_conv_x = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_grad_conv_x"),
-            layout: &self.bgl_grad_conv_x,
+        let bg_b12_conv_x = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_b12_conv_x"),
+            layout: &self.bgl_b12_conv_x,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1444,12 +1402,20 @@ impl FocusGpuEngine {
                     binding: 9,
                     resource: buf_tmp2.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: buf_tmp3.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: buf_tmp4.as_entire_binding(),
+                },
             ],
         });
 
-        let bg_b1_conv_y = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_b1_conv_y"),
-            layout: &self.bgl_b1_conv_y,
+        let bg_b12_conv_y = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_b12_conv_y"),
+            layout: &self.bgl_b12_conv_y,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1464,29 +1430,6 @@ impl FocusGpuEngine {
                     resource: buf_b1.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: buf_tmp1.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: buf_tmp2.as_entire_binding(),
-                },
-            ],
-        });
-
-        let bg_b2_conv_y = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_b2_conv_y"),
-            layout: &self.bgl_b2_conv_y,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.kernels_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
                     binding: 6,
                     resource: buf_b2.as_entire_binding(),
                 },
@@ -1497,6 +1440,14 @@ impl FocusGpuEngine {
                 wgpu::BindGroupEntry {
                     binding: 9,
                     resource: buf_tmp2.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: buf_tmp3.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: buf_tmp4.as_entire_binding(),
                 },
             ],
         });
@@ -1549,12 +1500,10 @@ impl FocusGpuEngine {
             cells_staging_buf,
             bg_dilate_clip,
             bg_gate_conv_x,
-            bg_gate_conv_y,
-            bg_gate_edge,
+            bg_gate_conv_y_edge,
             bg_dilate_edge,
-            bg_grad_conv_x,
-            bg_b1_conv_y,
-            bg_b2_conv_y,
+            bg_b12_conv_x,
+            bg_b12_conv_y,
             bg_cell_reduce,
         });
 
@@ -1978,14 +1927,11 @@ impl FocusGpuEngine {
         dispatch_hr(&mut encoder, "pass_dilate_clip_x", &self.pipe_dilate_clip_x, &scratch.bg_dilate_clip);
         dispatch_hr(&mut encoder, "pass_dilate_clip_y", &self.pipe_dilate_clip_y, &scratch.bg_dilate_clip);
         dispatch_hr(&mut encoder, "pass_gate_conv_x", &self.pipe_gate_conv_x, &scratch.bg_gate_conv_x);
-        dispatch_hr(&mut encoder, "pass_gate_conv_y", &self.pipe_gate_conv_y, &scratch.bg_gate_conv_y);
-        dispatch_hr(&mut encoder, "pass_gate_edge", &self.pipe_gate_edge, &scratch.bg_gate_edge);
+        dispatch_hr(&mut encoder, "pass_gate_conv_y_edge", &self.pipe_gate_conv_y_edge, &scratch.bg_gate_conv_y_edge);
         dispatch_hr(&mut encoder, "pass_dilate_edge_x", &self.pipe_dilate_edge_x, &scratch.bg_dilate_edge);
         dispatch_hr(&mut encoder, "pass_dilate_edge_y", &self.pipe_dilate_edge_y, &scratch.bg_dilate_edge);
-        dispatch_hr(&mut encoder, "pass_b1_conv_x", &self.pipe_b1_conv_x, &scratch.bg_grad_conv_x);
-        dispatch_hr(&mut encoder, "pass_b1_conv_y", &self.pipe_b1_conv_y, &scratch.bg_b1_conv_y);
-        dispatch_hr(&mut encoder, "pass_b2_conv_x", &self.pipe_b2_conv_x, &scratch.bg_grad_conv_x);
-        dispatch_hr(&mut encoder, "pass_b2_conv_y", &self.pipe_b2_conv_y, &scratch.bg_b2_conv_y);
+        dispatch_hr(&mut encoder, "pass_b12_conv_x", &self.pipe_b12_conv_x, &scratch.bg_b12_conv_x);
+        dispatch_hr(&mut encoder, "pass_b12_conv_y", &self.pipe_b12_conv_y, &scratch.bg_b12_conv_y);
 
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3438,6 +3384,125 @@ mod tests {
                 1007, 1008, 1007, 65535, // q2: 1007>1006 unchanged, 1006<=1006 -> 1007; q3: 1007->1008, 65535 saturates
             ]
         );
+    }
+
+    #[test]
+    fn focus_v12_wgsl_parses_and_validates_with_naga() {
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("focus_v12.wgsl"))
+            .expect("focus_v12.wgsl failed WGSL parsing");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        );
+        validator
+            .validate(&module)
+            .expect("focus_v12.wgsl failed naga validation");
+    }
+
+    #[test]
+    fn gpu_focus_merged_passes_match_cpu_reference() {
+        let Ok(mut gpu) = FocusGpuEngine::new() else {
+            return;
+        };
+        let mut params = FocusParams::default();
+        params.noise_override = Some((0.5, 25.0));
+        let ref_stats =
+            crate::focus::compute_reference_stats(&params).expect("compute reference stats");
+        let layout = BayerLayout {
+            r: (0, 0),
+            g1: (1, 0),
+            g2: (0, 1),
+            b: (1, 1),
+        };
+        let (w, h) = (512usize, 512usize);
+        let mut raw = vec![0u16; w * h];
+        // Synthetic textured Bayer scene with sharp high-contrast regions + deterministic noise
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        for y in 0..h {
+            for x in 0..w {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let noise = ((rng >> 54) as i32) - 512;
+                let base = if (x / 24 + y / 24) % 2 == 0 {
+                    3000i32
+                } else {
+                    8500i32
+                };
+                raw[y * w + x] = (base + (noise / 8)).clamp(1000, 15000) as u16;
+            }
+        }
+        let black = [1000.0; 4];
+        let white = [16383.0; 4];
+
+        let cpu = crate::focus::analyze_image(
+            &raw,
+            w,
+            h,
+            layout,
+            black,
+            white,
+            None,
+            None,
+            &ref_stats,
+            &params,
+        )
+        .expect("CPU focus analysis");
+        let (gpu_res, _timing) = gpu
+            .analyze_image_u16(
+                &raw, w, h, layout, black, white, None, None, &ref_stats, &params,
+            )
+            .expect("GPU focus analysis");
+
+        assert_eq!(cpu.grid_w, gpu_res.grid_w);
+        assert_eq!(cpu.grid_h, gpu_res.grid_h);
+        assert_eq!(cpu.cells.len(), gpu_res.cells.len());
+        assert!(
+            cpu.cells.iter().any(|c| c.n_r > 0),
+            "expected synthetic scene to produce non-empty valid cells"
+        );
+        let order_g = crate::focus::Order::G.idx();
+        for (idx, (cc, gc)) in cpu.cells.iter().zip(gpu_res.cells.iter()).enumerate() {
+            assert_eq!(
+                cc.n_r, gc.n_r,
+                "cell {idx} n_r mismatch: cpu={}, gpu={}",
+                cc.n_r, gc.n_r
+            );
+            assert_eq!(
+                cc.clip_px, gc.clip_px,
+                "cell {idx} clip_px mismatch: cpu={}, gpu={}",
+                cc.clip_px, gc.clip_px
+            );
+            // CPU CellData.clumps counts 8-connected BFS edge clumps, while GPU stores
+            // per-cell edge_px; every clump touching a cell contributes >= 1 edge pixel.
+            assert_eq!(
+                cc.clumps > 0,
+                gc.clumps > 0,
+                "cell {idx} edge presence mismatch: cpu_clumps={}, gpu_edge_px={}",
+                cc.clumps,
+                gc.clumps
+            );
+            assert!(
+                gc.clumps >= cc.clumps,
+                "cell {idx} expected gpu_edge_px >= cpu_clumps: cpu_clumps={}, gpu_edge_px={}",
+                cc.clumps,
+                gc.clumps
+            );
+            let sg_tol = cc.s_g.abs() * 1e-4 + 1e-2;
+            assert!(
+                (cc.s_g - gc.s_g).abs() <= sg_tol,
+                "cell {idx} s_g mismatch: cpu={}, gpu={}, tol={sg_tol}",
+                cc.s_g,
+                gc.s_g
+            );
+            for b in 0..3 {
+                let c_se = cc.bands[order_g][b].s_e;
+                let g_se = gc.bands[order_g][b].s_e;
+                let tol = c_se.abs() * 1e-4 + 1e-2;
+                assert!(
+                    (c_se - g_se).abs() <= tol,
+                    "cell {idx} band {b} s_e mismatch: cpu={c_se}, gpu={g_se}, tol={tol}"
+                );
+            }
+        }
     }
 }
 

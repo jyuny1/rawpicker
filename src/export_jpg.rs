@@ -133,6 +133,114 @@ pub fn inject_exif_app1_into_jpeg(
     Ok(out)
 }
 
+/// Reset the IFD0 `Orientation` tag (`0x0112`, SHORT, count 1) inside an EXIF APP1
+/// payload (starting with `Exif\0\0`) to `1` (normal / upright) in place.
+///
+/// Returns `true` if the tag was located and updated, or `false` if the payload is
+/// malformed, truncated, or lacks a standard `Orientation` entry. Never panics.
+pub fn normalize_exif_app1_orientation(app1_payload: &mut [u8]) -> bool {
+    if app1_payload.len() < 14 || !app1_payload.starts_with(EXIF_HEADER) {
+        return false;
+    }
+    let tiff = &mut app1_payload[EXIF_HEADER.len()..];
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return false,
+    };
+
+    let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
+        let end = off.checked_add(2)?;
+        let b = buf.get(off..end)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        let end = off.checked_add(4)?;
+        let b = buf.get(off..end)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+
+    if read_u16(tiff, 2) != Some(42) {
+        return false;
+    }
+    let Some(ifd0_off) = read_u32(tiff, 4).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(entry_count) = read_u16(tiff, ifd0_off).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(entries_start) = ifd0_off.checked_add(2) else {
+        return false;
+    };
+
+    for i in 0..entry_count {
+        let Some(entry_off) = i.checked_mul(12).and_then(|o| entries_start.checked_add(o)) else {
+            return false;
+        };
+        let Some(entry_end) = entry_off.checked_add(12) else {
+            return false;
+        };
+        if entry_end > tiff.len() {
+            return false;
+        }
+        let Some(tag) = read_u16(tiff, entry_off) else {
+            return false;
+        };
+        if tag == 0x0112 {
+            let field_type = read_u16(tiff, entry_off + 2);
+            let count = read_u32(tiff, entry_off + 4);
+            if field_type == Some(3) && count == Some(1) {
+                let one = if le {
+                    1u16.to_le_bytes()
+                } else {
+                    1u16.to_be_bytes()
+                };
+                tiff[entry_off + 8] = one[0];
+                tiff[entry_off + 9] = one[1];
+                return true;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+/// Compute target `(width, height)` after applying `long_edge` without upscaling.
+///
+/// Preserves aspect ratio using half-up rounding and ensures each output axis is
+/// at least 1 px for non-zero inputs.
+pub fn compute_export_dimensions(
+    width: usize,
+    height: usize,
+    long_edge: ResizeLongEdge,
+) -> (usize, usize) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let Some(max_long_edge) = long_edge.pixels() else {
+        return (width, height);
+    };
+    let max_edge = max_long_edge as usize;
+    if max_edge == 0 || width.max(height) <= max_edge {
+        return (width, height);
+    }
+    if width >= height {
+        let h = ((height as u128 * max_edge as u128 + width as u128 / 2) / width as u128) as usize;
+        (max_edge, h.max(1))
+    } else {
+        let w = ((width as u128 * max_edge as u128 + height as u128 / 2) / height as u128) as usize;
+        (w.max(1), max_edge)
+    }
+}
+
 fn checked_rgba_len(width: usize, height: usize) -> Result<usize, String> {
     if width == 0 || height == 0 {
         return Err(format!("Invalid image dimensions {width}x{height}"));
@@ -191,18 +299,11 @@ pub fn resize_rgba_long_edge(
             rgba.len()
         ));
     }
-    let max_edge = max_long_edge as usize;
-    if max_long_edge == 0 || width.max(height) <= max_edge {
+    let (new_w, new_h) =
+        compute_export_dimensions(width, height, ResizeLongEdge::Custom(max_long_edge));
+    if new_w == width && new_h == height {
         return Ok((rgba.to_vec(), width, height));
     }
-
-    let (new_w, new_h) = if width >= height {
-        let h = ((height as u128 * max_edge as u128 + width as u128 / 2) / width as u128) as usize;
-        (max_edge, h.max(1))
-    } else {
-        let w = ((width as u128 * max_edge as u128 + height as u128 / 2) / height as u128) as usize;
-        (w.max(1), max_edge)
-    };
 
     let xw = box_axis_weights(width, new_w);
     let yw = box_axis_weights(height, new_h);
@@ -338,6 +439,51 @@ pub fn encode_rgba_to_jpeg(
     Ok(out)
 }
 
+/// Encode a pre-oriented, pre-resized, and optionally pre-sharpened RGBA8 buffer
+/// directly to JPEG bytes using `jpeg_encoder::ColorType::Rgba` (zero RGBA->RGB copy).
+///
+/// Alpha is dropped by the encoder. `exif_app1` (payload including the `Exif\0\0`
+/// header) is injected only when `include_exif` is true.
+pub fn encode_pregraded_rgba_to_jpeg(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    quality: u8,
+    include_exif: bool,
+    exif_app1: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let expected = checked_rgba_len(width, height)?;
+    if width > u16::MAX as usize || height > u16::MAX as usize {
+        return Err(format!(
+            "Image {width}x{height} exceeds JPEG maximum dimension {}",
+            u16::MAX
+        ));
+    }
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer length {} does not match {width}x{height}x4 = {expected}",
+            rgba.len()
+        ));
+    }
+
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100))
+        .encode(
+            rgba,
+            width as u16,
+            height as u16,
+            jpeg_encoder::ColorType::Rgba,
+        )
+        .map_err(|e| format!("JPEG encode error: {e}"))?;
+
+    if include_exif {
+        if let Some(payload) = exif_app1 {
+            return inject_exif_app1_into_jpeg(&out, payload);
+        }
+    }
+    Ok(out)
+}
+
 /// Write JPEG bytes to `out_path` atomically (temp file in the same
 /// directory, then rename). Parent directories are created when needed.
 pub fn write_exported_jpeg(out_path: &Path, jpeg_bytes: &[u8]) -> Result<(), String> {
@@ -361,8 +507,8 @@ pub fn write_exported_jpeg(out_path: &Path, jpeg_bytes: &[u8]) -> Result<(), Str
             .map_err(|e| format!("Failed to create '{}': {e}", tmp_path.display()))?;
         file.write_all(jpeg_bytes)
             .map_err(|e| format!("Failed to write '{}': {e}", tmp_path.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("Failed to sync '{}': {e}", tmp_path.display()))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush '{}': {e}", tmp_path.display()))?;
         Ok(())
     })()
     .and_then(|()| {
@@ -764,5 +910,142 @@ mod tests {
         // Path without a file name is rejected.
         assert!(write_exported_jpeg(Path::new("/"), b"x").is_err());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    fn build_exif_app1_with_entries(le: bool, entries: &[(u16, u16, u32, [u8; 4])]) -> Vec<u8> {
+        let mut payload = b"Exif\0\0".to_vec();
+        let push_u16 = |buf: &mut Vec<u8>, v: u16| {
+            if le {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| {
+            if le {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        payload.extend_from_slice(if le { b"II" } else { b"MM" });
+        push_u16(&mut payload, 42);
+        push_u32(&mut payload, 8);
+        push_u16(&mut payload, entries.len() as u16);
+        for &(tag, ftype, count, val) in entries {
+            push_u16(&mut payload, tag);
+            push_u16(&mut payload, ftype);
+            push_u32(&mut payload, count);
+            payload.extend_from_slice(&val);
+        }
+        push_u32(&mut payload, 0);
+        payload
+    }
+
+    #[test]
+    fn compute_export_dimensions_matches_resize_rules() {
+        assert_eq!(
+            compute_export_dimensions(8256, 5504, ResizeLongEdge::Original),
+            (8256, 5504)
+        );
+        assert_eq!(
+            compute_export_dimensions(8256, 5504, ResizeLongEdge::Px2048),
+            (2048, 1365)
+        );
+        assert_eq!(
+            compute_export_dimensions(5504, 8256, ResizeLongEdge::Px2048),
+            (1365, 2048)
+        );
+        assert_eq!(
+            compute_export_dimensions(1000, 800, ResizeLongEdge::Px2048),
+            (1000, 800)
+        );
+        assert_eq!(
+            compute_export_dimensions(1000, 800, ResizeLongEdge::Custom(0)),
+            (1000, 800)
+        );
+        assert_eq!(
+            compute_export_dimensions(1000, 2, ResizeLongEdge::Custom(10)),
+            (10, 1)
+        );
+        assert_eq!(
+            compute_export_dimensions(0, 100, ResizeLongEdge::Px1920),
+            (0, 100)
+        );
+    }
+
+    #[test]
+    fn normalize_exif_app1_orientation_handles_le_be_and_edge_cases() {
+        // Little-endian with Orientation = 6 after another tag
+        let mut le_app1 = build_exif_app1_with_entries(
+            true,
+            &[
+                (0x010F, 2, 6, [0, 0, 0, 0]),
+                (0x0112, 3, 1, [6, 0, 0, 0]),
+                (0x011A, 5, 1, [0, 0, 0, 0]),
+            ],
+        );
+        assert!(normalize_exif_app1_orientation(&mut le_app1));
+        // Entry 1 starts at 6 (Exif\0\0) + 8 (TIFF hdr) + 2 (count) + 12 (entry 0) = 28; value at +8 = 36
+        assert_eq!(&le_app1[36..38], &1u16.to_le_bytes());
+
+        // Big-endian with Orientation = 8
+        let mut be_app1 = build_exif_app1_with_entries(false, &[(0x0112, 3, 1, [0, 8, 0, 0])]);
+        assert!(normalize_exif_app1_orientation(&mut be_app1));
+        assert_eq!(&be_app1[24..26], &1u16.to_be_bytes());
+
+        // Missing Orientation tag returns false without modifying payload
+        let mut no_orient = build_exif_app1_with_entries(true, &[(0x010F, 2, 6, [0, 0, 0, 0])]);
+        let before = no_orient.clone();
+        assert!(!normalize_exif_app1_orientation(&mut no_orient));
+        assert_eq!(no_orient, before);
+
+        // Wrong field_type or count returns false
+        let mut wrong_type = build_exif_app1_with_entries(true, &[(0x0112, 4, 1, [6, 0, 0, 0])]);
+        assert!(!normalize_exif_app1_orientation(&mut wrong_type));
+        let mut wrong_count = build_exif_app1_with_entries(true, &[(0x0112, 3, 2, [6, 0, 0, 0])]);
+        assert!(!normalize_exif_app1_orientation(&mut wrong_count));
+
+        // Truncated or malformed inputs never panic and return false
+        for len in 0..le_app1.len().min(30) {
+            let mut trunc = le_app1[..len].to_vec();
+            assert!(!normalize_exif_app1_orientation(&mut trunc));
+        }
+        let mut bad_hdr = b"NotExfII*\0\x08\0\0\0\0\0".to_vec();
+        assert!(!normalize_exif_app1_orientation(&mut bad_hdr));
+        let mut bad_endian = b"Exif\0\0XX*\0\x08\0\0\0\0\0".to_vec();
+        assert!(!normalize_exif_app1_orientation(&mut bad_endian));
+        let mut bad_magic = b"Exif\0\0II\x29\0\x08\0\0\0\0\0".to_vec();
+        assert!(!normalize_exif_app1_orientation(&mut bad_magic));
+    }
+
+    #[test]
+    fn encode_pregraded_rgba_to_jpeg_roundtrip_and_exif() {
+        let (w, h) = (32usize, 24usize);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for _ in 0..w * h {
+            rgba.extend_from_slice(&[180, 90, 40, 255]);
+        }
+        let mut app1 = build_exif_app1_with_entries(true, &[(0x0112, 3, 1, [6, 0, 0, 0])]);
+        assert!(normalize_exif_app1_orientation(&mut app1));
+
+        let jpg_with_exif =
+            encode_pregraded_rgba_to_jpeg(&rgba, w, h, 95, true, Some(&app1)).unwrap();
+        assert_eq!(extract_exif_app1_from_jpeg(&jpg_with_exif), Some(app1.clone()));
+        let (dw, dh, px) = decode(&jpg_with_exif);
+        assert_eq!((dw, dh), (w, h));
+        let mid = (h / 2 * w + w / 2) * 3;
+        assert!((px[mid] as i32 - 180).abs() <= 6);
+        assert!((px[mid + 1] as i32 - 90).abs() <= 6);
+        assert!((px[mid + 2] as i32 - 40).abs() <= 6);
+
+        let jpg_no_exif =
+            encode_pregraded_rgba_to_jpeg(&rgba, w, h, 95, false, Some(&app1)).unwrap();
+        assert!(extract_exif_app1_from_jpeg(&jpg_no_exif).is_none());
+
+        // Rejects invalid dimensions and mismatched buffer lengths
+        assert!(encode_pregraded_rgba_to_jpeg(&[], 0, 0, 90, false, None).is_err());
+        assert!(encode_pregraded_rgba_to_jpeg(&[0; 15], 2, 2, 90, false, None).is_err());
+        assert!(encode_pregraded_rgba_to_jpeg(&[0; 4], 65_536, 1, 90, false, None).is_err());
     }
 }

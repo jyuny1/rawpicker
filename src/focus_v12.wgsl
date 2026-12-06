@@ -76,6 +76,8 @@ struct GpuCellOut {
 @group(0) @binding(8) var<storage, read_write> buf_tmp1: array<f32>;
 @group(0) @binding(9) var<storage, read_write> buf_tmp2: array<f32>;
 @group(0) @binding(10) var<storage, read_write> cells_out: array<GpuCellOut>;
+@group(0) @binding(12) var<storage, read_write> buf_tmp3: array<f32>;
+@group(0) @binding(13) var<storage, read_write> buf_tmp4: array<f32>;
 
 const FLAG_CLIP_RAW: u32 = 1u;
 const FLAG_CLIP_DILATED: u32 = 4u;
@@ -233,43 +235,54 @@ fn cs_gate_conv_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     buf_tmp1[row_off + hx] = acc;
 }
 
+var<workgroup> wg_gate_tile: array<f32, 324>;
+
+// Fused vertical Gaussian gate convolution + axial gradient edge mask.
+// Each 16x16 workgroup computes an 18x18 (1-px halo) tile in shared memory,
+// eliminating the full-frame buf_tmp2 write/read round-trip and barrier.
 @compute @workgroup_size(16, 16, 1)
-fn cs_gate_conv_y(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let hx = gid.x;
-    let hy = gid.y;
-    if (hx >= params.half_w || hy >= params.half_h) {
+fn cs_gate_conv_y_edge(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    if (params.half_w == 0u || params.half_h == 0u) {
         return;
     }
 
-    let yi = i32(hy);
     let r = i32(params.gate_r);
     let k_len = 2 * r + 1;
+    let max_x = i32(params.half_w) - 1;
     let max_y = i32(params.half_h) - 1;
     let k_off = params.gate_g_off;
+    let base_x = i32(wg_id.x * 16u) - 1;
+    let base_y = i32(wg_id.y * 16u) - 1;
+    let tid = lid.y * 16u + lid.x;
 
-    var acc = 0.0;
-    for (var ki: i32 = 0; ki < k_len; ki = ki + 1) {
-        let sy = u32(clamp(yi + ki - r, 0, max_y));
-        acc += kernels[k_off + u32(ki)] * buf_tmp1[sy * params.half_w + hx];
+    for (var i: u32 = tid; i < 324u; i = i + 256u) {
+        let tx = i % 18u;
+        let ty = i / 18u;
+        let sx = u32(clamp(base_x + i32(tx), 0, max_x));
+        let yi = clamp(base_y + i32(ty), 0, max_y);
+        var acc = 0.0;
+        for (var ki: i32 = 0; ki < k_len; ki = ki + 1) {
+            let sy = u32(clamp(yi + ki - r, 0, max_y));
+            acc += kernels[k_off + u32(ki)] * buf_tmp1[sy * params.half_w + sx];
+        }
+        wg_gate_tile[i] = acc;
     }
-    buf_tmp2[hy * params.half_w + hx] = acc;
-}
 
-@compute @workgroup_size(16, 16, 1)
-fn cs_gate_edge(@builtin(global_invocation_id) gid: vec3<u32>) {
+    workgroupBarrier();
+
     let hx = gid.x;
     let hy = gid.y;
     if (hx >= params.half_w || hy >= params.half_h) {
         return;
     }
 
-    let xm = select(0u, hx - 1u, hx > 0u);
-    let xp = min(hx + 1u, params.half_w - 1u);
-    let ym = select(0u, hy - 1u, hy > 0u);
-    let yp = min(hy + 1u, params.half_h - 1u);
-
-    let gx = 0.5 * (buf_tmp2[hy * params.half_w + xp] - buf_tmp2[hy * params.half_w + xm]);
-    let gy = 0.5 * (buf_tmp2[yp * params.half_w + hx] - buf_tmp2[ym * params.half_w + hx]);
+    let tc = (lid.y + 1u) * 18u + (lid.x + 1u);
+    let gx = 0.5 * (wg_gate_tile[tc + 1u] - wg_gate_tile[tc - 1u]);
+    let gy = 0.5 * (wg_gate_tile[tc + 18u] - wg_gate_tile[tc - 18u]);
     let ec = sqrt(gx * gx + gy * gy);
 
     let idx = hy * params.half_w + hx;
@@ -330,8 +343,10 @@ fn cs_dilate_edge_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     buf_flags[idx] = (fl & ~FLAG_EDGE_DILATED) | select(0u, FLAG_EDGE_DILATED, found);
 }
 
+// Fused horizontal gradient convolution for Band 1 and Band 2.
+// Reads each buf_h_lin tap once and accumulates both bands in exact left-to-right order.
 @compute @workgroup_size(16, 16, 1)
-fn cs_b1_conv_x(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_b12_conv_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hx = gid.x;
     let hy = gid.y;
     if (hx >= params.half_w || hy >= params.half_h) {
@@ -339,27 +354,44 @@ fn cs_b1_conv_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let xi = i32(hx);
-    let r = i32(params.b1_r);
-    let k_len = 2 * r + 1;
+    let r1 = i32(params.b1_r);
+    let r2 = i32(params.b2_r);
+    let r_max = max(r1, r2);
     let max_x = i32(params.half_w) - 1;
     let row_off = hy * params.half_w;
-    let g_off = params.b1_g_off;
-    let gd_off = params.b1_gd_off;
+    let b1_g_off = params.b1_g_off;
+    let b1_gd_off = params.b1_gd_off;
+    let b2_g_off = params.b2_g_off;
+    let b2_gd_off = params.b2_gd_off;
 
-    var acc_tx = 0.0;
-    var acc_ty = 0.0;
-    for (var ki: i32 = 0; ki < k_len; ki = ki + 1) {
-        let sx = u32(clamp(xi + ki - r, 0, max_x));
+    var b1_tx = 0.0;
+    var b1_ty = 0.0;
+    var b2_tx = 0.0;
+    var b2_ty = 0.0;
+    for (var d: i32 = -r_max; d <= r_max; d = d + 1) {
+        let sx = u32(clamp(xi + d, 0, max_x));
         let v = buf_h_lin[row_off + sx];
-        acc_tx += kernels[gd_off + u32(ki)] * v;
-        acc_ty += kernels[g_off + u32(ki)] * v;
+        if (d >= -r1 && d <= r1) {
+            let k1 = u32(d + r1);
+            b1_tx += kernels[b1_gd_off + k1] * v;
+            b1_ty += kernels[b1_g_off + k1] * v;
+        }
+        if (d >= -r2 && d <= r2) {
+            let k2 = u32(d + r2);
+            b2_tx += kernels[b2_gd_off + k2] * v;
+            b2_ty += kernels[b2_g_off + k2] * v;
+        }
     }
-    buf_tmp1[row_off + hx] = acc_tx;
-    buf_tmp2[row_off + hx] = acc_ty;
+    let out_idx = row_off + hx;
+    buf_tmp1[out_idx] = b1_tx;
+    buf_tmp2[out_idx] = b1_ty;
+    buf_tmp3[out_idx] = b2_tx;
+    buf_tmp4[out_idx] = b2_ty;
 }
 
+// Fused vertical gradient convolution for Band 1 and Band 2.
 @compute @workgroup_size(16, 16, 1)
-fn cs_b1_conv_y(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_b12_conv_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hx = gid.x;
     let hy = gid.y;
     if (hx >= params.half_w || hy >= params.half_h) {
@@ -367,75 +399,36 @@ fn cs_b1_conv_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let yi = i32(hy);
-    let r = i32(params.b1_r);
-    let k_len = 2 * r + 1;
+    let r1 = i32(params.b1_r);
+    let r2 = i32(params.b2_r);
+    let r_max = max(r1, r2);
     let max_y = i32(params.half_h) - 1;
-    let g_off = params.b1_g_off;
-    let gd_off = params.b1_gd_off;
+    let b1_g_off = params.b1_g_off;
+    let b1_gd_off = params.b1_gd_off;
+    let b2_g_off = params.b2_g_off;
+    let b2_gd_off = params.b2_gd_off;
 
-    var gx = 0.0;
-    var gy = 0.0;
-    for (var ki: i32 = 0; ki < k_len; ki = ki + 1) {
-        let sy = u32(clamp(yi + ki - r, 0, max_y));
+    var gx1 = 0.0;
+    var gy1 = 0.0;
+    var gx2 = 0.0;
+    var gy2 = 0.0;
+    for (var d: i32 = -r_max; d <= r_max; d = d + 1) {
+        let sy = u32(clamp(yi + d, 0, max_y));
         let idx_y = sy * params.half_w + hx;
-        gx += kernels[g_off + u32(ki)] * buf_tmp1[idx_y];
-        gy += kernels[gd_off + u32(ki)] * buf_tmp2[idx_y];
+        if (d >= -r1 && d <= r1) {
+            let k1 = u32(d + r1);
+            gx1 += kernels[b1_g_off + k1] * buf_tmp1[idx_y];
+            gy1 += kernels[b1_gd_off + k1] * buf_tmp2[idx_y];
+        }
+        if (d >= -r2 && d <= r2) {
+            let k2 = u32(d + r2);
+            gx2 += kernels[b2_g_off + k2] * buf_tmp3[idx_y];
+            gy2 += kernels[b2_gd_off + k2] * buf_tmp4[idx_y];
+        }
     }
-    buf_b1[hy * params.half_w + hx] = gx * gx + gy * gy;
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn cs_b2_conv_x(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let hx = gid.x;
-    let hy = gid.y;
-    if (hx >= params.half_w || hy >= params.half_h) {
-        return;
-    }
-
-    let xi = i32(hx);
-    let r = i32(params.b2_r);
-    let k_len = 2 * r + 1;
-    let max_x = i32(params.half_w) - 1;
-    let row_off = hy * params.half_w;
-    let g_off = params.b2_g_off;
-    let gd_off = params.b2_gd_off;
-
-    var acc_tx = 0.0;
-    var acc_ty = 0.0;
-    for (var ki: i32 = 0; ki < k_len; ki = ki + 1) {
-        let sx = u32(clamp(xi + ki - r, 0, max_x));
-        let v = buf_h_lin[row_off + sx];
-        acc_tx += kernels[gd_off + u32(ki)] * v;
-        acc_ty += kernels[g_off + u32(ki)] * v;
-    }
-    buf_tmp1[row_off + hx] = acc_tx;
-    buf_tmp2[row_off + hx] = acc_ty;
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn cs_b2_conv_y(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let hx = gid.x;
-    let hy = gid.y;
-    if (hx >= params.half_w || hy >= params.half_h) {
-        return;
-    }
-
-    let yi = i32(hy);
-    let r = i32(params.b2_r);
-    let k_len = 2 * r + 1;
-    let max_y = i32(params.half_h) - 1;
-    let g_off = params.b2_g_off;
-    let gd_off = params.b2_gd_off;
-
-    var gx = 0.0;
-    var gy = 0.0;
-    for (var ki: i32 = 0; ki < k_len; ki = ki + 1) {
-        let sy = u32(clamp(yi + ki - r, 0, max_y));
-        let idx_y = sy * params.half_w + hx;
-        gx += kernels[g_off + u32(ki)] * buf_tmp1[idx_y];
-        gy += kernels[gd_off + u32(ki)] * buf_tmp2[idx_y];
-    }
-    buf_b2[hy * params.half_w + hx] = gx * gx + gy * gy;
+    let out_idx = hy * params.half_w + hx;
+    buf_b1[out_idx] = gx1 * gx1 + gy1 * gy1;
+    buf_b2[out_idx] = gx2 * gx2 + gy2 * gy2;
 }
 
 var<workgroup> wg_n_r: array<u32, 256>;
