@@ -164,25 +164,19 @@ pub fn apply_obsidian_theme(ctx: &egui::Context) {
     if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
         inter_med.extend(prop.iter().skip(1).cloned());
     }
-    fonts
-        .families
-        .insert(family_inter_medium(), inter_med);
+    fonts.families.insert(family_inter_medium(), inter_med);
 
     let mut inter_semi = vec!["inter-semibold".to_owned(), "inter-medium".to_owned()];
     if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
         inter_semi.extend(prop.iter().skip(1).cloned());
     }
-    fonts
-        .families
-        .insert(family_inter_semibold(), inter_semi);
+    fonts.families.insert(family_inter_semibold(), inter_semi);
 
     let mut mono_med = vec!["jbmono-medium".to_owned(), "jbmono-regular".to_owned()];
     if let Some(mono) = fonts.families.get(&FontFamily::Monospace) {
         mono_med.extend(mono.iter().skip(1).cloned());
     }
-    fonts
-        .families
-        .insert(family_mono_medium(), mono_med);
+    fonts.families.insert(family_mono_medium(), mono_med);
 
     ctx.set_fonts(fonts);
 

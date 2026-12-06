@@ -30,17 +30,12 @@ fn main() {
                 .status();
             if let Ok(s) = status {
                 if s.success() {
-                    println!(
-                        "cargo:rustc-link-arg-bin=rawpicker_gui={}",
-                        out_res.display()
-                    );
+                    println!("cargo:rustc-link-arg-bin=rawpicker={}", out_res.display());
                     return;
                 }
             }
         }
-        println!(
-            "cargo:warning=Could not compile Windows icon resource (tried rc.exe, llvm-rc)"
-        );
+        println!("cargo:warning=Could not compile Windows icon resource (tried rc.exe, llvm-rc)");
     } else {
         let out_obj = PathBuf::from(&out_dir).join("rawpicker_icon.o");
         let candidates: &[&str] = if target_arch == "x86_64" {
@@ -59,10 +54,7 @@ fn main() {
                 .status();
             if let Ok(s) = status {
                 if s.success() {
-                    println!(
-                        "cargo:rustc-link-arg-bin=rawpicker_gui={}",
-                        out_obj.display()
-                    );
+                    println!("cargo:rustc-link-arg-bin=rawpicker={}", out_obj.display());
                     return;
                 }
             }

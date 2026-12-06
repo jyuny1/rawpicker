@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::color::ColorSpace;
-use crate::dcp_library::{is_dcp_file_name, DcpLibraryIndex};
+use crate::dcp_library::{is_dcp_file_name, DcpLibraryIndex, INDEX_FILENAME};
 use crate::meta::quirks::{vendor_from_make, Vendor};
 
 const MAX_IFD_ENTRIES: usize = 512;
@@ -178,10 +179,10 @@ impl<'a> DcpReader<'a> {
             .data
             .get(base..count_end)
             .ok_or_else(|| format!("IFD0 offset {} out of bounds", self.ifd0_offset))?;
-        let count = self
-            .endian
-            .read_u16(count_bytes)
-            .ok_or_else(|| "Failed to read IFD0 entry count".to_string())? as usize;
+        let count =
+            self.endian
+                .read_u16(count_bytes)
+                .ok_or_else(|| "Failed to read IFD0 entry count".to_string())? as usize;
         if count > MAX_IFD_ENTRIES {
             return Err(format!(
                 "IFD0 entry count {count} exceeds limit {MAX_IFD_ENTRIES}"
@@ -593,10 +594,11 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile, String> {
         look_table_data.clear();
     }
 
-    let (tone_curve_lut, has_tone_curve) = match tone_curve_raw.as_deref().and_then(bake_tone_curve_lut) {
-        Some(lut) => (lut, true),
-        None => (identity_tone_curve_lut(), false),
-    };
+    let (tone_curve_lut, has_tone_curve) =
+        match tone_curve_raw.as_deref().and_then(bake_tone_curve_lut) {
+            Some(lut) => (lut, true),
+            None => (identity_tone_curve_lut(), false),
+        };
 
     Ok(DcpProfile {
         profile_name,
@@ -617,7 +619,8 @@ pub fn parse_dcp(bytes: &[u8]) -> Result<DcpProfile, String> {
 
 /// Reads and parses a `.dcp` file from disk.
 pub fn load_dcp_file(path: &Path) -> Result<DcpProfile, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Failed to read DCP '{}': {e}", path.display()))?;
+    let bytes =
+        fs::read(path).map_err(|e| format!("Failed to read DCP '{}': {e}", path.display()))?;
     parse_dcp(&bytes)
 }
 
@@ -918,14 +921,12 @@ impl DcpProfile {
     }
 }
 
-/// Resolves the root directory of rawpicker's own DCP profile library.
-///
-/// Uses `RAWPICKER_PROFILES` if set and non-empty; otherwise defaults to
-/// `E:\rawpicker\profiles` on Windows,
-/// `$HOME/Library/Application Support/rawpicker/profiles` on macOS (or `profiles` if `HOME` is unset or empty),
-/// or `/mnt/e/rawpicker/profiles` on Linux/other Unix.
-pub fn dcp_library_root() -> PathBuf {
-    if let Some(val) = std::env::var_os("RAWPICKER_PROFILES") {
+fn resolve_dcp_library_root_from(
+    env_profiles: Option<&std::ffi::OsStr>,
+    portable_exe_dir: Option<&Path>,
+    user_data_base: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(val) = env_profiles {
         if let Some(s) = val.to_str() {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
@@ -935,28 +936,68 @@ pub fn dcp_library_root() -> PathBuf {
             return PathBuf::from(val);
         }
     }
-    if cfg!(windows) {
-        PathBuf::from(r"E:\rawpicker\profiles")
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|home| {
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("rawpicker")
-                    .join("profiles")
-            })
-            .unwrap_or_else(|| PathBuf::from("profiles"))
-    } else {
-        PathBuf::from("/mnt/e/rawpicker/profiles")
+    if let Some(exe_dir) = portable_exe_dir {
+        let portable_profiles = exe_dir.join("profiles");
+        if portable_profiles.join(INDEX_FILENAME).is_file() {
+            return portable_profiles;
+        }
     }
+    user_data_base
+        .map(|base| base.join("rawpicker").join("profiles"))
+        .unwrap_or_else(|| PathBuf::from("profiles"))
+}
+
+/// Resolves the root directory of rawpicker's own DCP profile library.
+///
+/// Priority order:
+/// 1. `RAWPICKER_PROFILES` env var (if set and non-empty trimmed).
+/// 2. On non-macOS targets, `<exe_dir>/profiles` only when `<exe_dir>/profiles/index.tsv` exists.
+/// 3. Standard per-user OS data dir (`data_base_dir()/rawpicker/profiles`), or fallback `profiles`.
+pub fn dcp_library_root() -> PathBuf {
+    let env_profiles = std::env::var_os("RAWPICKER_PROFILES");
+    #[cfg(not(target_os = "macos"))]
+    let exe_path = std::env::current_exe().ok();
+    #[cfg(not(target_os = "macos"))]
+    let portable_exe_dir = exe_path.as_deref().and_then(Path::parent);
+    #[cfg(target_os = "macos")]
+    let portable_exe_dir: Option<&Path> = None;
+
+    resolve_dcp_library_root_from(
+        env_profiles.as_deref(),
+        portable_exe_dir,
+        crate::triage::data_base_dir(),
+    )
+}
+
+static INDEX_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn library_index_cache() -> &'static Mutex<HashMap<PathBuf, Option<DcpLibraryIndex>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<DcpLibraryIndex>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the monotonic library-index generation counter (starts at `1`).
+pub fn library_index_generation() -> u64 {
+    INDEX_GENERATION.load(Ordering::Acquire)
+}
+
+/// Clears the cached `index.tsv` map and increments `INDEX_GENERATION`, returning
+/// the new generation value.
+pub fn invalidate_library_index_cache() -> u64 {
+    let mut guard = library_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    drop(guard);
+    INDEX_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
 }
 
 fn cached_library_index(root: &Path) -> Option<DcpLibraryIndex> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<DcpLibraryIndex>>>> = OnceLock::new();
-    let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = library_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(cached) = guard.get(root) {
         return cached.clone();
     }
@@ -968,6 +1009,11 @@ fn cached_library_index(root: &Path) -> Option<DcpLibraryIndex> {
 /// Returns `true` if `root` contains a readable `index.tsv`.
 pub fn library_available(root: &Path) -> bool {
     cached_library_index(root).is_some()
+}
+
+/// Returns `(unique_vendor_count, model_count)` from the cached library index, if present.
+pub fn library_stats(root: &Path) -> Option<(usize, usize)> {
+    cached_library_index(root).map(|idx| idx.stats())
 }
 
 /// Resolves the library `<root>/<Vendor>/<Model>` directory for `(make, model)`
@@ -1567,7 +1613,10 @@ mod tests {
             picture_control_look_name(Some("Rich Tone Portrait")),
             "Rich Tone Portrait"
         );
-        assert_eq!(picture_control_look_name(Some("CUSTOM_UNKNOWN")), "Standard");
+        assert_eq!(
+            picture_control_look_name(Some("CUSTOM_UNKNOWN")),
+            "Standard"
+        );
         assert_eq!(picture_control_look_name(None), "Standard");
     }
 
@@ -1636,26 +1685,22 @@ mod tests {
         );
         let root = Path::new("/nonexistent_rawpicker_dcp_root");
         assert!(!library_available(root));
-        assert!(
-            find_camera_dcp_in_root(
-                root,
-                "NIKON CORPORATION",
-                "",
-                Some("Standard"),
-                Some("Standard")
-            )
-            .is_none()
-        );
-        assert!(
-            find_camera_dcp_in_root(
-                root,
-                "NIKON CORPORATION",
-                "   \t ",
-                Some("Standard"),
-                Some("Standard")
-            )
-            .is_none()
-        );
+        assert!(find_camera_dcp_in_root(
+            root,
+            "NIKON CORPORATION",
+            "",
+            Some("Standard"),
+            Some("Standard")
+        )
+        .is_none());
+        assert!(find_camera_dcp_in_root(
+            root,
+            "NIKON CORPORATION",
+            "   \t ",
+            Some("Standard"),
+            Some("Standard")
+        )
+        .is_none());
     }
 
     #[test]
@@ -1773,7 +1818,13 @@ mod tests {
             Some(d300s_dir.join("Nikon D300S Camera Standard.dcp"))
         );
         assert_eq!(
-            find_camera_dcp_in_root(&root, "NIKON CORPORATION", "NIKON Z 8", None, Some("STANDARD")),
+            find_camera_dcp_in_root(
+                &root,
+                "NIKON CORPORATION",
+                "NIKON Z 8",
+                None,
+                Some("STANDARD")
+            ),
             Some(z8_dir.join("NIKON Z 8 Camera Standard.dcp"))
         );
         assert_eq!(
@@ -1784,7 +1835,15 @@ mod tests {
         // Untrusted picture_control_name path traversal / path injection must be rejected
         let escaped = root.join("x.dcp");
         fs::write(&escaped, b"").unwrap();
-        for bad_pc in ["../../x", "/tmp/x.dcp", "..\\x", "C:\\x.dcp", ".hidden", "a:b", "a\0b"] {
+        for bad_pc in [
+            "../../x",
+            "/tmp/x.dcp",
+            "..\\x",
+            "C:\\x.dcp",
+            ".hidden",
+            "a:b",
+            "a\0b",
+        ] {
             assert_ne!(
                 find_camera_dcp_in_root(
                     &root,
@@ -1887,11 +1946,7 @@ mod tests {
             [0.50, 0.30, 0.16422],
             [0.02, 0.08, 0.72521],
         ];
-        let zero_row_sum_fm = [
-            [1.0, -1.0, 0.0],
-            [0.24, 0.72, 0.04],
-            [0.02, 0.08, 0.72521],
-        ];
+        let zero_row_sum_fm = [[1.0, -1.0, 0.0], [0.24, 0.72, 0.04], [0.02, 0.08, 0.72521]];
 
         let base = DcpProfile {
             profile_name: "Test".to_string(),
@@ -1999,8 +2054,138 @@ mod tests {
                 },
             ],
         );
-        let parsed_oversized = parse_dcp(&oversized_dcp).expect("oversized look table DCP should parse");
+        let parsed_oversized =
+            parse_dcp(&oversized_dcp).expect("oversized look table DCP should parse");
         assert_eq!(parsed_oversized.look_table_dims, [0, 0, 0]);
         assert!(parsed_oversized.look_table_data.is_empty());
+    }
+
+    #[test]
+    fn test_dcp_library_root_priority_and_env_override() {
+        use std::ffi::OsString;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                if let Some(ref val) = self.prev {
+                    std::env::set_var(self.key, val);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+
+        let unique = format!(
+            "rawpicker_dcp_root_prio_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+
+        let exe_dir = root.join("exe_dir");
+        let portable_dir = exe_dir.join("profiles");
+        let user_base = root.join("user_data");
+        fs::create_dir_all(&portable_dir).unwrap();
+
+        // 1) Env var wins over portable and user data dir
+        let env_val = OsString::from(format!("  {}  ", root.join("custom_env").display()));
+        assert_eq!(
+            resolve_dcp_library_root_from(
+                Some(env_val.as_os_str()),
+                Some(&exe_dir),
+                Some(user_base.clone()),
+            ),
+            root.join("custom_env")
+        );
+
+        // 2) Portable dir is NOT used if index.tsv does not exist as a file
+        let empty_env = OsString::from("   ");
+        assert_eq!(
+            resolve_dcp_library_root_from(
+                Some(empty_env.as_os_str()),
+                Some(&exe_dir),
+                Some(user_base.clone()),
+            ),
+            user_base.join("rawpicker").join("profiles")
+        );
+
+        // 3) Portable dir IS used once <exe_dir>/profiles/index.tsv is a file
+        fs::write(portable_dir.join(INDEX_FILENAME), "# header\n").unwrap();
+        assert_eq!(
+            resolve_dcp_library_root_from(None, Some(&exe_dir), Some(user_base.clone())),
+            portable_dir
+        );
+
+        // 4) Fallback to "profiles" when user data base is None and no portable dir
+        assert_eq!(
+            resolve_dcp_library_root_from(None, None, None),
+            PathBuf::from("profiles")
+        );
+
+        // 5) Actual dcp_library_root() honors RAWPICKER_PROFILES
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvGuard {
+            key: "RAWPICKER_PROFILES",
+            prev: std::env::var_os("RAWPICKER_PROFILES"),
+        };
+        let override_path = root.join("env_override_profiles");
+        std::env::set_var("RAWPICKER_PROFILES", &override_path);
+        assert_eq!(dcp_library_root(), override_path);
+    }
+
+    #[test]
+    fn test_cache_invalidation_and_generation_bump() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "rawpicker_dcp_cache_inv_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+        fs::create_dir_all(&root).unwrap();
+
+        // Cache negative result when index.tsv is absent
+        assert!(!library_available(&root));
+        assert_eq!(library_stats(&root), None);
+
+        // Write index.tsv on disk — cached value remains None until invalidated
+        fs::write(
+            root.join(INDEX_FILENAME),
+            "# UniqueCameraModel\tVendor/Model\nNIKON Z 8\tNikon/Z 8\nSony ILCE-7M4\tSony/ILCE-7M4\n",
+        )
+        .unwrap();
+        assert!(!library_available(&root));
+
+        let gen_before = library_index_generation();
+        let gen_after = invalidate_library_index_cache();
+        assert!(gen_after > gen_before);
+        assert_eq!(library_index_generation(), gen_after);
+
+        assert!(library_available(&root));
+        assert_eq!(library_stats(&root), Some((2, 2)));
     }
 }

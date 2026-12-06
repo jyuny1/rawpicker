@@ -1,7 +1,7 @@
 //! Crisp vector icons painted with `egui::Painter` to match the Material
 //! Symbols Outlined glyphs specified in `DESIGN.md §3 & §7.1`.
 
-use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2, pos2, vec2};
+use egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
 
 use super::theme;
 
@@ -67,12 +67,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                         pos2(x0 + col as f32 * (cell + gap), y0 + r as f32 * (cell + gap)),
                         vec2(cell, cell),
                     );
-                    painter.rect_stroke(
-                        b,
-                        CornerRadius::same(1),
-                        stroke,
-                        egui::StrokeKind::Middle,
-                    );
+                    painter.rect_stroke(b, CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
                 }
             }
         }
@@ -86,8 +81,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let bot = c.y + s * 0.30;
             let hw = s * 0.28;
             painter.line_segment([pos2(c.x, top), pos2(c.x, mid)], stroke);
-            painter.line_segment([pos2(c.x - hw * 0.65, mid - hw * 0.55), pos2(c.x, mid)], stroke);
-            painter.line_segment([pos2(c.x + hw * 0.65, mid - hw * 0.55), pos2(c.x, mid)], stroke);
+            painter.line_segment(
+                [pos2(c.x - hw * 0.65, mid - hw * 0.55), pos2(c.x, mid)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + hw * 0.65, mid - hw * 0.55), pos2(c.x, mid)],
+                stroke,
+            );
             painter.line_segment([pos2(c.x - hw, bot), pos2(c.x + hw, bot)], stroke);
         }
         Icon::MoreHoriz => {
@@ -109,8 +110,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for i in 1..3 {
                 let x = r.left() + step * i as f32;
                 let y = r.top() + step * i as f32;
-                painter.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(sw * 0.75, color));
-                painter.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(sw * 0.75, color));
+                painter.line_segment(
+                    [pos2(x, r.top()), pos2(x, r.bottom())],
+                    Stroke::new(sw * 0.75, color),
+                );
+                painter.line_segment(
+                    [pos2(r.left(), y), pos2(r.right(), y)],
+                    Stroke::new(sw * 0.75, color),
+                );
             }
         }
         Icon::Check => {
@@ -127,8 +134,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Info => {
             painter.circle_stroke(c, s * 0.34, stroke);
-            painter.circle_filled(pos2(c.x, c.y - s * 0.14), (s * 0.055).clamp(1.0, 1.5), color);
-            painter.line_segment([pos2(c.x, c.y - s * 0.02), pos2(c.x, c.y + s * 0.18)], stroke);
+            painter.circle_filled(
+                pos2(c.x, c.y - s * 0.14),
+                (s * 0.055).clamp(1.0, 1.5),
+                color,
+            );
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.02), pos2(c.x, c.y + s * 0.18)],
+                stroke,
+            );
         }
         Icon::Cloud => {
             let r = s * 0.20;
@@ -136,7 +150,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_stroke(pos2(c.x + r * 0.1, c.y - r * 0.15), r * 0.90, stroke);
             painter.circle_stroke(pos2(c.x + r * 0.85, c.y + r * 0.25), r * 0.65, stroke);
             painter.line_segment(
-                [pos2(c.x - r * 1.15, c.y + r * 0.90), pos2(c.x + r * 1.30, c.y + r * 0.90)],
+                [
+                    pos2(c.x - r * 1.15, c.y + r * 0.90),
+                    pos2(c.x + r * 1.30, c.y + r * 0.90),
+                ],
                 stroke,
             );
         }

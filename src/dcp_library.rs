@@ -1,18 +1,54 @@
 //! On-disk DCP profile library layout, vendor/model normalization, Adobe CameraRaw
 //! profile importer, and `index.tsv` indexing/lookup.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::dcp::read_unique_camera_model;
 
 pub const INDEX_FILENAME: &str = "index.tsv";
+const MAX_SCAN_DEPTH: usize = 16;
+const MAX_ERROR_MESSAGES: usize = 20;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DcpLibraryIndex {
     /// Maps lowercased `UniqueCameraModel` to relative `<Vendor>/<Model>` path.
     by_ucm_lower: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedAdobeSource {
+    pub path: PathBuf,
+    pub label: String,
+    pub is_user_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportSource {
+    AdobeDirs(Vec<PathBuf>),
+    Folder(PathBuf),
+    Files(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImportOptions {
+    pub supported_vendors_only: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportProgress {
+    pub scanned: usize,
+    pub processed: usize,
+    pub total: usize,
+    pub copied: usize,
+    pub unchanged: usize,
+    pub skipped: usize,
+    pub conflicts: usize,
+    pub current_file: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -23,8 +59,10 @@ pub struct ImportSummary {
     pub unchanged: usize,
     pub conflicts: usize,
     pub skipped: usize,
+    pub cancelled: bool,
     pub conflict_messages: Vec<String>,
     pub skipped_messages: Vec<String>,
+    pub error_messages: Vec<String>,
 }
 
 /// Checks whether a filename has a `.dcp` extension (case-insensitive).
@@ -55,8 +93,8 @@ pub fn strip_nikon_prefix(model: &str) -> &str {
 pub fn sanitize_path_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        let bad = matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            || ch.is_control();
+        let bad =
+            matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control();
         out.push(if bad { '_' } else { ch });
     }
     let trimmed = out.trim_start_matches(' ').trim_end_matches(['.', ' ']);
@@ -254,7 +292,10 @@ fn is_safe_relative_dir(rel: &str) -> bool {
     if parts.len() != 2 {
         return false;
     }
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
         return false;
     }
     let path = Path::new(rel);
@@ -296,6 +337,18 @@ impl DcpLibraryIndex {
                 .or_insert_with(|| rel.to_string());
         }
         Self { by_ucm_lower }
+    }
+
+    pub fn stats(&self) -> (usize, usize) {
+        let mut vendors: HashSet<&str> = HashSet::new();
+        let mut models: HashSet<&str> = HashSet::new();
+        for rel in self.by_ucm_lower.values() {
+            models.insert(rel.as_str());
+            if let Some((vendor, _)) = rel.split_once('/') {
+                vendors.insert(vendor);
+            }
+        }
+        (vendors.len(), models.len())
     }
 
     pub fn load_from_root(root: &Path) -> Option<Self> {
@@ -358,25 +411,171 @@ impl DcpLibraryIndex {
     }
 }
 
-fn collect_dcps_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+fn push_unique_adobe_source(
+    out: &mut Vec<DetectedAdobeSource>,
+    seen: &mut HashSet<PathBuf>,
+    path: PathBuf,
+    label: &str,
+    is_user_dir: bool,
+) {
+    if !path.is_dir() {
+        return;
+    }
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if seen.insert(key) {
+        out.push(DetectedAdobeSource {
+            path,
+            label: label.to_string(),
+            is_user_dir,
+        });
+    }
+}
+
+pub fn detect_windows_adobe_sources(
+    program_data: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+) -> Vec<DetectedAdobeSource> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let prog_base = program_data
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    push_unique_adobe_source(
+        &mut out,
+        &mut seen,
+        prog_base
+            .join("Adobe")
+            .join("CameraRaw")
+            .join("CameraProfiles"),
+        "Adobe CameraRaw (System)",
+        false,
+    );
+
+    if let Some(app_base) = appdata.filter(|v| !v.is_empty()).map(PathBuf::from) {
+        push_unique_adobe_source(
+            &mut out,
+            &mut seen,
+            app_base
+                .join("Adobe")
+                .join("CameraRaw")
+                .join("CameraProfiles"),
+            "Adobe CameraRaw (User)",
+            true,
+        );
+    }
+
+    out
+}
+
+pub fn detect_macos_adobe_sources(
+    system_profiles: &Path,
+    dng_converter_profiles: &Path,
+    home: Option<&std::ffi::OsStr>,
+) -> Vec<DetectedAdobeSource> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if system_profiles.is_dir() {
+        push_unique_adobe_source(
+            &mut out,
+            &mut seen,
+            system_profiles.to_path_buf(),
+            "Adobe CameraRaw (System)",
+            false,
+        );
+    } else if dng_converter_profiles.is_dir() {
+        push_unique_adobe_source(
+            &mut out,
+            &mut seen,
+            dng_converter_profiles.to_path_buf(),
+            "Adobe DNG Converter.app",
+            false,
+        );
+    }
+
+    if let Some(home_dir) = home.filter(|v| !v.is_empty()).map(PathBuf::from) {
+        push_unique_adobe_source(
+            &mut out,
+            &mut seen,
+            home_dir
+                .join("Library")
+                .join("Application Support")
+                .join("Adobe")
+                .join("CameraRaw")
+                .join("CameraProfiles"),
+            "Adobe CameraRaw (User)",
+            true,
+        );
+    }
+
+    out
+}
+
+/// Detects standard Adobe CameraRaw / DNG Converter `.dcp` profile directories on the current OS.
+pub fn detect_adobe_profile_sources() -> Vec<DetectedAdobeSource> {
+    #[cfg(target_os = "windows")]
+    {
+        detect_windows_adobe_sources(
+            std::env::var_os("ProgramData").as_deref(),
+            std::env::var_os("APPDATA").as_deref(),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_adobe_sources(
+            Path::new("/Library/Application Support/Adobe/CameraRaw/CameraProfiles"),
+            Path::new("/Applications/Adobe DNG Converter.app/Contents/Resources/CameraProfiles"),
+            std::env::var_os("HOME").as_deref(),
+        )
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+fn collect_dcps_recursive(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    cancel: &AtomicBool,
+    on_scan: &mut dyn FnMut(usize),
+) {
+    if depth > MAX_SCAN_DEPTH || cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut children: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    children.sort();
-    for path in children {
-        if path.is_dir() {
-            collect_dcps_recursive(&path, out);
-        } else if path.is_file()
+    let mut children: Vec<(PathBuf, fs::FileType)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() || ft.is_file() {
+            children.push((entry.path(), ft));
+        }
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, ft) in children {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if ft.is_dir() {
+            collect_dcps_recursive(&path, depth + 1, out, cancel, on_scan);
+        } else if ft.is_file()
             && path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(is_dcp_file_name)
         {
             out.push(path);
+            on_scan(out.len());
         }
     }
 }
@@ -385,17 +584,22 @@ fn collect_dcps_flat(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut children: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        children.push(entry.path());
+    }
     children.sort();
     for path in children {
-        if path.is_file()
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(is_dcp_file_name)
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_dcp_file_name)
         {
             out.push(path);
         }
@@ -410,12 +614,19 @@ pub fn build_index_tsv_from_library(library_root: &Path) -> Result<(String, usiz
     let mut models: BTreeSet<(String, String)> = BTreeSet::new();
 
     if library_root.is_dir() {
-        let vendor_entries = fs::read_dir(library_root)
-            .map_err(|e| format!("Failed to read library root '{}': {e}", library_root.display()))?;
+        let vendor_entries = fs::read_dir(library_root).map_err(|e| {
+            format!(
+                "Failed to read library root '{}': {e}",
+                library_root.display()
+            )
+        })?;
         let mut vendor_dirs: Vec<PathBuf> = vendor_entries
             .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_type()
+                    .is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
+            })
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
             .collect();
         vendor_dirs.sort();
 
@@ -428,8 +639,11 @@ pub fn build_index_tsv_from_library(library_root: &Path) -> Result<(String, usiz
             };
             let mut model_dirs: Vec<PathBuf> = model_entries
                 .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_type()
+                        .is_ok_and(|ft| !ft.is_symlink() && ft.is_dir())
+                })
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
                 .collect();
             model_dirs.sort();
 
@@ -468,6 +682,33 @@ pub fn build_index_tsv_from_library(library_root: &Path) -> Result<(String, usiz
     Ok((out, vendors.len(), models.len()))
 }
 
+fn write_index_tsv_atomic(library_root: &Path, tsv: &str) -> Result<(), String> {
+    let index_path = library_root.join(INDEX_FILENAME);
+    let tmp_path = library_root.join(format!("{INDEX_FILENAME}.tmp"));
+    fs::write(&tmp_path, tsv)
+        .map_err(|e| format!("Failed to write '{}': {e}", tmp_path.display()))?;
+    if fs::rename(&tmp_path, &index_path).is_err() {
+        let _ = fs::remove_file(&tmp_path); // Clean up temp file before direct-write fallback.
+        fs::write(&index_path, tsv)
+            .map_err(|e| format!("Failed to write '{}': {e}", index_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Rebuilds `index.tsv` atomically from `.dcp` files under `library_root` and returns
+/// `(vendor_count, model_count)`.
+pub fn rebuild_library_index(library_root: &Path) -> Result<(usize, usize), String> {
+    fs::create_dir_all(library_root).map_err(|e| {
+        format!(
+            "Failed to create library root '{}': {e}",
+            library_root.display()
+        )
+    })?;
+    let (tsv, vendors, models) = build_index_tsv_from_library(library_root)?;
+    write_index_tsv_atomic(library_root, &tsv)?;
+    Ok((vendors, models))
+}
+
 fn files_have_equal_bytes(existing_path: &Path, src_bytes: &[u8]) -> Result<bool, String> {
     let meta = fs::metadata(existing_path)
         .map_err(|e| format!("Failed to stat '{}': {e}", existing_path.display()))?;
@@ -477,6 +718,345 @@ fn files_have_equal_bytes(existing_path: &Path, src_bytes: &[u8]) -> Result<bool
     let existing_bytes = fs::read(existing_path)
         .map_err(|e| format!("Failed to read '{}': {e}", existing_path.display()))?;
     Ok(existing_bytes == src_bytes)
+}
+
+fn is_supported_canonical_vendor(vendor: &str) -> bool {
+    matches!(
+        vendor.to_ascii_lowercase().as_str(),
+        "nikon" | "sony" | "canon" | "olympus" | "om system"
+    )
+}
+
+fn push_bounded_error(errors: &mut Vec<String>, msg: String) {
+    if errors.len() < MAX_ERROR_MESSAGES {
+        errors.push(msg);
+    }
+}
+
+fn collect_existing_library_models(
+    library_root: &Path,
+    vendors: &mut BTreeSet<String>,
+    models: &mut BTreeSet<(String, String)>,
+) {
+    if !library_root.is_dir() {
+        return;
+    }
+    let Ok(v_entries) = fs::read_dir(library_root) else {
+        return;
+    };
+    for v_entry in v_entries.filter_map(Result::ok) {
+        let v_path = v_entry.path();
+        if !v_path.is_dir() {
+            continue;
+        }
+        let Some(v_name) = v_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Ok(m_entries) = fs::read_dir(&v_path) {
+            for m_entry in m_entries.filter_map(Result::ok) {
+                let m_path = m_entry.path();
+                if !m_path.is_dir() {
+                    continue;
+                }
+                let Some(m_name) = m_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let mut existing = Vec::new();
+                collect_dcps_flat(&m_path, &mut existing);
+                if !existing.is_empty() {
+                    vendors.insert(v_name.to_string());
+                    models.insert((v_name.to_string(), m_name.to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// Imports `.dcp` profiles from Adobe CameraRaw folders, a custom folder, or user-picked `.dcp`
+/// files into `<library_root>/<Vendor>/<Model>/<file>.dcp` and atomically rebuilds `index.tsv`.
+pub fn import_dcp_sources<F>(
+    source: &ImportSource,
+    library_root: &Path,
+    options: ImportOptions,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<ImportSummary, String>
+where
+    F: FnMut(&ImportProgress),
+{
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut progress = ImportProgress::default();
+
+    let mut report_scan = |scanned: usize| {
+        if scanned == 1 || scanned.is_multiple_of(32) {
+            progress.scanned = scanned;
+            on_progress(&progress);
+        }
+    };
+
+    match source {
+        ImportSource::AdobeDirs(dirs) => {
+            if dirs.is_empty() || !dirs.iter().any(|d| d.is_dir()) {
+                return Err("No existing Adobe CameraProfiles directories found.".to_string());
+            }
+            for adobe_root in dirs {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !adobe_root.is_dir() {
+                    continue;
+                }
+                let camera_dir = adobe_root.join("Camera");
+                if camera_dir.is_dir() {
+                    collect_dcps_recursive(&camera_dir, 0, &mut sources, cancel, &mut report_scan);
+                }
+                let adobe_std_dir = adobe_root.join("Adobe Standard");
+                if adobe_std_dir.is_dir() && !cancel.load(Ordering::Relaxed) {
+                    collect_dcps_flat(&adobe_std_dir, &mut sources);
+                    report_scan(sources.len());
+                }
+            }
+        }
+        ImportSource::Folder(dir) => {
+            if !dir.is_dir() {
+                return Err(format!("Folder does not exist: '{}'", dir.display()));
+            }
+            collect_dcps_recursive(dir, 0, &mut sources, cancel, &mut report_scan);
+        }
+        ImportSource::Files(files) => {
+            let mut valid = Vec::new();
+            for path in files {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    continue;
+                }
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_dcp_file_name)
+                {
+                    valid.push(path.clone());
+                }
+            }
+            valid.sort();
+            sources = valid;
+        }
+    }
+
+    progress.scanned = sources.len();
+    progress.total = sources.len();
+    on_progress(&progress);
+
+    let mut summary = ImportSummary::default();
+    if cancel.load(Ordering::Relaxed) {
+        summary.cancelled = true;
+        return Ok(summary);
+    }
+
+    let filter_supported =
+        options.supported_vendors_only && matches!(source, ImportSource::AdobeDirs(_));
+
+    let mut planned_sources: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut seen_vendors: HashMap<String, String> = HashMap::new();
+    let mut dry_vendors: BTreeSet<String> = BTreeSet::new();
+    let mut dry_models: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if options.dry_run {
+        collect_existing_library_models(library_root, &mut dry_vendors, &mut dry_models);
+    }
+
+    for (idx, src_path) in sources.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            break;
+        }
+
+        let current_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        progress.processed = idx;
+        progress.current_file = current_name;
+        on_progress(&progress);
+
+        let src_bytes = match fs::read(&src_path) {
+            Ok(b) => b,
+            Err(e) => {
+                summary.skipped += 1;
+                let msg = format!("SKIP (read failed): '{}': {e}", src_path.display());
+                summary.skipped_messages.push(msg.clone());
+                push_bounded_error(&mut summary.error_messages, msg);
+                progress.skipped = summary.skipped;
+                progress.processed = idx + 1;
+                on_progress(&progress);
+                continue;
+            }
+        };
+
+        let Some(ucm) = read_unique_camera_model(&src_bytes) else {
+            summary.skipped += 1;
+            let msg = format!("SKIP (no UniqueCameraModel 0xC614): {}", src_path.display());
+            summary.skipped_messages.push(msg.clone());
+            push_bounded_error(&mut summary.error_messages, msg);
+            progress.skipped = summary.skipped;
+            progress.processed = idx + 1;
+            on_progress(&progress);
+            continue;
+        };
+
+        let Some((parsed_vendor, model)) = vendor_and_model_from_ucm(&ucm) else {
+            summary.skipped += 1;
+            let msg = format!("SKIP (empty UniqueCameraModel): {}", src_path.display());
+            summary.skipped_messages.push(msg.clone());
+            push_bounded_error(&mut summary.error_messages, msg);
+            progress.skipped = summary.skipped;
+            progress.processed = idx + 1;
+            on_progress(&progress);
+            continue;
+        };
+
+        if filter_supported && !is_supported_canonical_vendor(&parsed_vendor) {
+            summary.skipped += 1;
+            progress.skipped = summary.skipped;
+            progress.processed = idx + 1;
+            on_progress(&progress);
+            continue;
+        }
+
+        let vendor = seen_vendors
+            .entry(parsed_vendor.to_ascii_lowercase())
+            .or_insert(parsed_vendor)
+            .clone();
+        let Some(file_name) = src_path.file_name() else {
+            summary.skipped += 1;
+            progress.skipped = summary.skipped;
+            progress.processed = idx + 1;
+            on_progress(&progress);
+            continue;
+        };
+
+        let dst_dir = library_root.join(&vendor).join(&model);
+        let dst_path = dst_dir.join(file_name);
+
+        if dst_path.exists() {
+            match files_have_equal_bytes(&dst_path, &src_bytes) {
+                Ok(true) => {
+                    summary.unchanged += 1;
+                    progress.unchanged = summary.unchanged;
+                }
+                Ok(false) => {
+                    summary.conflicts += 1;
+                    summary.conflict_messages.push(format!(
+                        "CONFLICT: '{}' differs from existing '{}'; kept existing",
+                        src_path.display(),
+                        dst_path.display()
+                    ));
+                    progress.conflicts = summary.conflicts;
+                }
+                Err(e) => {
+                    summary.skipped += 1;
+                    summary.skipped_messages.push(e.clone());
+                    push_bounded_error(&mut summary.error_messages, e);
+                    progress.skipped = summary.skipped;
+                }
+            }
+            progress.processed = idx + 1;
+            on_progress(&progress);
+            continue;
+        }
+
+        if let Some(prev_src) = planned_sources.get(&dst_path) {
+            match fs::read(prev_src) {
+                Ok(prev_bytes) if prev_bytes == src_bytes => {
+                    summary.unchanged += 1;
+                    progress.unchanged = summary.unchanged;
+                }
+                Ok(_) => {
+                    summary.conflicts += 1;
+                    summary.conflict_messages.push(format!(
+                        "CONFLICT: '{}' differs from planned '{}'; kept first",
+                        src_path.display(),
+                        dst_path.display()
+                    ));
+                    progress.conflicts = summary.conflicts;
+                }
+                Err(e) => {
+                    summary.skipped += 1;
+                    let msg = format!("Failed to read '{}': {e}", prev_src.display());
+                    summary.skipped_messages.push(msg.clone());
+                    push_bounded_error(&mut summary.error_messages, msg);
+                    progress.skipped = summary.skipped;
+                }
+            }
+            progress.processed = idx + 1;
+            on_progress(&progress);
+            continue;
+        }
+
+        if !options.dry_run {
+            if let Err(e) = fs::create_dir_all(&dst_dir) {
+                if e.kind() == ErrorKind::PermissionDenied {
+                    return Err(format!(
+                        "Permission denied creating directory '{}': {e}",
+                        dst_dir.display()
+                    ));
+                }
+                summary.skipped += 1;
+                let msg = format!("Failed to create directory '{}': {e}", dst_dir.display());
+                summary.skipped_messages.push(msg.clone());
+                push_bounded_error(&mut summary.error_messages, msg);
+                progress.skipped = summary.skipped;
+                progress.processed = idx + 1;
+                on_progress(&progress);
+                continue;
+            }
+            if let Err(e) = fs::write(&dst_path, &src_bytes) {
+                if e.kind() == ErrorKind::PermissionDenied {
+                    return Err(format!(
+                        "Permission denied writing '{}': {e}",
+                        dst_path.display()
+                    ));
+                }
+                summary.skipped += 1;
+                let msg = format!("Failed to write '{}': {e}", dst_path.display());
+                summary.skipped_messages.push(msg.clone());
+                push_bounded_error(&mut summary.error_messages, msg);
+                progress.skipped = summary.skipped;
+                progress.processed = idx + 1;
+                on_progress(&progress);
+                continue;
+            }
+        } else {
+            planned_sources.insert(dst_path, src_path);
+        }
+
+        summary.copied += 1;
+        dry_vendors.insert(vendor.clone());
+        dry_models.insert((vendor, model));
+        progress.copied = summary.copied;
+        progress.processed = idx + 1;
+        on_progress(&progress);
+    }
+
+    if options.dry_run {
+        summary.vendors = dry_vendors.len();
+        summary.models = dry_models.len();
+    } else if summary.copied > 0
+        || summary.unchanged > 0
+        || library_root.join(INDEX_FILENAME).is_file()
+    {
+        let (vendors, models) = rebuild_library_index(library_root)?;
+        summary.vendors = vendors;
+        summary.models = models;
+    }
+
+    Ok(summary)
 }
 
 /// Imports `.dcp` profiles from Adobe CameraRaw's `Camera/` and `Adobe Standard/`
@@ -492,149 +1072,17 @@ pub fn import_adobe_profiles(
             adobe_root.display()
         ));
     }
-
-    let mut sources = Vec::new();
-    let camera_dir = adobe_root.join("Camera");
-    if camera_dir.is_dir() {
-        collect_dcps_recursive(&camera_dir, &mut sources);
-    }
-    let adobe_std_dir = adobe_root.join("Adobe Standard");
-    if adobe_std_dir.is_dir() {
-        collect_dcps_flat(&adobe_std_dir, &mut sources);
-    }
-
-    let mut summary = ImportSummary::default();
-    let mut planned_sources: HashMap<PathBuf, PathBuf> = HashMap::new();
-    let mut seen_vendors: HashMap<String, String> = HashMap::new();
-    let mut dry_vendors: BTreeSet<String> = BTreeSet::new();
-    let mut dry_models: BTreeSet<(String, String)> = BTreeSet::new();
-
-    if dry_run && library_root.is_dir() {
-        if let Ok(v_entries) = fs::read_dir(library_root) {
-            for v_entry in v_entries.filter_map(Result::ok) {
-                let v_path = v_entry.path();
-                if !v_path.is_dir() {
-                    continue;
-                }
-                let Some(v_name) = v_path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if let Ok(m_entries) = fs::read_dir(&v_path) {
-                    for m_entry in m_entries.filter_map(Result::ok) {
-                        let m_path = m_entry.path();
-                        if !m_path.is_dir() {
-                            continue;
-                        }
-                        let Some(m_name) = m_path.file_name().and_then(|n| n.to_str()) else {
-                            continue;
-                        };
-                        let mut existing = Vec::new();
-                        collect_dcps_flat(&m_path, &mut existing);
-                        if !existing.is_empty() {
-                            dry_vendors.insert(v_name.to_string());
-                            dry_models.insert((v_name.to_string(), m_name.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for src_path in sources {
-        let src_bytes = fs::read(&src_path)
-            .map_err(|e| format!("Failed to read '{}': {e}", src_path.display()))?;
-        let Some(ucm) = read_unique_camera_model(&src_bytes) else {
-            summary.skipped += 1;
-            summary.skipped_messages.push(format!(
-                "SKIP (no UniqueCameraModel 0xC614): {}",
-                src_path.display()
-            ));
-            continue;
-        };
-        let Some((parsed_vendor, model)) = vendor_and_model_from_ucm(&ucm) else {
-            summary.skipped += 1;
-            summary.skipped_messages.push(format!(
-                "SKIP (empty UniqueCameraModel): {}",
-                src_path.display()
-            ));
-            continue;
-        };
-        let vendor = seen_vendors
-            .entry(parsed_vendor.to_ascii_lowercase())
-            .or_insert(parsed_vendor)
-            .clone();
-        let Some(file_name) = src_path.file_name() else {
-            summary.skipped += 1;
-            continue;
-        };
-
-        let dst_dir = library_root.join(&vendor).join(&model);
-        let dst_path = dst_dir.join(file_name);
-
-        if dst_path.exists() {
-            if files_have_equal_bytes(&dst_path, &src_bytes)? {
-                summary.unchanged += 1;
-            } else {
-                summary.conflicts += 1;
-                summary.conflict_messages.push(format!(
-                    "CONFLICT: '{}' differs from existing '{}'; kept existing",
-                    src_path.display(),
-                    dst_path.display()
-                ));
-            }
-            continue;
-        }
-
-        if let Some(prev_src) = planned_sources.get(&dst_path) {
-            let prev_bytes = fs::read(prev_src)
-                .map_err(|e| format!("Failed to read '{}': {e}", prev_src.display()))?;
-            if prev_bytes == src_bytes {
-                summary.unchanged += 1;
-            } else {
-                summary.conflicts += 1;
-                summary.conflict_messages.push(format!(
-                    "CONFLICT: '{}' differs from planned '{}'; kept first",
-                    src_path.display(),
-                    dst_path.display()
-                ));
-            }
-            continue;
-        }
-
-        summary.copied += 1;
-        dry_vendors.insert(vendor.clone());
-        dry_models.insert((vendor, model));
-
-        if dry_run {
-            planned_sources.insert(dst_path, src_path);
-        } else {
-            fs::create_dir_all(&dst_dir).map_err(|e| {
-                format!("Failed to create directory '{}': {e}", dst_dir.display())
-            })?;
-            fs::write(&dst_path, &src_bytes)
-                .map_err(|e| format!("Failed to write '{}': {e}", dst_path.display()))?;
-        }
-    }
-
-    if dry_run {
-        summary.vendors = dry_vendors.len();
-        summary.models = dry_models.len();
-    } else {
-        fs::create_dir_all(library_root).map_err(|e| {
-            format!(
-                "Failed to create library root '{}': {e}",
-                library_root.display()
-            )
-        })?;
-        let (tsv, vendors, models) = build_index_tsv_from_library(library_root)?;
-        let index_path = library_root.join(INDEX_FILENAME);
-        fs::write(&index_path, tsv)
-            .map_err(|e| format!("Failed to write '{}': {e}", index_path.display()))?;
-        summary.vendors = vendors;
-        summary.models = models;
-    }
-
-    Ok(summary)
+    let cancel = AtomicBool::new(false);
+    import_dcp_sources(
+        &ImportSource::AdobeDirs(vec![adobe_root.to_path_buf()]),
+        library_root,
+        ImportOptions {
+            supported_vendors_only: false,
+            dry_run,
+        },
+        &cancel,
+        |_| {},
+    )
 }
 
 #[cfg(test)]
@@ -886,7 +1334,11 @@ Sony ILCE-7M4\tSony/ILCE-7M4
         let sony_std = build_dcp_with_ucm(Some("Sony ILCE-7M4"), 0);
         let no_ucm = build_dcp_with_ucm(None, 0);
 
-        fs::write(cam_d300s.join("Nikon D300S Camera Neutral v4.dcp"), &d300s_neutral).unwrap();
+        fs::write(
+            cam_d300s.join("Nikon D300S Camera Neutral v4.dcp"),
+            &d300s_neutral,
+        )
+        .unwrap();
         fs::write(std_dir.join("Nikon D300S Adobe Standard.dcp"), &d300s_std).unwrap();
         fs::write(cam_sony.join("Sony ILCE-7M4 Adobe Standard.DCP"), &sony_std).unwrap();
         fs::write(cam_sony.join("broken_no_ucm.dcp"), &no_ucm).unwrap();
@@ -908,9 +1360,15 @@ Sony ILCE-7M4\tSony/ILCE-7M4
         assert_eq!(res1.skipped, 1);
         assert_eq!(res1.vendors, 2);
         assert_eq!(res1.models, 2);
-        assert!(lib.join("Nikon/D300S/Nikon D300S Camera Neutral v4.dcp").is_file());
-        assert!(lib.join("Nikon/D300S/Nikon D300S Adobe Standard.dcp").is_file());
-        assert!(lib.join("Sony/ILCE-7M4/Sony ILCE-7M4 Adobe Standard.DCP").is_file());
+        assert!(lib
+            .join("Nikon/D300S/Nikon D300S Camera Neutral v4.dcp")
+            .is_file());
+        assert!(lib
+            .join("Nikon/D300S/Nikon D300S Adobe Standard.dcp")
+            .is_file());
+        assert!(lib
+            .join("Sony/ILCE-7M4/Sony ILCE-7M4 Adobe Standard.DCP")
+            .is_file());
 
         let index_txt = fs::read_to_string(lib.join(INDEX_FILENAME)).unwrap();
         assert!(index_txt.starts_with('#'));
@@ -926,7 +1384,11 @@ Sony ILCE-7M4\tSony/ILCE-7M4
 
         // Modify source to create a conflict; existing must be preserved
         let modified = build_dcp_with_ucm(Some("Nikon D300S"), 9);
-        fs::write(cam_d300s.join("Nikon D300S Camera Neutral v4.dcp"), &modified).unwrap();
+        fs::write(
+            cam_d300s.join("Nikon D300S Camera Neutral v4.dcp"),
+            &modified,
+        )
+        .unwrap();
         let res3 = import_adobe_profiles(&adobe, &lib, false).unwrap();
         assert_eq!(res3.copied, 0);
         assert_eq!(res3.unchanged, 2);
@@ -955,5 +1417,320 @@ Sony ILCE-7M4\tSony/ILCE-7M4
         let resolved = idx.resolve_model_dir(&tmp, "OM Digital Solutions", "OM-1");
         assert_eq!(resolved.as_deref(), Some(om_dir.as_path()));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_folder_and_files_import_never_filter_vendors() {
+        let guard = make_temp_dir("rawpicker_dcp_folder_files");
+        let src_dir = guard.0.join("src");
+        let nested = src_dir.join("sub").join("deep");
+        let lib = guard.0.join("lib");
+        fs::create_dir_all(&nested).unwrap();
+
+        let fuji = build_dcp_with_ucm(Some("Fujifilm X-T5"), 0);
+        let nikon = build_dcp_with_ucm(Some("NIKON Z 8"), 0);
+        let leica = build_dcp_with_ucm(Some("M8 Digital Camera"), 0);
+
+        let f1 = src_dir.join("Fujifilm X-T5 Provia.dcp");
+        let f2 = nested.join("NIKON Z 8 Camera Standard.dcp");
+        let f3 = src_dir.join("Leica M8.DCP");
+        let ignored = src_dir.join("notes.txt");
+        fs::write(&f1, &fuji).unwrap();
+        fs::write(&f2, &nikon).unwrap();
+        fs::write(&f3, &leica).unwrap();
+        fs::write(&ignored, b"not a dcp").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut progress_events = 0usize;
+        let summary = import_dcp_sources(
+            &ImportSource::Folder(src_dir.clone()),
+            &lib,
+            ImportOptions {
+                supported_vendors_only: true,
+                dry_run: false,
+            },
+            &cancel,
+            |_| {
+                progress_events += 1;
+            },
+        )
+        .unwrap();
+
+        assert!(!summary.cancelled);
+        assert_eq!(summary.copied, 3);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.vendors, 3);
+        assert_eq!(summary.models, 3);
+        assert!(progress_events > 0);
+        assert!(lib.join("Fujifilm/X-T5/Fujifilm X-T5 Provia.dcp").is_file());
+        assert!(lib
+            .join("Nikon/Z 8/NIKON Z 8 Camera Standard.dcp")
+            .is_file());
+        assert!(lib.join("Leica/M8 Digital Camera/Leica M8.DCP").is_file());
+
+        // Multi-file import to fresh lib ignores non-.dcp and also ignores vendor filter
+        let lib2 = guard.0.join("lib2");
+        let summary2 = import_dcp_sources(
+            &ImportSource::Files(vec![f1, ignored]),
+            &lib2,
+            ImportOptions {
+                supported_vendors_only: true,
+                dry_run: false,
+            },
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary2.copied, 1);
+        assert_eq!(summary2.vendors, 1);
+        assert_eq!(summary2.models, 1);
+    }
+
+    #[test]
+    fn test_adobe_supported_vendors_only_filter() {
+        let guard = make_temp_dir("rawpicker_dcp_vendor_filter");
+        let adobe = guard.0.join("adobe");
+        let cam_dir = adobe.join("Camera");
+        let std_dir = adobe.join("Adobe Standard");
+        let lib = guard.0.join("lib");
+        fs::create_dir_all(&cam_dir).unwrap();
+        fs::create_dir_all(&std_dir).unwrap();
+
+        fs::write(
+            cam_dir.join("nikon.dcp"),
+            build_dcp_with_ucm(Some("Nikon Z 8"), 0),
+        )
+        .unwrap();
+        fs::write(
+            cam_dir.join("sony.dcp"),
+            build_dcp_with_ucm(Some("Sony ILCE-7M4"), 0),
+        )
+        .unwrap();
+        fs::write(
+            cam_dir.join("canon.dcp"),
+            build_dcp_with_ucm(Some("Canon EOS R5"), 0),
+        )
+        .unwrap();
+        fs::write(
+            cam_dir.join("oly.dcp"),
+            build_dcp_with_ucm(Some("OLYMPUS E-M1MarkIII"), 0),
+        )
+        .unwrap();
+        fs::write(
+            cam_dir.join("om.dcp"),
+            build_dcp_with_ucm(Some("OM Digital Solutions OM-1"), 0),
+        )
+        .unwrap();
+        fs::write(
+            std_dir.join("fuji.dcp"),
+            build_dcp_with_ucm(Some("Fujifilm X-T5"), 0),
+        )
+        .unwrap();
+        fs::write(
+            std_dir.join("pana.dcp"),
+            build_dcp_with_ucm(Some("Panasonic DC-S5"), 0),
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let summary = import_dcp_sources(
+            &ImportSource::AdobeDirs(vec![adobe]),
+            &lib,
+            ImportOptions {
+                supported_vendors_only: true,
+                dry_run: false,
+            },
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.copied, 5);
+        assert_eq!(summary.skipped, 2);
+        assert!(summary.error_messages.is_empty());
+        assert_eq!(summary.vendors, 5);
+        assert_eq!(summary.models, 5);
+        assert!(!lib.join("Fujifilm").exists());
+        assert!(!lib.join("Panasonic").exists());
+    }
+
+    #[test]
+    fn test_corrupt_single_file_skipped_without_abort_and_errors_capped() {
+        let guard = make_temp_dir("rawpicker_dcp_corrupt_skip");
+        let src = guard.0.join("src");
+        let lib = guard.0.join("lib");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("00_valid.dcp"),
+            build_dcp_with_ucm(Some("Nikon Z 8"), 0),
+        )
+        .unwrap();
+        for i in 0..25 {
+            fs::write(src.join(format!("01_corrupt_{i:02}.dcp")), b"CORRUPT").unwrap();
+        }
+        fs::write(
+            src.join("99_valid.dcp"),
+            build_dcp_with_ucm(Some("Canon EOS R5"), 0),
+        )
+        .unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let summary = import_dcp_sources(
+            &ImportSource::Folder(src),
+            &lib,
+            ImportOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.copied, 2);
+        assert_eq!(summary.skipped, 25);
+        assert_eq!(summary.error_messages.len(), MAX_ERROR_MESSAGES);
+        assert_eq!(summary.vendors, 2);
+        assert_eq!(summary.models, 2);
+    }
+
+    #[test]
+    fn test_import_cancellation_stops_cleanly() {
+        let guard = make_temp_dir("rawpicker_dcp_cancel");
+        let src = guard.0.join("src");
+        let lib = guard.0.join("lib");
+        fs::create_dir_all(&src).unwrap();
+
+        for i in 0..6 {
+            fs::write(
+                src.join(format!("cam_{i:02}.dcp")),
+                build_dcp_with_ucm(Some(&format!("Nikon Z {i}")), i as u8),
+            )
+            .unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let summary = import_dcp_sources(
+            &ImportSource::Folder(src),
+            &lib,
+            ImportOptions::default(),
+            &cancel,
+            |p| {
+                if p.copied >= 2 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(summary.cancelled);
+        assert_eq!(summary.copied, 2);
+        assert!(lib.join(INDEX_FILENAME).is_file());
+        assert_eq!(summary.vendors, 1);
+        assert_eq!(summary.models, 2);
+    }
+
+    #[test]
+    fn test_rebuild_library_index_atomic_and_stats() {
+        let guard = make_temp_dir("rawpicker_dcp_rebuild");
+        let lib = guard.0.join("lib");
+        let nikon_dir = lib.join("Nikon").join("Z 8");
+        let sony_dir = lib.join("Sony").join("ILCE-7M4");
+        fs::create_dir_all(&nikon_dir).unwrap();
+        fs::create_dir_all(&sony_dir).unwrap();
+
+        fs::write(
+            nikon_dir.join("z8_std.dcp"),
+            build_dcp_with_ucm(Some("NIKON Z 8"), 0),
+        )
+        .unwrap();
+        fs::write(
+            nikon_dir.join("z8_vivid.dcp"),
+            build_dcp_with_ucm(Some("Nikon Z 8"), 1),
+        )
+        .unwrap();
+        fs::write(
+            sony_dir.join("a7m4.dcp"),
+            build_dcp_with_ucm(Some("Sony ILCE-7M4"), 0),
+        )
+        .unwrap();
+
+        let (vendors, models) = rebuild_library_index(&lib).unwrap();
+        assert_eq!((vendors, models), (2, 2));
+        assert!(lib.join(INDEX_FILENAME).is_file());
+        assert!(!lib.join("index.tsv.tmp").exists());
+
+        let loaded = DcpLibraryIndex::load_from_root(&lib).unwrap();
+        assert_eq!(loaded.stats(), (2, 2));
+    }
+
+    #[test]
+    fn test_detect_adobe_sources_helpers() {
+        let guard = make_temp_dir("rawpicker_adobe_detect");
+        let prog_data = guard.0.join("ProgramData");
+        let app_data = guard.0.join("AppData");
+        let sys_cam = prog_data.join("Adobe/CameraRaw/CameraProfiles");
+        let usr_cam = app_data.join("Adobe/CameraRaw/CameraProfiles");
+        fs::create_dir_all(&sys_cam).unwrap();
+        fs::create_dir_all(&usr_cam).unwrap();
+
+        let win =
+            detect_windows_adobe_sources(Some(prog_data.as_os_str()), Some(app_data.as_os_str()));
+        assert_eq!(win.len(), 2);
+        assert!(!win[0].is_user_dir);
+        assert!(win[1].is_user_dir);
+
+        // macOS fallback to DNG Converter.app only when system CameraProfiles is absent
+        let mac_sys = guard.0.join("mac_sys_missing");
+        let mac_dng = guard.0.join("dng_converter");
+        let mac_home = guard.0.join("home");
+        fs::create_dir_all(&mac_dng).unwrap();
+        let mac1 = detect_macos_adobe_sources(&mac_sys, &mac_dng, Some(mac_home.as_os_str()));
+        assert_eq!(mac1.len(), 1);
+        assert_eq!(mac1[0].path, mac_dng);
+
+        fs::create_dir_all(&mac_sys).unwrap();
+        let mac2 = detect_macos_adobe_sources(&mac_sys, &mac_dng, Some(mac_home.as_os_str()));
+        assert_eq!(mac2.len(), 1);
+        assert_eq!(mac2[0].path, mac_sys);
+    }
+
+    #[test]
+    fn test_import_empty_or_unusable_folder_does_not_create_index() {
+        let guard = make_temp_dir("rawpicker_dcp_empty_import");
+        let empty_src = guard.0.join("empty_src");
+        let corrupt_src = guard.0.join("corrupt_src");
+        let lib = guard.0.join("lib");
+        fs::create_dir_all(&empty_src).unwrap();
+        fs::create_dir_all(&corrupt_src).unwrap();
+        fs::write(corrupt_src.join("broken.dcp"), b"not a valid dcp").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let empty_summary = import_dcp_sources(
+            &ImportSource::Folder(empty_src),
+            &lib,
+            ImportOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(empty_summary.copied, 0);
+        assert_eq!(empty_summary.unchanged, 0);
+        assert_eq!(empty_summary.vendors, 0);
+        assert_eq!(empty_summary.models, 0);
+        assert!(!lib.join(INDEX_FILENAME).exists());
+
+        let corrupt_summary = import_dcp_sources(
+            &ImportSource::Folder(corrupt_src),
+            &lib,
+            ImportOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(corrupt_summary.copied, 0);
+        assert_eq!(corrupt_summary.unchanged, 0);
+        assert_eq!(corrupt_summary.skipped, 1);
+        assert_eq!(corrupt_summary.vendors, 0);
+        assert_eq!(corrupt_summary.models, 0);
+        assert!(!lib.join(INDEX_FILENAME).exists());
     }
 }

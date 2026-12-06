@@ -667,7 +667,7 @@ fn post_token_endpoint(
     }
 }
 
-fn open_browser(url: &str) -> Result<(), String> {
+pub fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let spawn_res = Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
@@ -679,7 +679,7 @@ fn open_browser(url: &str) -> Result<(), String> {
 
     spawn_res
         .map(|_child| ())
-        .map_err(|e| format!("Failed to launch system browser for OAuth: {e}"))
+        .map_err(|e| format!("Failed to launch system browser: {e}"))
 }
 
 fn wait_for_loopback_callback(

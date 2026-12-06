@@ -42,6 +42,8 @@ pub struct UserPrefs {
     pub include_sidecars: bool,
     #[serde(default)]
     pub include_paired_jpg: bool,
+    #[serde(default)]
+    pub raw_use_dcp: bool,
 }
 
 impl Default for UserPrefs {
@@ -51,6 +53,7 @@ impl Default for UserPrefs {
             collision_policy: CollisionPolicy::Skip,
             include_sidecars: true,
             include_paired_jpg: false,
+            raw_use_dcp: false,
         }
     }
 }
@@ -142,6 +145,7 @@ mod tests {
         assert_eq!(prefs.collision_policy, CollisionPolicy::Skip);
         assert!(prefs.include_sidecars);
         assert!(!prefs.include_paired_jpg);
+        assert!(!prefs.raw_use_dcp);
     }
 
     #[test]
@@ -153,6 +157,7 @@ mod tests {
             collision_policy: CollisionPolicy::AutoRename,
             include_sidecars: false,
             include_paired_jpg: true,
+            raw_use_dcp: true,
         };
         save_prefs_to_path(&path, &expected).unwrap();
         let loaded = load_prefs_from_path(&path);
@@ -174,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_json_preserves_include_sidecars_true_default() {
+    fn partial_json_preserves_defaults_and_raw_use_dcp_compat() {
         let dir = unique_tmp_dir("partial");
         let partial = dir.join("partial.json");
         fs::write(&partial, r#"{"move_mode":"Copy"}"#).unwrap();
@@ -183,6 +188,15 @@ mod tests {
         assert_eq!(loaded.collision_policy, CollisionPolicy::Skip);
         assert!(loaded.include_sidecars);
         assert!(!loaded.include_paired_jpg);
+        assert!(!loaded.raw_use_dcp);
+
+        let with_dcp = UserPrefs {
+            raw_use_dcp: true,
+            ..loaded
+        };
+        save_prefs_to_path(&partial, &with_dcp).unwrap();
+        let reloaded = load_prefs_from_path(&partial);
+        assert!(reloaded.raw_use_dcp);
         let _ = fs::remove_dir_all(&dir); // Best-effort test dir cleanup.
     }
 
@@ -207,6 +221,7 @@ mod tests {
                     },
                     include_sidecars: i % 3 != 0,
                     include_paired_jpg: i % 2 == 1,
+                    raw_use_dcp: i % 2 == 0,
                 };
                 save_prefs_to_path(&p, &prefs)
             }));

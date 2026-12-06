@@ -10,7 +10,7 @@ pub use api::{ApiError, GDriveClient, RemoteFile, StorageQuota};
 pub use hash_cache::{CacheKey, CacheValue, DateSource, FileDigest, HashCache, LoadReport};
 pub use oauth::{
     account_status_from_paths, client_secret_path, delete_token, ensure_valid_token,
-    load_client_config, load_saved_account_status, load_token, parse_id_token_claims,
+    load_client_config, load_saved_account_status, load_token, open_browser, parse_id_token_claims,
     pkce_s256_challenge, refresh_access_token, run_installed_app_oauth, save_token,
     scope_grants_drive_file, token_path, AccountStatus, IdTokenClaims, InstalledClientConfig,
     StoredToken, DRIVE_FILE_SCOPE, GDRIVE_SCOPES,

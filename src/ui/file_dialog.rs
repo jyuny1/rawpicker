@@ -122,7 +122,7 @@ mod win32 {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
-    use windows::core::{implement, w, Error, Interface, PCWSTR, Result};
+    use windows::core::{implement, w, Error, Interface, Result, PCWSTR};
     use windows::Win32::Foundation::{BOOL, ERROR_CANCELLED, E_NOTIMPL, S_OK};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -240,11 +240,7 @@ mod win32 {
             Ok(())
         }
 
-        fn OnButtonClicked(
-            &self,
-            pfdc: Option<&IFileDialogCustomize>,
-            dwidctl: u32,
-        ) -> Result<()> {
+        fn OnButtonClicked(&self, pfdc: Option<&IFileDialogCustomize>, dwidctl: u32) -> Result<()> {
             if dwidctl == OPEN_THIS_FOLDER_BTN_ID {
                 if let Some(customize) = pfdc {
                     if let Ok(dialog) = customize.cast::<IFileDialog>() {
@@ -354,10 +350,7 @@ mod win32 {
             let show_res = dialog.Show(owner);
             let _ = dialog.Unadvise(cookie);
 
-            let custom_folder = picked_folder
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.take());
+            let custom_folder = picked_folder.lock().ok().and_then(|mut guard| guard.take());
 
             match show_res {
                 Ok(()) => {

@@ -1,11 +1,11 @@
 //! Custom-painted Obsidian Studio widgets (`DESIGN.md §7.2 & §7.3`).
 
 use egui::{
-    Align2, Color32, CornerRadius, Id, Mesh, Order, Pos2, Rect, Response, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2, epaint::Vertex, pos2, vec2,
+    epaint::Vertex, pos2, vec2, Align2, Color32, CornerRadius, Id, Mesh, Order, Pos2, Rect,
+    Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use super::icons::{Icon, paint_icon};
+use super::icons::{paint_icon, Icon};
 use super::theme::{self, font_inter_medium, font_inter_semibold, font_mono};
 
 /// Exact pixel width of a [`studio_segmented_control`] for layout centering.
@@ -21,7 +21,11 @@ pub fn studio_segmented_control_width<T: Copy + PartialEq>(
         .map(|&(_, icon, label)| {
             let text_w = ui
                 .painter()
-                .layout_no_wrap(label.to_owned(), font_inter_semibold(12.0), theme::ON_SURFACE)
+                .layout_no_wrap(
+                    label.to_owned(),
+                    font_inter_semibold(12.0),
+                    theme::ON_SURFACE,
+                )
                 .size()
                 .x;
             let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
@@ -65,7 +69,11 @@ pub fn studio_segmented_control<T: Copy + PartialEq>(
         let active = *current == val;
         let measured_w = ui
             .painter()
-            .layout_no_wrap(label.to_owned(), font_inter_semibold(12.0), theme::ON_SURFACE)
+            .layout_no_wrap(
+                label.to_owned(),
+                font_inter_semibold(12.0),
+                theme::ON_SURFACE,
+            )
             .size()
             .x;
         let text_galley = ui.painter().layout_no_wrap(
@@ -261,11 +269,8 @@ pub fn studio_cta_button(
         paint_icon(ui.painter(), ir, ic, fg);
         x += icon_w;
     }
-    ui.painter().galley(
-        pos2(x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
+    ui.painter()
+        .galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, fg);
     resp
 }
 
@@ -275,11 +280,19 @@ pub fn studio_icon_button(ui: &mut Ui, icon: Icon, active: bool, tooltip: &str) 
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
     let hovered = resp.hovered();
     let (bg, border, fg) = if active {
-        (theme::PRIMARY_TINT_BG, theme::PRIMARY_CONTAINER, theme::PRIMARY)
+        (
+            theme::PRIMARY_TINT_BG,
+            theme::PRIMARY_CONTAINER,
+            theme::PRIMARY,
+        )
     } else if hovered {
         (theme::SURFACE_HIGH, theme::OUTLINE, theme::ON_SURFACE)
     } else {
-        (theme::SURFACE_CONTAINER, theme::OUTLINE_VARIANT, theme::ON_SURFACE_VARIANT)
+        (
+            theme::SURFACE_CONTAINER,
+            theme::OUTLINE_VARIANT,
+            theme::ON_SURFACE_VARIANT,
+        )
     };
     ui.painter().rect(
         rect,
@@ -293,7 +306,12 @@ pub fn studio_icon_button(ui: &mut Ui, icon: Icon, active: bool, tooltip: &str) 
 }
 
 /// Compact pill toggle switch (`32×18px`) for the Overflow RAW Pipeline popover.
-pub fn studio_switch(ui: &mut Ui, on: &mut bool, accent: Color32, label_for_a11y: &str) -> Response {
+pub fn studio_switch(
+    ui: &mut Ui,
+    on: &mut bool,
+    accent: Color32,
+    label_for_a11y: &str,
+) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(32.0, 18.0), Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, label_for_a11y)
@@ -341,9 +359,7 @@ pub fn studio_slider(
             Sense::hover()
         },
     );
-    resp.widget_info(|| {
-        egui::WidgetInfo::slider(enabled, f64::from(*value), a11y_label)
-    });
+    resp.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(*value), a11y_label));
 
     let min = *range.start();
     let max = *range.end();
@@ -433,7 +449,7 @@ pub fn studio_kelvin_slider(
     enabled: bool,
     a11y_label: &str,
 ) -> Response {
-    use rawpicker::wb::{WB_TEMP_MAX_K, WB_TEMP_MIN_K, kelvin_to_slider_t, slider_t_to_kelvin};
+    use rawpicker::wb::{kelvin_to_slider_t, slider_t_to_kelvin, WB_TEMP_MAX_K, WB_TEMP_MIN_K};
 
     let desired_w = ui.available_width().max(60.0);
     let (rect, mut resp) = ui.allocate_exact_size(
@@ -620,7 +636,8 @@ pub fn show_studio_modal(
         .fixed_pos(screen.left_top())
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::MODAL_SCRIM);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, theme::MODAL_SCRIM);
             if resp.clicked() {
                 close_requested = true;
             }
@@ -671,17 +688,20 @@ pub fn show_studio_modal(
                                     );
                                 }
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if studio_icon_button(ui, Icon::Close, false, "Close").clicked() {
-                                    close_requested = true;
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if studio_icon_button(ui, Icon::Close, false, "Close").clicked()
+                                    {
+                                        close_requested = true;
+                                    }
+                                },
+                            );
                         });
                     });
 
                 // Header bottom 1px hairline
-                let (sep_rect, _) =
-                    ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+                let (sep_rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
                 ui.painter()
                     .rect_filled(sep_rect, CornerRadius::ZERO, theme::OUTLINE_VARIANT);
 
@@ -695,8 +715,7 @@ pub fn show_studio_modal(
                     });
 
                 // Footer top 1px hairline
-                let (fsep_rect, _) =
-                    ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+                let (fsep_rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
                 ui.painter()
                     .rect_filled(fsep_rect, CornerRadius::ZERO, theme::OUTLINE_VARIANT);
 
