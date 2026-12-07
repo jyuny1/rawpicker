@@ -2572,7 +2572,12 @@ mod tests {
         .expect("8-15 MOD air");
         let w = rep.wide_dof.expect("wide_dof");
         assert!(w.used_lens_table);
-        assert_eq!(w.focus_distance, Some(WideFocusDistance::FiniteM(0.16)));
+        match w.focus_distance {
+            Some(WideFocusDistance::FiniteM(d)) => {
+                assert!((d - 0.16).abs() < 1e-6, "focus_distance={d}");
+            }
+            other => panic!("expected FiniteM, got {other:?}"),
+        }
         let near = w.near_m.expect("near");
         let far = w.far_m.expect("far");
         assert!(near < 0.16 && far > 0.16, "near={near} far={far}");
@@ -2739,14 +2744,16 @@ mod tests {
 
     #[test]
     fn missing_focus_distance_still_computes_hyperfocal_and_ignores_wet_lens_on_wide() {
-        let mut exif = NikonExifSummary::default();
-        exif.vendor = Vendor::Canon;
-        exif.camera_model = Some("Canon EOS 5D Mark IV".to_owned());
-        exif.lens_model = Some("15mm".to_owned());
-        exif.f_number = Some(8.0);
-        exif.focal_length_mm = Some(15.0);
-        exif.focus_distance_m = None;
-        exif.image_dims_exif = Some((6720, 4480));
+        let exif = NikonExifSummary {
+            vendor: Vendor::Canon,
+            camera_model: Some("Canon EOS 5D Mark IV".to_owned()),
+            lens_model: Some("15mm".to_owned()),
+            f_number: Some(8.0),
+            focal_length_mm: Some(15.0),
+            focus_distance_m: None,
+            image_dims_exif: Some((6720, 4480)),
+            ..Default::default()
+        };
 
         let rep = analyze_optics_from_exif_with_port(
             &exif,
@@ -2796,15 +2803,17 @@ mod tests {
 
     #[test]
     fn macro_shot_with_air_port_preserves_underwater_dof() {
-        let mut exif = NikonExifSummary::default();
-        exif.vendor = Vendor::Nikon;
-        exif.camera_model = Some("NIKON Z 8".to_owned());
-        exif.lens_model = Some("NIKKOR Z MC 105mm f/2.8 VR S".to_owned());
-        exif.f_number = Some(16.0);
-        exif.focal_length_mm = Some(105.0);
-        exif.focal_length_35mm = Some(105.0);
-        exif.focus_distance_m = Some(0.29);
-        exif.image_dims_exif = Some((8256, 5504));
+        let exif = NikonExifSummary {
+            vendor: Vendor::Nikon,
+            camera_model: Some("NIKON Z 8".to_owned()),
+            lens_model: Some("NIKKOR Z MC 105mm f/2.8 VR S".to_owned()),
+            f_number: Some(16.0),
+            focal_length_mm: Some(105.0),
+            focal_length_35mm: Some(105.0),
+            focus_distance_m: Some(0.29),
+            image_dims_exif: Some((8256, 5504)),
+            ..Default::default()
+        };
 
         let with_air_port = analyze_optics_from_exif_with_port(
             &exif,
@@ -2835,15 +2844,17 @@ mod tests {
 
     #[test]
     fn standard_50mm_stays_standard_with_session_plus10_wet_lens() {
-        let mut exif = NikonExifSummary::default();
-        exif.vendor = Vendor::Nikon;
-        exif.camera_model = Some("NIKON Z 8".to_owned());
-        exif.lens_model = Some("NIKKOR Z 24-50mm f/4-6.3".to_owned());
-        exif.f_number = Some(6.3);
-        exif.focal_length_mm = Some(50.0);
-        exif.focal_length_35mm = Some(50.0);
-        exif.focus_distance_m = Some(7.37);
-        exif.image_dims_exif = Some((8256, 5504));
+        let exif = NikonExifSummary {
+            vendor: Vendor::Nikon,
+            camera_model: Some("NIKON Z 8".to_owned()),
+            lens_model: Some("NIKKOR Z 24-50mm f/4-6.3".to_owned()),
+            f_number: Some(6.3),
+            focal_length_mm: Some(50.0),
+            focal_length_35mm: Some(50.0),
+            focus_distance_m: Some(7.37),
+            image_dims_exif: Some((8256, 5504)),
+            ..Default::default()
+        };
 
         let rep = analyze_optics_from_exif_with_port(
             &exif,
