@@ -83,7 +83,7 @@
 - **2 秒验证可救性**：右侧 `Tone` 面板基于完整 RAW 数据实时调节色温（`2000K`–`50000K`）、曝光、对比度、高光、阴影、白色与黑色。随手拉一下就能确认暗部细节是否健在、色彩能否自然还原，随即果断按 `P` 保留或 `X` 淘汰。
 - **高光过曝／暗部死黑警示（`[C]`）**：按 `C` 立即高亮标出已经溢出的死白（红）与死黑（蓝）区域，无需凭感觉猜测。
 - **一键对比机身预览（`[R]`）**：随时按 `R` 在“实时 RAW 渲染”与“机身内嵌 JPEG”之间切换对照。
-- **可选配相机色彩配置文件（`.dcp`）与 3D LUT（`.cube`，均默认关闭）**：`Camera Matching DCP` 与 `3D LUT` **默认均关闭**（不影响快速过片与验焦流程）；如果希望还原 Lightroom 色彩或预览个人调色风格，可直接从顶部工具栏导入并切换原厂／Adobe `.dcp` 配置文件与标准 `.cube` 3D LUT（全品牌通用、支持 `DCP + sRGB LUT` 两段叠加，同时也支持机身校准 RAW LUT，详见下方步骤）。
+- **可选配相机色彩配置文件（`.dcp`）与自定义 3D LUT（`.cube`，均默认关闭）**：`Camera Matching DCP` 与 `3D LUT` **默认均关闭**（不影响快速过片与验焦流程）；如果希望还原 Lightroom 色彩或预览个人调色风格，可直接从顶部工具栏导入原厂／Adobe `.dcp`（自动匹配 RAW EXIF 记录的机身色彩风格），并按需选用标准 sRGB 创意 `.cube` LUT（全品牌通用、支持 `DCP + sRGB LUT` 叠加）或机身校准 `[RAW]` `.cube` LUT，重启后自动记住你的选择（详见下方步骤）。
 
 > **与 Lightroom 的衔接方式**：右侧 `Tone` 试调仅用于选片时的实时判断及 `Export JPG` 导出，**不会改动原始 RAW，也不会写入 Lightroom `.xmp` 星级或修图参数**，保证导入 Lightroom 的是完全干净的原文件。
 
@@ -124,7 +124,7 @@
 
 ![顶部工具栏切换相机 DCP 色彩配置文件](docs/images/dcp-profile-picker.png)
 
-3. **看图时实时切换色彩风格与 3D LUT**：导入完成后，顶部工具栏会变为 **`DCP: Auto`** 下拉菜单（可随时在 `Off`、`Auto` 与各机身配置文件间切换）；旁边的 **`LUT: Off`** 下拉菜单支持在应用内直接导入（`Import .cube LUT...`）并切换任意标准 sRGB `.cube` 创意 LUT（与 DCP 或线性矩阵无缝叠加，并同步应用于 `Export JPG`），也支持按机身自动匹配机身校准 RAW LUT。
+3. **看图时实时切换色彩风格与自定义 3D LUT**：导入完成后，**`DCP`** 下拉菜单会自动匹配每张 RAW 文件 EXIF 中记录的机身色彩配置（Nikon `Picture Control`／Sony `Creative Style`／Canon `Picture Style`／Olympus & OM SYSTEM `Picture Mode`），并直接在顶部工具栏显示当前匹配名称（如 `DCP: Standard`、`DCP: FL`、`DCP: Natural`），可随时在 `Off`、`Match Camera EXIF` 及各机身手动覆盖配置间切换；旁边的 **`LUT: Off`** 下拉菜单专用于用户自选的标准 sRGB 创意 `.cube` LUT（全品牌通用，叠加在 DCP 或线性矩阵之后并同步应用于 `Export JPG`）或机身校准 `[RAW]` `.cube` LUT（如 Nikon Z8 的 `NX_Studio.cube`），默认关闭、无模糊的 Auto 模式，并会在重启后记住你选择的 `.cube` LUT。
 
 ---
 
@@ -156,10 +156,10 @@
 
 | 品牌与格式 | 代表支持机型 | 选片体验与原生支持 | 已知限制与回退说明 |
 | --- | --- | --- | --- |
-| **Nikon** (`.NEF`) | **Z 微单**：`Z 8`、`Z 9`、`Z 6_2`、`Zf`、`Zfc`、`Z30`、`Z50`、`ZR` 等<br>**单反**：`D850`、`D750`、`D500`、`Df`、`D7000`–`D7500`、`D3`/`D700`/`D300` 等 | 12/14-bit 无损与有损高速解码、Z/单反原厂对焦框与合焦状态、`.dcp` 与 NX Studio `.cube` 自动匹配、Z8/Z9 暗部黑电平自动检测与无损修复、内置微距镜头参数（`Z MC 50`/`105` 等） | 高效率 RAW（`HE` / `HE*`）不走高速解码路径，将交由兼容引擎或安全回退显示内嵌 JPEG 预览 |
+| **Nikon** (`.NEF`) | **Z 微单**：`Z 8`、`Z 9`、`Z 6_2`、`Zf`、`Zfc`、`Z30`、`Z50`、`ZR` 等<br>**单反**：`D850`、`D750`、`D500`、`Df`、`D7000`–`D7500`、`D3`/`D700`/`D300` 等 | 12/14-bit 无损与有损高速解码、Z/单反原厂对焦框与合焦状态、按 `Picture Control` 自动匹配 `.dcp`、支持 NX Studio `[RAW]` `.cube` LUT、Z8/Z9 暗部黑电平自动检测与无损修复、内置微距镜头参数（`Z MC 50`/`105` 等） | 高效率 RAW（`HE` / `HE*`）不走高速解码路径，将交由兼容引擎或安全回退显示内嵌 JPEG 预览 |
 | **Sony** (`.ARW`) | **Alpha / ZV / 电影机**：`ILCE-7RM5`、`7SM3`、`7M4`、`6xxx`、`ZV-*`、`FX3`、`FX30`、`NEX-*` 等<br>**单反 / 单电**：`SLT-*`、`DSLR-*` | 无损压缩、未压缩 16-bit、ARW2 高速解码；精确 AF 框与有效光圈读取；按 `CreativeStyle` 自动匹配 `.dcp`；内置 `FE 90mm`/`50mm` 微距镜头参数 | 老款 `DSC-R1` 不走未压缩高速路径，改由内置兼容引擎处理 |
 | **Canon** (`.CR2`, `.CR3`) | **EOS R / M 微单**：`R1`、`R3`、`R5`、`R6`、`R7`、`R8`、`R10`、`R50`、`R100`、`RP`、`R`、`M*`<br>**EOS 单反**：`1D X`、`5D`、`6D`、`7D`、`70D`–`90D`、Rebel / Kiss 等 | CR2 与 CR3 无损高速解码、多点合焦合并主对焦框、按 `PictureStyle` 自动匹配 `.dcp`、内置 `RF 100mm`/`EF 100mm` 微距镜头参数 | `C-RAW`（有损压缩）不走高速解码路径，将交由兼容引擎或回退显示内嵌 JPEG 预览 |
-| **Olympus /<br>OM SYSTEM** (`.ORF`) | **M4/3 微单**：`OM-1`、`OM-5`、`E-M1*`、`E-M5*`、`E-P*`、`PEN-F` 等<br>**4/3 单反**：`E-1`、`E-3`、`E-5`、`E-30`、`E-300` | 12/14-bit 无损与 12-bit Packed 高速解码、原厂 AF 目标点、`.dcp` 支持、微距有效光圈估算、内置 `M.Zuiko 90mm`/`60mm`/`30mm` 微距镜头参数 | 非标准 2×2 Bayer 或未支持格式将自动安全回退显示内嵌 JPEG 预览 |
+| **Olympus /<br>OM SYSTEM** (`.ORF`) | **M4/3 微单**：`OM-1`、`OM-5`、`E-M1*`、`E-M5*`、`E-P*`、`PEN-F` 等<br>**4/3 单反**：`E-1`、`E-3`、`E-5`、`E-30`、`E-300` | 12/14-bit 无损与 12-bit Packed 高速解码、原厂 AF 目标点、按 `Picture Mode` 自动匹配 `.dcp`、微距有效光圈估算、内置 `M.Zuiko 90mm`/`60mm`/`30mm` 微距镜头参数 | 非标准 2×2 Bayer 或未支持格式将自动安全回退显示内嵌 JPEG 预览 |
 
 ---
 
@@ -214,8 +214,8 @@
 配置文件库路径与环境变量 `RAWPICKER_PROFILES` 详情请参阅 [`docs/dcp-library.md`](docs/dcp-library.md)。
 
 ### 导入与制作 `.cube` 3D LUT（全品牌标准 sRGB LUT 与机身校准 RAW LUT）
-- **标准 sRGB 创意 `.cube` LUT（全相机品牌通用，默认关闭）**：点击顶部工具栏 **`LUT: Off` → `Import .cube LUT...`** 即可导入任意标准 3D `.cube` 文件（保存至 `<profiles>/luts/`，也可通过 `Open LUT Folder...` 放入后点击 `Rescan LUTs`）。采用两段式管线（`DCP 或线性矩阵 → sRGB 3D LUT`），可与相机配置文件自由叠加，实时预览与 `Export JPG` 完全一致。
-- **机身校准 RAW `.cube` LUT（如 Nikon NX Studio 优化校准）**：使用 `clut_tool` 可将任意 Nikon NX Studio 优化校准（含自定义创意优化校准）提取为机身专属 RAW `.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937` 个色块、`shaper_gamma=2.2`、`wb_applied_cam_rgb`）：
+- **标准 sRGB 创意 `.cube` LUT（全相机品牌通用，默认关闭）**：点击顶部工具栏 **`LUT: Off` → `Import .cube LUT...`** 即可导入任意标准 3D `.cube` 文件（保存至 `<profiles>/luts/`，也可通过 `Open LUT Folder...` 放入后点击 `Rescan LUTs`）。采用两段式管线（`DCP 或线性矩阵 → sRGB 3D LUT`），可与相机配置文件自由叠加，实时预览与 `Export JPG` 完全一致，且重启后会自动记住选择。
+- **机身校准 `[RAW]` `.cube` LUT（如 Nikon NX Studio 优化校准）**：使用 `clut_tool` 可将任意 Nikon NX Studio 优化校准（含自定义创意优化校准）提取为机身专属 RAW `.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937` 个色块、`shaper_gamma=2.2`、`wb_applied_cam_rgb`）：
 1. 从模板 NEF 生成 HALD CLUT `.NEF`：
    ```bash
    cargo run --release --bin clut_tool -- generate --template <template.NEF> --out <hald.NEF>
@@ -225,7 +225,7 @@
    ```bash
    cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. 通过 **`LUT` → `Import .cube LUT...`** 导入（自动归档至 `<profiles>/<Vendor>/<Model>/<name>.cube`），在 `LUT: Auto` 模式下仅严格匹配对应机身型号的照片。
+4. 通过 **`LUT` → `Import .cube LUT...`** 导入（自动归档至 `<profiles>/<Vendor>/<Model>/<name>.cube`），在 `LUT` 菜单中选中 `<name> [RAW]` 即可启用并跨重启记住；查看其他机身型号照片时会自动安全旁路。
 
 </details>
 

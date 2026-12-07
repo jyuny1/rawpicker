@@ -20,7 +20,10 @@ pub fn vendor_from_make(make: &str) -> Vendor {
         Vendor::Sony
     } else if lower.contains("canon") {
         Vendor::Canon
-    } else if lower.contains("olympus") || lower.contains("om digital") {
+    } else if lower.contains("olympus")
+        || lower.contains("om digital")
+        || lower.contains("om system")
+    {
         Vendor::Olympus
     } else {
         Vendor::Other
@@ -243,6 +246,8 @@ mod tests {
         assert_eq!(vendor_from_make("Sony Corporation"), Vendor::Sony);
         assert_eq!(vendor_from_make("Canon"), Vendor::Canon);
         assert_eq!(vendor_from_make("OM Digital Solutions"), Vendor::Olympus);
+        assert_eq!(vendor_from_make("OM System"), Vendor::Olympus);
+        assert_eq!(vendor_from_make("OM SYSTEM"), Vendor::Olympus);
         assert_eq!(vendor_from_make("OLYMPUS CORPORATION"), Vendor::Olympus);
         assert_eq!(vendor_from_make(""), Vendor::Other);
     }

@@ -1026,20 +1026,24 @@ pub fn library_model_dir(root: &Path, make: &str, model: &str) -> Option<PathBuf
     index.resolve_model_dir(root, make, model)
 }
 
-fn picture_control_look_name(picture_control_base: Option<&str>) -> &'static str {
+fn nikon_picture_control_suffixes(picture_control_base: Option<&str>) -> &'static [&'static str] {
     let Some(raw) = picture_control_base else {
-        return "Standard";
+        return &[" camera standard.dcp"];
     };
     match raw.trim().to_ascii_uppercase().as_str() {
-        "STANDARD" => "Standard",
-        "NEUTRAL" => "Neutral",
-        "VIVID" => "Vivid",
-        "LANDSCAPE" => "Landscape",
-        "PORTRAIT" => "Portrait",
-        "FLAT" => "Flat",
-        "MONOCHROME" => "Monochrome",
-        "RICH TONE PORTRAIT" => "Rich Tone Portrait",
-        _ => "Standard",
+        "STANDARD" => &[" camera standard.dcp"],
+        "NEUTRAL" => &[" camera neutral.dcp"],
+        "VIVID" => &[" camera vivid.dcp"],
+        "LANDSCAPE" => &[" camera landscape.dcp"],
+        "PORTRAIT" => &[" camera portrait.dcp"],
+        "FLAT" => &[" camera flat.dcp"],
+        "MONOCHROME" => &[" camera monochrome.dcp"],
+        "DEEP TONE MONOCHROME" => {
+            &[" camera deep tone monochrome.dcp", " camera monochrome.dcp"]
+        }
+        "FLAT MONOCHROME" => &[" camera flat monochrome.dcp", " camera monochrome.dcp"],
+        "RICH TONE PORTRAIT" => &[" camera rich tone portrait.dcp"],
+        _ => &[" camera standard.dcp"],
     }
 }
 
@@ -1062,6 +1066,41 @@ fn sony_creative_style_suffixes(creative_style: Option<&str>) -> &'static [&'sta
         "LIGHT" => &[" camera light.dcp"],
         "CLEAR" => &[" camera clear.dcp"],
         _ => &[" camera st.dcp", " camera standard.dcp"],
+    }
+}
+
+fn canon_picture_style_suffixes(picture_style: Option<&str>) -> &'static [&'static str] {
+    let Some(raw) = picture_style else {
+        return &[" camera standard.dcp"];
+    };
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "STANDARD" => &[" camera standard.dcp"],
+        "PORTRAIT" => &[" camera portrait.dcp"],
+        "LANDSCAPE" => &[" camera landscape.dcp"],
+        "NEUTRAL" => &[" camera neutral.dcp"],
+        "FAITHFUL" => &[" camera faithful.dcp"],
+        "MONOCHROME" => &[" camera monochrome.dcp"],
+        "FINE DETAIL" => &[" camera fine detail.dcp"],
+        _ => &[" camera standard.dcp"],
+    }
+}
+
+fn olympus_picture_mode_suffixes(picture_mode: Option<&str>) -> &'static [&'static str] {
+    let Some(raw) = picture_mode else {
+        return &[" camera natural.dcp"];
+    };
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "NATURAL" => &[" camera natural.dcp"],
+        "VIVID" => &[" camera vivid.dcp"],
+        "MUTED" => &[" camera muted.dcp"],
+        "PORTRAIT" | "E-PORTRAIT" => &[" camera portrait.dcp"],
+        "I-ENHANCE" => &[" camera i-enhance.dcp"],
+        "MONOTONE"
+        | "MONOCHROME PROFILE 1"
+        | "MONOCHROME PROFILE 2"
+        | "MONOCHROME PROFILE 3" => &[" camera monotone.dcp", " camera monochrome.dcp"],
+        "FLAT" => &[" camera flat.dcp"],
+        _ => &[" camera natural.dcp"],
     }
 }
 
@@ -1245,22 +1284,37 @@ pub fn find_camera_dcp_in_root(
     }
 
     let mut suffixes = Vec::with_capacity(8);
-    if vendor_from_make(make) == Vendor::Sony {
-        for &cand in sony_creative_style_suffixes(picture_control_base) {
-            push_dcp_suffix_variants(&mut suffixes, cand);
+    match vendor_from_make(make) {
+        Vendor::Sony => {
+            for &cand in sony_creative_style_suffixes(picture_control_base) {
+                push_dcp_suffix_variants(&mut suffixes, cand);
+            }
+            push_dcp_suffix_variants(&mut suffixes, " camera standard.dcp");
+            push_dcp_suffix_variants(&mut suffixes, " camera st.dcp");
+            suffixes.push(" adobe standard.dcp".to_string());
         }
-        push_dcp_suffix_variants(&mut suffixes, " camera standard.dcp");
-        push_dcp_suffix_variants(&mut suffixes, " camera st.dcp");
-        suffixes.push(" adobe standard.dcp".to_string());
-    } else {
-        let look = picture_control_look_name(picture_control_base);
-        suffixes.push(format!(" camera {look} v4.dcp").to_ascii_lowercase());
-        suffixes.push(format!(" camera {look}.dcp").to_ascii_lowercase());
-        if look != "Standard" {
-            suffixes.push(" camera standard v4.dcp".to_string());
-            suffixes.push(" camera standard.dcp".to_string());
+        Vendor::Canon => {
+            for &cand in canon_picture_style_suffixes(picture_control_base) {
+                push_dcp_suffix_variants(&mut suffixes, cand);
+            }
+            push_dcp_suffix_variants(&mut suffixes, " camera standard.dcp");
+            suffixes.push(" adobe standard.dcp".to_string());
         }
-        suffixes.push(" adobe standard.dcp".to_string());
+        Vendor::Olympus => {
+            for &cand in olympus_picture_mode_suffixes(picture_control_base) {
+                push_dcp_suffix_variants(&mut suffixes, cand);
+            }
+            push_dcp_suffix_variants(&mut suffixes, " camera natural.dcp");
+            push_dcp_suffix_variants(&mut suffixes, " camera standard.dcp");
+            suffixes.push(" adobe standard.dcp".to_string());
+        }
+        Vendor::Nikon | Vendor::Other => {
+            for &cand in nikon_picture_control_suffixes(picture_control_base) {
+                push_dcp_suffix_variants(&mut suffixes, cand);
+            }
+            push_dcp_suffix_variants(&mut suffixes, " camera standard.dcp");
+            suffixes.push(" adobe standard.dcp".to_string());
+        }
     }
 
     for suffix in &suffixes {
@@ -1602,22 +1656,54 @@ mod tests {
 
     #[test]
     fn test_picture_control_look_name_mapping() {
-        assert_eq!(picture_control_look_name(Some("standard")), "Standard");
-        assert_eq!(picture_control_look_name(Some("NEUTRAL")), "Neutral");
-        assert_eq!(picture_control_look_name(Some("Vivid")), "Vivid");
-        assert_eq!(picture_control_look_name(Some("LANDSCAPE")), "Landscape");
-        assert_eq!(picture_control_look_name(Some("PORTRAIT")), "Portrait");
-        assert_eq!(picture_control_look_name(Some("FLAT")), "Flat");
-        assert_eq!(picture_control_look_name(Some("MONOCHROME")), "Monochrome");
         assert_eq!(
-            picture_control_look_name(Some("Rich Tone Portrait")),
-            "Rich Tone Portrait"
+            nikon_picture_control_suffixes(Some("standard")),
+            &[" camera standard.dcp"]
         );
         assert_eq!(
-            picture_control_look_name(Some("CUSTOM_UNKNOWN")),
-            "Standard"
+            nikon_picture_control_suffixes(Some("NEUTRAL")),
+            &[" camera neutral.dcp"]
         );
-        assert_eq!(picture_control_look_name(None), "Standard");
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("Vivid")),
+            &[" camera vivid.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("LANDSCAPE")),
+            &[" camera landscape.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("PORTRAIT")),
+            &[" camera portrait.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("FLAT")),
+            &[" camera flat.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("MONOCHROME")),
+            &[" camera monochrome.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("Deep Tone Monochrome")),
+            &[" camera deep tone monochrome.dcp", " camera monochrome.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("Flat Monochrome")),
+            &[" camera flat monochrome.dcp", " camera monochrome.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("Rich Tone Portrait")),
+            &[" camera rich tone portrait.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(Some("CUSTOM_UNKNOWN")),
+            &[" camera standard.dcp"]
+        );
+        assert_eq!(
+            nikon_picture_control_suffixes(None),
+            &[" camera standard.dcp"]
+        );
     }
 
     #[test]
@@ -1926,6 +2012,161 @@ mod tests {
         assert_eq!(
             find_camera_dcp_in_root(&root, "SONY", "ILCE-7SM3", None, Some("FL")),
             Some(a7s3_dir.join("Sony ILCE-7SM3 Camera Standard.dcp"))
+        );
+    }
+
+    #[test]
+    fn test_canon_olympus_and_nikon_monochrome_dcp_matching() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "rawpicker_dcp_multi_vendor_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let _guard = TempDirGuard(root.clone());
+
+        let r5_dir = root.join("Canon").join("EOS R5");
+        let om1_dir = root.join("OM Digital Solutions").join("OM-1");
+        let z8_dir = root.join("Nikon").join("Z 8");
+        let d850_dir = root.join("Nikon").join("D850");
+        fs::create_dir_all(&r5_dir).unwrap();
+        fs::create_dir_all(&om1_dir).unwrap();
+        fs::create_dir_all(&z8_dir).unwrap();
+        fs::create_dir_all(&d850_dir).unwrap();
+
+        // Canon EOS R5: Faithful + Standard + Adobe Standard (no Fine Detail)
+        fs::write(r5_dir.join("Canon EOS R5 Camera Faithful.dcp"), b"").unwrap();
+        fs::write(r5_dir.join("Canon EOS R5 Camera Standard v4.dcp"), b"").unwrap();
+        fs::write(r5_dir.join("Canon EOS R5 Camera Standard.dcp"), b"").unwrap();
+        fs::write(r5_dir.join("Canon EOS R5 Adobe Standard.dcp"), b"").unwrap();
+
+        // OM-1: Natural + Muted + Monotone + Adobe Standard (no i-Enhance, no Camera Standard)
+        fs::write(
+            om1_dir.join("OM Digital Solutions OM-1 Camera Natural.dcp"),
+            b"",
+        )
+        .unwrap();
+        fs::write(
+            om1_dir.join("OM Digital Solutions OM-1 Camera Muted.dcp"),
+            b"",
+        )
+        .unwrap();
+        fs::write(
+            om1_dir.join("OM Digital Solutions OM-1 Camera Monotone.dcp"),
+            b"",
+        )
+        .unwrap();
+        fs::write(
+            om1_dir.join("OM Digital Solutions OM-1 Adobe Standard.dcp"),
+            b"",
+        )
+        .unwrap();
+
+        // Nikon Z 8: Deep Tone Monochrome + Monochrome + Standard
+        fs::write(z8_dir.join("NIKON Z 8 Camera Deep Tone Monochrome.dcp"), b"").unwrap();
+        fs::write(z8_dir.join("NIKON Z 8 Camera Monochrome.dcp"), b"").unwrap();
+        fs::write(z8_dir.join("NIKON Z 8 Camera Standard.dcp"), b"").unwrap();
+
+        // Nikon D850: Monochrome + Standard (no Deep Tone Monochrome / Flat Monochrome)
+        fs::write(d850_dir.join("Nikon D850 Camera Monochrome.dcp"), b"").unwrap();
+        fs::write(d850_dir.join("Nikon D850 Camera Standard.dcp"), b"").unwrap();
+
+        fs::write(
+            root.join("index.tsv"),
+            "# UniqueCameraModel\tVendor/Model\n\
+             Canon EOS R5\tCanon/EOS R5\n\
+             OM Digital Solutions OM-1\tOM Digital Solutions/OM-1\n\
+             NIKON Z 8\tNikon/Z 8\n\
+             Nikon D850\tNikon/D850\n",
+        )
+        .unwrap();
+
+        // Canon: Faithful matches directly
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "Canon", "Canon EOS R5", None, Some("Faithful")),
+            Some(r5_dir.join("Canon EOS R5 Camera Faithful.dcp"))
+        );
+        // Canon: Fine Detail absent -> falls back to Camera Standard v4 (not Adobe Standard)
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "Canon", "Canon EOS R5", None, Some("Fine Detail")),
+            Some(r5_dir.join("Canon EOS R5 Camera Standard v4.dcp"))
+        );
+        // Canon: User Def. 1 -> Camera Standard v4
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "Canon", "Canon EOS R5", None, Some("User Def. 1")),
+            Some(r5_dir.join("Canon EOS R5 Camera Standard v4.dcp"))
+        );
+
+        // Olympus / OM System: Natural, Muted, Monotone, and Monochrome Profile 1
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "OM Digital Solutions", "OM-1", None, Some("Natural")),
+            Some(om1_dir.join("OM Digital Solutions OM-1 Camera Natural.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "OM System", "OM-1", None, Some("Muted")),
+            Some(om1_dir.join("OM Digital Solutions OM-1 Camera Muted.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "OM System", "OM-1", None, Some("Monotone")),
+            Some(om1_dir.join("OM Digital Solutions OM-1 Camera Monotone.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(
+                &root,
+                "OM Digital Solutions",
+                "OM-1",
+                None,
+                Some("Monochrome Profile 1")
+            ),
+            Some(om1_dir.join("OM Digital Solutions OM-1 Camera Monotone.dcp"))
+        );
+        // Olympus / OM System: i-Enhance absent -> falls back to Camera Natural (not Adobe Standard)
+        assert_eq!(
+            find_camera_dcp_in_root(&root, "OM System", "OM-1", None, Some("i-Enhance")),
+            Some(om1_dir.join("OM Digital Solutions OM-1 Camera Natural.dcp"))
+        );
+
+        // Nikon: Deep Tone Monochrome matches directly when present
+        assert_eq!(
+            find_camera_dcp_in_root(
+                &root,
+                "NIKON CORPORATION",
+                "NIKON Z 8",
+                None,
+                Some("Deep Tone Monochrome")
+            ),
+            Some(z8_dir.join("NIKON Z 8 Camera Deep Tone Monochrome.dcp"))
+        );
+        // Nikon: Deep Tone Monochrome / Flat Monochrome fall back to Camera Monochrome before Camera Standard
+        assert_eq!(
+            find_camera_dcp_in_root(
+                &root,
+                "NIKON CORPORATION",
+                "NIKON D850",
+                None,
+                Some("Deep Tone Monochrome")
+            ),
+            Some(d850_dir.join("Nikon D850 Camera Monochrome.dcp"))
+        );
+        assert_eq!(
+            find_camera_dcp_in_root(
+                &root,
+                "NIKON CORPORATION",
+                "NIKON D850",
+                None,
+                Some("Flat Monochrome")
+            ),
+            Some(d850_dir.join("Nikon D850 Camera Monochrome.dcp"))
         );
     }
 

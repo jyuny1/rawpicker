@@ -324,16 +324,34 @@ pub fn studio_switch(
     accent: Color32,
     label_for_a11y: &str,
 ) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(32.0, 18.0), Sense::click());
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(32.0, 18.0), sense);
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, label_for_a11y)
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, label_for_a11y)
     });
-    if resp.clicked() {
+    if enabled && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    let track_fill = if *on { accent } else { theme::SURFACE_HIGHEST };
-    let border = if *on { accent } else { theme::OUTLINE_VARIANT };
+    let track_fill = if !enabled {
+        theme::SURFACE_CONTAINER
+    } else if *on {
+        accent
+    } else {
+        theme::SURFACE_HIGHEST
+    };
+    let border = if !enabled {
+        theme::OUTLINE_VARIANT
+    } else if *on {
+        accent
+    } else {
+        theme::OUTLINE_VARIANT
+    };
     ui.painter().rect(
         rect,
         CornerRadius::same(9),
@@ -341,13 +359,18 @@ pub fn studio_switch(
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
-    let knob_x = if *on {
+    let knob_x = if *on && enabled {
         rect.right() - 9.0
     } else {
         rect.left() + 9.0
     };
+    let knob_color = if enabled {
+        Color32::WHITE
+    } else {
+        theme::OUTLINE
+    };
     ui.painter()
-        .circle_filled(pos2(knob_x, rect.center().y), 6.5, Color32::WHITE);
+        .circle_filled(pos2(knob_x, rect.center().y), 6.5, knob_color);
     resp
 }
 

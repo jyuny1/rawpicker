@@ -30,6 +30,14 @@ pub enum CollisionPolicy {
     AutoRename,
 }
 
+/// Persisted custom `.cube` 3D LUT selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersistedLutSelection {
+    GlobalSrgb { path: PathBuf },
+    CameraRaw { model_key: String, path: PathBuf },
+}
+
 /// Persisted UI preferences stored at `data_base_dir()/rawpicker/prefs.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +54,8 @@ pub struct UserPrefs {
     pub raw_use_dcp: bool,
     #[serde(default)]
     pub raw_use_cube_lut: bool,
+    #[serde(default)]
+    pub lut_selection: Option<PersistedLutSelection>,
 }
 
 impl Default for UserPrefs {
@@ -57,6 +67,7 @@ impl Default for UserPrefs {
             include_paired_jpg: false,
             raw_use_dcp: false,
             raw_use_cube_lut: false,
+            lut_selection: None,
         }
     }
 }
@@ -150,6 +161,7 @@ mod tests {
         assert!(!prefs.include_paired_jpg);
         assert!(!prefs.raw_use_dcp);
         assert!(!prefs.raw_use_cube_lut);
+        assert_eq!(prefs.lut_selection, None);
     }
 
     #[test]
@@ -163,11 +175,60 @@ mod tests {
             include_paired_jpg: true,
             raw_use_dcp: true,
             raw_use_cube_lut: true,
+            lut_selection: Some(PersistedLutSelection::GlobalSrgb {
+                path: PathBuf::from("/profiles/luts/Kodak_2383.cube"),
+            }),
         };
         save_prefs_to_path(&path, &expected).unwrap();
         let loaded = load_prefs_from_path(&path);
         assert_eq!(loaded, expected);
         let _ = fs::remove_dir_all(&dir); // Best-effort test dir cleanup.
+    }
+
+    #[test]
+    fn lut_selection_variants_roundtrip_and_old_json_compat() {
+        let dir = unique_tmp_dir("lut_selection");
+        let path = dir.join("prefs.json");
+
+        // Backward compatibility: legacy prefs.json lacking `lut_selection` deserializes to None.
+        fs::write(
+            &path,
+            r#"{"move_mode":"Move","raw_use_dcp":true,"raw_use_cube_lut":false}"#,
+        )
+        .unwrap();
+        let legacy = load_prefs_from_path(&path);
+        assert!(legacy.raw_use_dcp);
+        assert!(!legacy.raw_use_cube_lut);
+        assert_eq!(legacy.lut_selection, None);
+
+        // GlobalSrgb variant roundtrip
+        let srgb_prefs = UserPrefs {
+            raw_use_cube_lut: true,
+            lut_selection: Some(PersistedLutSelection::GlobalSrgb {
+                path: PathBuf::from("/tmp/luts/Film_Look.cube"),
+            }),
+            ..UserPrefs::default()
+        };
+        save_prefs_to_path(&path, &srgb_prefs).unwrap();
+        let srgb_json = fs::read_to_string(&path).unwrap();
+        assert!(srgb_json.contains(r#""kind": "global_srgb""#));
+        assert_eq!(load_prefs_from_path(&path), srgb_prefs);
+
+        // CameraRaw variant roundtrip
+        let raw_prefs = UserPrefs {
+            raw_use_cube_lut: true,
+            lut_selection: Some(PersistedLutSelection::CameraRaw {
+                model_key: "nikon:z8".to_string(),
+                path: PathBuf::from("/tmp/Nikon/Z 8/NX_Studio.cube"),
+            }),
+            ..UserPrefs::default()
+        };
+        save_prefs_to_path(&path, &raw_prefs).unwrap();
+        let raw_json = fs::read_to_string(&path).unwrap();
+        assert!(raw_json.contains(r#""kind": "camera_raw""#));
+        assert_eq!(load_prefs_from_path(&path), raw_prefs);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -195,6 +256,7 @@ mod tests {
         assert!(!loaded.include_paired_jpg);
         assert!(!loaded.raw_use_dcp);
         assert!(!loaded.raw_use_cube_lut);
+        assert_eq!(loaded.lut_selection, None);
 
         let with_dcp = UserPrefs {
             raw_use_dcp: true,
@@ -231,6 +293,13 @@ mod tests {
                     include_paired_jpg: i % 2 == 1,
                     raw_use_dcp: i % 2 == 0,
                     raw_use_cube_lut: i % 2 == 1,
+                    lut_selection: if i % 2 == 1 {
+                        Some(PersistedLutSelection::GlobalSrgb {
+                            path: PathBuf::from(format!("/tmp/lut_{i}.cube")),
+                        })
+                    } else {
+                        None
+                    },
                 };
                 save_prefs_to_path(&p, &prefs)
             }));

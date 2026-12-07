@@ -291,7 +291,9 @@ pub fn vendor_and_model_from_ucm(ucm: &str) -> Option<(String, String)> {
     }
 
     let (raw_vendor, raw_model) =
-        if let Some(rest) = match_multiword_vendor_prefix(trimmed, "om digital solutions") {
+        if let Some(rest) = match_multiword_vendor_prefix(trimmed, "om digital solutions")
+            .or_else(|| match_multiword_vendor_prefix(trimmed, "om system"))
+        {
             ("OM System".to_string(), rest)
         } else if let Some(rest) = match_multiword_vendor_prefix(trimmed, "konica minolta") {
             ("Konica Minolta".to_string(), rest)
@@ -1237,6 +1239,10 @@ mod tests {
         );
         assert_eq!(
             vendor_and_model_from_ucm("OM Digital Solutions OM-1"),
+            Some(("OM System".to_string(), "OM-1".to_string()))
+        );
+        assert_eq!(
+            vendor_and_model_from_ucm("OM System OM-1"),
             Some(("OM System".to_string(), "OM-1".to_string()))
         );
         assert_eq!(

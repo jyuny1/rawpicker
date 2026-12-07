@@ -83,7 +83,7 @@ Straight-out-of-camera underwater RAWs often look cyan, dark, or hot on white sa
 - **2-Second Recoverability Check**: The `Tone` panel adjusts `Temp` (`2000K`–`50000K`), `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, and `Blacks` live on the full RAW data. Nudge a slider for two seconds to verify shadow detail and color recovery, then hit `P` or `X` with confidence.
 - **Highlight & Shadow Clipping Alert (`[C]`)**: Press `C` to flag blown highlights (red) and crushed blacks (blue) so you never have to guess.
 - **Instant Camera JPEG Comparison (`[R]`)**: Press `R` anytime to flip between live RAW rendering and the camera's embedded JPEG.
-- **Optional Camera Profiles (`.dcp`) & 3D LUTs (`.cube`, Both Off by Default)**: Both `Camera Matching DCP` and `3D LUT` are **disabled by default**—culling and focus checking work smoothly without them. If you want colors to match Lightroom or preview custom grades across any camera brand, import `.dcp` camera profiles or standard `.cube` 3D LUTs right from the top bar (`DCP + sRGB LUT` stack cleanly, and camera-calibrated RAW LUTs are also supported; see below).
+- **Optional Camera Profiles (`.dcp`) & Custom 3D LUTs (`.cube`, Both Off by Default)**: Both `Camera Matching DCP` and `3D LUT` are **disabled by default**—culling and focus checking work smoothly without them. If you want colors to match Lightroom or preview custom grades across any camera brand, import `.dcp` camera profiles (auto-matched from each RAW file's EXIF camera profile) and pick custom creative sRGB `.cube` LUTs (all cameras, stacking cleanly as `DCP + sRGB LUT`) or camera-calibrated `[RAW]` `.cube` LUTs right from the top bar; your selected LUT is remembered across restarts (see below).
 
 > **How it hands off to Lightroom**: `Tone` adjustments are live previews for culling (and optional for `Export JPG`). `rawpicker` **never modifies original RAWs and does not write Lightroom `.xmp` ratings or Develop settings**—your files enter Lightroom completely clean.
 
@@ -124,7 +124,7 @@ No command line required—import and switch profiles directly inside the app:
 
 ![Switching Camera DCP Profiles from Top Bar](docs/images/dcp-profile-picker.png)
 
-3. **Switch camera profiles & 3D LUTs live while culling**: Once imported, the top bar shows a **`DCP: Auto`** dropdown (switchable between `Off`, `Auto`, or any per-camera DCP profile), alongside a **`LUT: Off`** dropdown where you can import (`Import .cube LUT...`) and apply any standard sRGB `.cube` creative LUT stacked on top of DCP or Linear Matrix (reflected live and in `Export JPG`), or switch to camera-calibrated RAW LUTs.
+3. **Switch camera profiles & custom 3D LUTs live while culling**: Once imported, the **`DCP`** dropdown automatically matches the camera profile recorded in each RAW file's EXIF (Nikon Picture Control / Sony Creative Style / Canon Picture Style / Olympus & OM System Picture Mode) and shows the active matched profile name right in the top bar (e.g., `DCP: Standard`, `DCP: FL`, `DCP: Natural`), with `Off`, `Match Camera EXIF`, and per-camera manual overrides. Next to it, **`LUT: Off`** is dedicated to user-selected custom creative sRGB `.cube` LUTs (all cameras, stacking after DCP or Linear Matrix and reflected in `Export JPG`) or camera-calibrated `[RAW]` `.cube` LUTs (e.g., Nikon Z8 `NX_Studio.cube`)—off by default with no vague `Auto` mode, and remembered across restarts.
 
 ---
 
@@ -156,10 +156,10 @@ Once you're back on resort or boat Wi-Fi, open `··· → Backup to Google Driv
 
 | Brand & Format | Representative Models | Culling Experience & Native Support | Known Limitations & Fallback |
 | --- | --- | --- | --- |
-| **Nikon** (`.NEF`) | **Z Mirrorless**: `Z 8`, `Z 9`, `Z 6_2`, `Zf`, `Zfc`, `Z30`, `Z50`, `ZR`, etc.<br>**DSLR**: `D850`, `D750`, `D500`, `Df`, `D7000`–`D7500`, `D3`/`D700`/`D300`, etc. | Fast 12/14-bit lossless & lossy decode, native Z/DSLR AF boxes & focus state, automatic `.dcp` & NX Studio `.cube` matching, Z8/Z9 shadow black-level detection & lossless repair, built-in macro specs (`Z MC 50`/`105`, etc.) | High-Efficiency RAW (`HE` / `HE*`) bypasses the fast decoder and uses the fallback engine or embedded JPEG preview |
+| **Nikon** (`.NEF`) | **Z Mirrorless**: `Z 8`, `Z 9`, `Z 6_2`, `Zf`, `Zfc`, `Z30`, `Z50`, `ZR`, etc.<br>**DSLR**: `D850`, `D750`, `D500`, `Df`, `D7000`–`D7500`, `D3`/`D700`/`D300`, etc. | Fast 12/14-bit lossless & lossy decode, native Z/DSLR AF boxes & focus state, automatic `.dcp` via `Picture Control`, NX Studio `[RAW]` `.cube` LUT support, Z8/Z9 shadow black-level detection & lossless repair, built-in macro specs (`Z MC 50`/`105`, etc.) | High-Efficiency RAW (`HE` / `HE*`) bypasses the fast decoder and uses the fallback engine or embedded JPEG preview |
 | **Sony** (`.ARW`) | **Alpha / ZV / Cinema**: `ILCE-7RM5`, `7SM3`, `7M4`, `6xxx`, `ZV-*`, `FX3`, `FX30`, `NEX-*`, etc.<br>**DSLR / SLT**: `SLT-*`, `DSLR-*` | Fast lossless tiled, uncompressed 16-bit & ARW2 decode; exact AF box & effective aperture; automatic `.dcp` via `CreativeStyle`; built-in `FE 90mm`/`50mm` macro specs | Legacy `DSC-R1` uses the built-in fallback decoder instead of the fast uncompressed path |
 | **Canon** (`.CR2`, `.CR3`) | **EOS R / M Mirrorless**: `R1`, `R3`, `R5`, `R6`, `R7`, `R8`, `R10`, `R50`, `R100`, `RP`, `R`, `M*`<br>**EOS DSLR**: `1D X`, `5D`, `6D`, `7D`, `70D`–`90D`, Rebel / Kiss, etc. | Fast CR2 & CR3 lossless decode, merged multi-point AF box, automatic `.dcp` via `PictureStyle`, built-in `RF 100mm`/`EF 100mm` macro specs | `C-RAW` (lossy) bypasses the fast decoder and uses the fallback engine or embedded JPEG preview |
-| **Olympus /<br>OM SYSTEM** (`.ORF`) | **MFT Mirrorless**: `OM-1`, `OM-5`, `E-M1*`, `E-M5*`, `E-P*`, `PEN-F`, etc.<br>**Four Thirds DSLR**: `E-1`, `E-3`, `E-5`, `E-30`, `E-300` | Fast 12/14-bit lossless & 12-bit Packed decode, native AF target, `.dcp` support, macro effective-aperture estimation, built-in `M.Zuiko 90mm`/`60mm`/`30mm` macro specs | Non-2×2 Bayer or unsupported formats safely fall back to embedded JPEG preview |
+| **Olympus /<br>OM SYSTEM** (`.ORF`) | **MFT Mirrorless**: `OM-1`, `OM-5`, `E-M1*`, `E-M5*`, `E-P*`, `PEN-F`, etc.<br>**Four Thirds DSLR**: `E-1`, `E-3`, `E-5`, `E-30`, `E-300` | Fast 12/14-bit lossless & 12-bit Packed decode, native AF target, automatic `.dcp` via `Picture Mode`, macro effective-aperture estimation, built-in `M.Zuiko 90mm`/`60mm`/`30mm` macro specs | Non-2×2 Bayer or unsupported formats safely fall back to embedded JPEG preview |
 
 ---
 
@@ -214,8 +214,8 @@ Download prebuilt binaries from **[GitHub Releases (Latest)](https://github.com/
 See [`docs/dcp-library.md`](docs/dcp-library.md) for library layout and `RAWPICKER_PROFILES` details.
 
 ### Import & Create `.cube` 3D LUTs (Standard sRGB LUTs & Camera-Calibrated RAW LUTs)
-- **Standard sRGB Creative `.cube` LUTs (all camera brands, off by default)**: Click **`LUT: Off` → `Import .cube LUT...`** in the top bar to import any standard 3D `.cube` file (saved to `<profiles>/luts/`, or use `Open LUT Folder...` + `Rescan LUTs`). Standard LUTs run in a two-stage pipeline (`DCP or Linear Matrix → sRGB 3D LUT`) and are honored identically in both live preview and `Export JPG`.
-- **Camera-Calibrated RAW `.cube` LUTs (e.g., Nikon NX Studio Picture Controls)**: Use `clut_tool` to capture a camera-specific `.cube` 3D LUT (`LUT_3D_SIZE 33`, `35,937` patches, `shaper_gamma=2.2`, `wb_applied_cam_rgb`):
+- **Standard sRGB Creative `.cube` LUTs (all camera brands, off by default)**: Click **`LUT: Off` → `Import .cube LUT...`** in the top bar to import any standard 3D `.cube` file (saved to `<profiles>/luts/`, or use `Open LUT Folder...` + `Rescan LUTs`). Standard LUTs stack in a two-stage pipeline (`DCP or Linear Matrix → sRGB 3D LUT`), are honored identically in live preview and `Export JPG`, and are remembered across restarts.
+- **Camera-Calibrated `[RAW]` `.cube` LUTs (e.g., Nikon NX Studio Picture Controls)**: Use `clut_tool` to capture a camera-specific `.cube` 3D LUT (`LUT_3D_SIZE 33`, `35,937` patches, `shaper_gamma=2.2`, `wb_applied_cam_rgb`):
 1. Generate a HALD CLUT `.NEF` from a template NEF:
    ```bash
    cargo run --release --bin clut_tool -- generate --template <template.NEF> --out <hald.NEF>
@@ -225,7 +225,7 @@ See [`docs/dcp-library.md`](docs/dcp-library.md) for library layout and `RAWPICK
    ```bash
    cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. Import via **`LUT` → `Import .cube LUT...`** (stored under `<profiles>/<Vendor>/<Model>/<name>.cube`); in `LUT: Auto` mode, camera-calibrated RAW LUTs only match photos from that exact camera model.
+4. Import via **`LUT` → `Import .cube LUT...`** (stored under `<profiles>/<Vendor>/<Model>/<name>.cube`), then pick `<name> [RAW]` from the `LUT` menu. Your selection persists across restarts and is automatically bypassed when viewing photos from a different camera model.
 
 </details>
 

@@ -83,7 +83,7 @@
 - **RAWデータ本体で2秒チェック**：右側の`Tone`パネルでは、色温度（`2000K`〜`50000K`）、露出、コントラスト、ハイライト、シャドウ、白・黒レベルを14-bit RAWデータ上でリアルタイムに仮調整できます。暗部のディテールが残っているか、色味が自然に戻るかをその場で確かめてから、迷わず採用（`P`）・除外（`X`）を決められます。
 - **14-bit 白飛び・黒つぶれ警告（`[C]`）**：`C`キーを押すだけで、階調が飛んでいる箇所（赤）と黒つぶれしている箇所（青）を即座に表示できるため、感覚に頼らず正確に判断できます。
 - **カメラ埋め込みJPEGとのワンキー比較（`[R]`）**：`R`キーで「RAW現像表示」と「カメラ埋め込みJPEG」を瞬時に切り替えられます。
-- **カメラプロファイル（`.dcp`）と3D LUT（`.cube`）はオプション対応（初期設定オフ）**：`Camera Matching DCP`および`3D LUT`は**初期設定ではオフ**になっており、プロファイルなしでもセレクト作業やピント確認に支障はありません。Lightroomの発色再現や好みのカラーグレーディングを確認したい場合は、上部バーから純正／Adobeの`.dcp`プロファイルや標準`.cube` 3D LUTを取り込んで切り替えられます（全メーカー対応・`DCP + sRGB LUT`の重ね掛けやカメラ専用RAW LUTにも対応。手順は下記をご覧ください）。
+- **カメラプロファイル（`.dcp`）とカスタム3D LUT（`.cube`）はオプション対応（初期設定オフ）**：`Camera Matching DCP`および`3D LUT`は**初期設定ではオフ**になっており、プロファイルなしでもセレクト作業やピント確認に支障はありません。Lightroomの発色再現や好みのカラーグレーディングを確認したい場合は、上部バーから純正／Adobeの`.dcp`（RAWのEXIFに記録されたカメラプロファイルを自動適用）や、任意の標準sRGBクリエイティブ`.cube` LUT（全メーカー対応・`DCP + sRGB LUT`重ね掛け対応）、カメラ専用`[RAW]` `.cube` LUTを取り込んで選択でき、選択状態は再起動後も記憶されます（手順は下記をご覧ください）。
 
 > **Lightroomとの連携について**：`Tone`の仮調整はセレクト時の確認および`Export JPG`書き出し用のものであり、**元RAWファイルの書き換えやLightroom用`.xmp`レーティング・現像設定の書き出しは行いません**。元データを一切変更せず、そのままの状態でLightroomへ読み込めます。
 
@@ -124,7 +124,7 @@
 
 ![上部バーからのカメラ DCP プロファイル切り替え](docs/images/dcp-profile-picker.png)
 
-3. **写真を見ながらリアルタイムに発色・3D LUTを切り替え**：取り込み後は上部バーが **`DCP: Auto`** メニュー（`Off` / `Auto` / 機種別DCPを選択可能）に変わります。隣の **`LUT: Off`** メニューからは標準sRGB `.cube` LUTをアプリ内で取り込み（`Import .cube LUT...`）、DCPまたはリニアマトリクスに重ねてリアルタイム表示・`Export JPG`へ反映でき、カメラ専用RAW LUTの自動切り替えにも対応します。
+3. **写真を見ながらリアルタイムに発色・カスタム3D LUTを切り替え**：取り込み後は、上部バーの **`DCP`** メニューがRAWファイルのEXIFに記録されたカメラプロファイル（Nikon `Picture Control`／Sony `Creative Style`／Canon `Picture Style`／Olympus & OM SYSTEM `Picture Mode`）を自動で一致させ、適用中のプロファイル名をそのまま上部バーに表示します（`DCP: Standard`、`DCP: FL`、`DCP: Natural` など）。`Off`／`Match Camera EXIF`／機種別の手動切替をいつでも選べます。隣の **`LUT: Off`** メニューはユーザー選択のカスタム3D LUT専用で、標準sRGBクリエイティブ`.cube` LUT（全カメラ対応・DCPまたはリニアマトリクスに重ね掛け、`Export JPG`にも反映）やカメラ専用`[RAW]` `.cube` LUT（例：Nikon Z8の`NX_Studio.cube`）を扱えます。初期設定は`LUT: Off`で分かりにくい`Auto`モードはなく、選択した`.cube` LUTは再起動後も記憶されます。
 
 ---
 
@@ -156,10 +156,10 @@
 
 | メーカー・形式 | 主な対応機種 | セレクト機能・メーカー純正対応 | 既知の制限・互換動作 |
 | --- | --- | --- | --- |
-| **Nikon** (`.NEF`) | **Z ミラーレス**：`Z 8`、`Z 9`、`Z 6_2`、`Zf`、`Zfc`、`Z30`、`Z50`、`ZR` など<br>**一眼レフ**：`D850`、`D750`、`D500`、`Df`、`D7000`〜`D7500`、`D3`/`D700`/`D300` など | 12/14-bit ロスレス・ロッシー高速デコード、Z／一眼レフ純正AF枠・合焦状態、`.dcp`・NX Studio `.cube`自動適用、Z8/Z9暗部ブラックレベル自動検出・ロスレス修復、マクロレンズ光学データ内蔵（`Z MC 50`/`105`など） | 高効率RAW（`HE` / `HE*`）は高速デコード対象外（互換エンジンまたは埋め込みJPEGで表示） |
+| **Nikon** (`.NEF`) | **Z ミラーレス**：`Z 8`、`Z 9`、`Z 6_2`、`Zf`、`Zfc`、`Z30`、`Z50`、`ZR` など<br>**一眼レフ**：`D850`、`D750`、`D500`、`Df`、`D7000`〜`D7500`、`D3`/`D700`/`D300` など | 12/14-bit ロスレス・ロッシー高速デコード、Z／一眼レフ純正AF枠・合焦状態、`Picture Control`連動`.dcp`自動適用・NX Studio `[RAW]` `.cube` LUT対応、Z8/Z9暗部ブラックレベル自動検出・ロスレス修復、マクロレンズ光学データ内蔵（`Z MC 50`/`105`など） | 高効率RAW（`HE` / `HE*`）は高速デコード対象外（互換エンジンまたは埋め込みJPEGで表示） |
 | **Sony** (`.ARW`) | **Alpha / ZV / Cinema**：`ILCE-7RM5`、`7SM3`、`7M4`、`6xxx`、`ZV-*`、`FX3`、`FX30`、`NEX-*` など<br>**DSLR / SLT**：`SLT-*`、`DSLR-*` | ロスレス圧縮・非圧縮16-bit・ARW2高速デコード、高精度なAF枠・実効F値取得、`CreativeStyle`連動`.dcp`、`FE 90mm`/`50mm`マクロレンズ光学データ内蔵 | 旧機種`DSC-R1`は高速デコード対象外（内蔵互換エンジンで処理） |
 | **Canon** (`.CR2`, `.CR3`) | **EOS R / M ミラーレス**：`R1`、`R3`、`R5`、`R6`、`R7`、`R8`、`R10`、`R50`、`R100`、`RP`、`R`、`M*`<br>**EOS 一眼レフ**：`1D X`、`5D`、`6D`、`7D`、`70D`〜`90D`、Kiss / Rebel など | CR2・CR3ロスレス高速デコード、複数の合焦点をまとめたAF枠、`PictureStyle`連動`.dcp`、`RF 100mm`/`EF 100mm`マクロレンズ光学データ内蔵 | `C-RAW`（ロッシー圧縮）は高速デコード対象外（互換エンジンまたは埋め込みJPEGで表示） |
-| **Olympus /<br>OM SYSTEM** (`.ORF`) | **MFT ミラーレス**：`OM-1`、`OM-5`、`E-M1*`、`E-M5*`、`E-P*`、`PEN-F` など<br>**フォーサーズ一眼**：`E-1`、`E-3`、`E-5`、`E-30`、`E-300` | 12/14-bit ロスレス・12-bit Packed高速デコード、純正AFターゲット、`.dcp`対応、マクロ実効F値推定、`M.Zuiko 90mm`/`60mm`/`30mm`マクロレンズ光学データ内蔵 | 非2×2 Bayerや未対応形式は埋め込みJPEGプレビューで表示 |
+| **Olympus /<br>OM SYSTEM** (`.ORF`) | **MFT ミラーレス**：`OM-1`、`OM-5`、`E-M1*`、`E-M5*`、`E-P*`、`PEN-F` など<br>**フォーサーズ一眼**：`E-1`、`E-3`、`E-5`、`E-30`、`E-300` | 12/14-bit ロスレス・12-bit Packed高速デコード、純正AFターゲット、`Picture Mode`連動`.dcp`自動適用、マクロ実効F値推定、`M.Zuiko 90mm`/`60mm`/`30mm`マクロレンズ光学データ内蔵 | 非2×2 Bayerや未対応形式は埋め込みJPEGプレビューで表示 |
 
 ---
 
@@ -214,8 +214,8 @@
 プロファイル配置先および環境変数`RAWPICKER_PROFILES`の詳細は [`docs/dcp-library.md`](docs/dcp-library.md) をご覧ください。
 
 ### `.cube` 3D LUT の取り込みと作成（標準 sRGB LUT・カメラ専用 RAW LUT）
-- **標準 sRGB クリエイティブ `.cube` LUT（全カメラメーカー対応・初期設定オフ）**：上部バーの **`LUT: Off` → `Import .cube LUT...`** から任意の標準3D `.cube`ファイルを取り込めます（`<profiles>/luts/`に保存。`Open LUT Folder...`と`Rescan LUTs`も利用可能）。2段階パイプライン（`DCPまたはリニアマトリクス → sRGB 3D LUT`）で重ね掛けされ、プレビューと`Export JPG`の双方に反映されます。
-- **カメラ専用 RAW `.cube` LUT（Nikon NX Studio ピクチャーコントロールなど）**：`clut_tool`を使うと、任意のNikon NX Studioピクチャーコントロールを機種別RAW `.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937`パッチ、`shaper_gamma=2.2`、`wb_applied_cam_rgb`）として抽出できます。
+- **標準 sRGB クリエイティブ `.cube` LUT（全カメラメーカー対応・初期設定オフ）**：上部バーの **`LUT: Off` → `Import .cube LUT...`** から任意の標準3D `.cube`ファイルを取り込めます（`<profiles>/luts/`に保存。`Open LUT Folder...`と`Rescan LUTs`も利用可能）。2段階パイプライン（`DCPまたはリニアマトリクス → sRGB 3D LUT`）で重ね掛けされ、プレビューと`Export JPG`の双方に反映され、選択状態は再起動後も保持されます。
+- **カメラ専用 `[RAW]` `.cube` LUT（Nikon NX Studio ピクチャーコントロールなど）**：`clut_tool`を使うと、任意のNikon NX Studioピクチャーコントロールを機種別RAW `.cube` 3D LUT（`LUT_3D_SIZE 33`、`35,937`パッチ、`shaper_gamma=2.2`、`wb_applied_cam_rgb`）として抽出できます。
 1. テンプレートNEFからHALD CLUT `.NEF`を生成します：
    ```bash
    cargo run --release --bin clut_tool -- generate --template <template.NEF> --out <hald.NEF>
@@ -225,7 +225,7 @@
    ```bash
    cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. **`LUT` → `Import .cube LUT...`** から取り込むと`<profiles>/<Vendor>/<Model>/<name>.cube`へ保存され、`LUT: Auto`モードで該当カメラ機種の写真にのみ厳密に自動適用されます。
+4. **`LUT` → `Import .cube LUT...`** から取り込むと`<profiles>/<Vendor>/<Model>/<name>.cube`へ保存され、`LUT`メニューから`<name> [RAW]`を選択して適用できます（再起動後も記憶され、別カメラ機種の写真では自動的にバイパスされます）。
 
 </details>
 
