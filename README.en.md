@@ -2,29 +2,75 @@
 
 [繁體中文](README.md) | [简体中文](README.zh-CN.md) | **English** | [日本語](README.ja.md)
 
-### Fast Pre-Lightroom RAW Culling for High-Volume Dive Trips
+### Pre-Lightroom GPU RAW Culling for High-Volume Dive Trips
 
 Back from a dive trip with 300+ RAWs a day—or 3,300+ across a liveaboard? Without Lightroom, it's hard to tell if the eye is tack sharp or whether dark shadows will recover. Yet importing every frame bogs down your laptop and bloats your catalog. `rawpicker` lets you **skip the import and keep original folders 100% untouched**, spot tack-sharp frames and salvageable underwater RAWs on the spot, and send only your keepers to Lightroom.
 
 **Native Windows & macOS** · **Nikon / Sony / Canon / OM SYSTEM** · **100% Read-Only on Original Folders**
 
-**[Download Latest Release (Windows / macOS)](https://github.com/jyuny1/rawpicker/releases/latest)** · [Is My Camera Supported?](#is-my-camera-supported) · [Keyboard Shortcuts](#keyboard-shortcuts)
+**[Download Latest Release (Windows / macOS)](https://github.com/jyuny1/rawpicker/releases/latest)** · [Benchmarks](#performance-benchmarks) · [Is My Camera Supported?](#is-my-camera-supported) · [Keyboard Shortcuts](#keyboard-shortcuts)
 
 ![rawpicker Detail View](docs/images/detail-view.png)
 
-### From Thousands of RAWs to Keepers in 3 Steps
+## From Thousands of RAWs to Keepers in 4 Steps
 
-**1. Drop your dive folder into the window to browse immediately**
+### 1. Browse Without Importing—Drop Your Folder, Zero Risk to Originals
 
 ![Welcome screen—open or drop a RAW folder](docs/images/welcome.png)
 
-**2. Hit `Space` to snap to 100% on the focus point, then press `P` to Pick or `X` to Reject**
+![Grid View](docs/images/grid-view.png)
+
+- **Browse Straight Off the Card or Drive**: Drop your dive folder into the window to scan thumbnails and exposure settings directly from file headers—no waiting on a Lightroom import bar.
+- **Stay Focused on Undecided Shots**: Sort by `Capture Time` or `Filename` and filter by `All` / `Picked` / `Rejected` / `Unmarked` / `BL Issue` so you can pick up right where you left off.
+- **100% Read-Only Safety**: All `Pick` and `Reject` marks are stored in an external app data folder, so `rawpicker` **never writes stray files to your memory card or original folders**.
+
+---
+
+### 2. Nail the Sharpest Frame in Any Burst: One-Key 100% Focus Zoom & Sharpness Heatmap
 
 ![100% focus-point pixel peep with Pick and Reject marks](docs/images/focus-zoom-100.png)
 
-**3. Click `Move Picked` to gather keepers into `_Picked_RAWs/` and import only that folder into Lightroom**
+![Focus Sharpness Heatmap](docs/images/focus-heatmap.png)
+
+When shooting macro in surge with less than 1 mm of depth of field, 20 consecutive frames look identical as thumbnails—yet only 1 or 2 actually nailed the eye:
+
+- **See Exactly Where the Camera Focused**: Overlays native Nikon / Sony / Canon / OM SYSTEM AF boxes along with `MF` and `OOF` indicators.
+- **One Tap to Check Focus, Two Keys to Cull**: Stop zooming and panning around every frame—hit `Space` or `Z` to snap straight to `100%` on the AF box, step through the burst auto-centered at 100%, and press `P` to Pick or `X` to Reject.
+- **Sharpness Heatmap (`[H]`) Ends the Guesswork**: Torn between two nearly identical frames? Press `H` to toggle the sharpness heatmap and see right away whether peak focus landed on the critter's eye or the coral behind it.
+- **Underwater Macro Optics & Diffraction Check (`Optics Performance`)**:
+  - Automatically computes **Effective Aperture**, **Focus Distance**, **Magnification**, and **Depth of Field** for underwater refraction (`n = 1.333`), with built-in wet-lens `Diopter` presets (`+5` / `+10` / `+15` / `+20`).
+  - A 3-zone diffraction gauge tells you at a glance whether stopping down softened the frame for `100%`, `4K`, or `Phone/Web` output—helping you cut diffraction-soft frames and adjust aperture before the next dive.
+
+---
+
+### 3. Check Shadow Recovery, White Balance & Camera Color on Real RAWs
+
+![Pipeline & Color Menu](docs/images/pipeline-menu.png)
+
+Straight-out-of-camera underwater RAWs often look cyan, dark, or hot on white sand and bright nudibranchs—so it's easy to hang on to hundreds of "maybe" shots just in case:
+
+- **Quick Live Recoverability Check**: The `Tone` panel adjusts `Temp` (`2000K`–`50000K`), `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, and `Blacks` live on the full RAW data. Nudge a slider to verify shadow detail and color recovery on the spot, then hit `P` or `X` with confidence.
+- **Highlight & Shadow Clipping Alert (`[C]`)**: Press `C` to flag blown highlights (red) and crushed blacks (blue) so you never have to guess.
+- **Quick Camera JPEG Comparison (`[R]`)**: Press `R` anytime to flip between live RAW rendering and the camera's embedded JPEG.
+- **Optional Camera Profiles (`.dcp`) & Custom 3D LUTs (`.cube`, Both Off by Default)**: Both `Camera Matching DCP` and `3D LUT` are **disabled by default**—culling and focus checking work smoothly without them. If you want colors to match Lightroom or preview custom grades across any camera brand, import `.dcp` camera profiles (auto-matched from each RAW file's EXIF camera profile) and pick custom creative sRGB `.cube` LUTs (all cameras, stacking cleanly as `DCP + sRGB LUT`) or camera-calibrated `[RAW]` `.cube` LUTs right from the top bar; your selected LUT is remembered across restarts (see below).
+
+> **How it hands off to Lightroom**: `Tone` adjustments are live previews for culling (and optional for `Export JPG`). `rawpicker` **never modifies original RAWs and does not write Lightroom `.xmp` ratings or Develop settings**—your files enter Lightroom completely clean.
+
+---
+
+### 4. Finish Cleanly: Send Only Keepers to Lightroom, or Share JPGs From the Boat
 
 ![Move Picked RAWs into _Picked_RAWs/](docs/images/move-picked.png)
+
+- **Turn Thousands into One Clean Keeper Folder (`Move Picked...`)**:
+  - Gather all `Picked` RAWs into `_Picked_RAWs/` so **Lightroom imports only your keepers**, cutting import time and keeping your catalog lean.
+  - Supports **Move** (with one-click `Undo Move` safety) or **Copy**, and optionally brings along existing `.xmp`/`.dop` sidecars and paired `.jpg` files.
+
+![Export JPG](docs/images/export-jpg.png)
+
+- **Share Favorites Without Opening Lightroom (`Export JPG`)**:
+  - Want to share a few favorites with dive buddies or post from the resort? Batch-export `Picked` photos with your live `Tone` tweaks applied.
+  - Choose `sRGB`, `Display P3`, or `Adobe RGB` (with embedded ICC v2 profile), long-edge resize (`Original` / `3840` / `2560` / `2048` / `1920`), and screen sharpening—while preserving full EXIF and GPS metadata.
 
 ---
 
@@ -39,7 +85,7 @@ Three or four dives a day easily fill a card with 300+ RAWs, and a full liveaboa
 
 | Where Culling Gets Stuck | OS File Browser<br>(Finder / File Explorer) | Import Everything into Lightroom First | Cull in `rawpicker` First,<br>Import Only Keepers to Lightroom |
 | --- | --- | --- | --- |
-| **Opening hundreds or thousands of RAWs** | Missing RAW codecs or sluggish thumbnails; stutters when flipping through bursts | Must create a catalog, import every file, and wait for previews | Drop a folder to browse immediately—reads headers only for instant thumbnails & EXIF |
+| **Opening hundreds or thousands of RAWs** | Missing RAW codecs or sluggish thumbnails; stutters when flipping through bursts | Must create a catalog, import every file, and wait for previews | Drop a folder to browse without importing—reads file headers only (< 0.3 ms/file warm) for thumbnails & EXIF |
 | **Dozens of near-identical burst frames—which one nailed focus?** | No camera AF box; manual zoom & pan on every frame to find the eye | Doesn't show native multi-brand AF boxes or sharpness heatmaps by default | Shows native AF boxes across 4 brands; `Space` snaps to 100% on the focus point; `H` toggles the sharpness heatmap |
 | **Dark, cyan underwater shots—are they salvageable?** | Usually shows embedded JPEG only—hard to judge shadows or blown sand | Must wait for full import before testing sliders in Develop | Real-time GPU RAW rendering: test WB and exposure on the spot, press `C` for clipping alerts |
 | **Messy file moves & bloated catalogs** | Manual copy/paste easily misses paired JPGs or sidecars | Thousands of soft and backscatter rejects bloat your catalog until purged | Marks are saved externally—original folders stay untouched; `Move Picked` (with Undo) gathers keepers |
@@ -47,84 +93,30 @@ Three or four dives a day easily fill a card with 300+ RAWs, and a full liveaboa
 
 ---
 
-## The 4-Step Dive Culling Workflow
-
-### 1. Browse Immediately—No Import Wait, Zero Risk to Originals
-
-![Grid View](docs/images/grid-view.png)
-
-- **Browse Straight Off the Card or Drive**: Drop your dive folder into the window to browse thumbnails and exposure settings immediately—no waiting on a Lightroom import bar.
-- **Stay Focused on Undecided Shots**: Sort by `Capture Time` or `Filename` and filter by `All` / `Picked` / `Rejected` / `Unmarked` / `BL Issue` so you can pick up right where you left off.
-- **100% Read-Only Safety**: All `Pick` and `Reject` marks are stored in an external app data folder, so `rawpicker` **never writes stray files to your memory card or original folders**.
-
----
-
-### 2. Nail the Sharpest Frame in Any Burst: Instant Focus Zoom & Sharpness Heatmap
-
-![Focus Sharpness Heatmap](docs/images/focus-heatmap.png)
-
-When shooting macro in surge with less than 1 mm of depth of field, 20 consecutive frames look identical as thumbnails—yet only 1 or 2 actually nailed the eye:
-
-- **See Exactly Where the Camera Focused**: Overlays native Nikon / Sony / Canon / OM SYSTEM AF boxes along with `MF` and `OOF` indicators.
-- **One Tap to Check Focus**: Stop zooming and panning around every frame—hit `Space` or `Z` to snap straight to `100%` on the AF box, then step through the burst auto-centered at 100%.
-- **Sharpness Heatmap (`[H]`) Ends the Guesswork**: Torn between two nearly identical frames? Press `H` to toggle the sharpness heatmap and see right away whether peak focus landed on the critter's eye or the coral behind it.
-- **Underwater Macro Optics & Diffraction Check (`Optics Performance`)**:
-  - Automatically computes **Effective Aperture**, **Focus Distance**, **Magnification**, and **Depth of Field** for underwater refraction (`n = 1.333`), with built-in wet-lens `Diopter` presets (`+5` / `+10` / `+15` / `+20`).
-  - A 3-zone diffraction gauge tells you at a glance whether stopping down softened the frame for `100%`, `4K`, or `Phone/Web` output—helping you cut diffraction-soft frames and adjust aperture before the next dive.
-
----
-
-### 3. Check Shadow Recovery, White Balance & Camera Color on Real RAWs
-
-![Pipeline & Color Menu](docs/images/pipeline-menu.png)
-
-Straight-out-of-camera underwater RAWs often look cyan, dark, or hot on white sand and bright nudibranchs—so it's easy to hang on to hundreds of "maybe" shots just in case:
-
-- **2-Second Recoverability Check**: The `Tone` panel adjusts `Temp` (`2000K`–`50000K`), `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, and `Blacks` live on the full RAW data. Nudge a slider for two seconds to verify shadow detail and color recovery, then hit `P` or `X` with confidence.
-- **Highlight & Shadow Clipping Alert (`[C]`)**: Press `C` to flag blown highlights (red) and crushed blacks (blue) so you never have to guess.
-- **Instant Camera JPEG Comparison (`[R]`)**: Press `R` anytime to flip between live RAW rendering and the camera's embedded JPEG.
-- **Optional Camera Profiles (`.dcp`) & Custom 3D LUTs (`.cube`, Both Off by Default)**: Both `Camera Matching DCP` and `3D LUT` are **disabled by default**—culling and focus checking work smoothly without them. If you want colors to match Lightroom or preview custom grades across any camera brand, import `.dcp` camera profiles (auto-matched from each RAW file's EXIF camera profile) and pick custom creative sRGB `.cube` LUTs (all cameras, stacking cleanly as `DCP + sRGB LUT`) or camera-calibrated `[RAW]` `.cube` LUTs right from the top bar; your selected LUT is remembered across restarts (see below).
-
-> **How it hands off to Lightroom**: `Tone` adjustments are live previews for culling (and optional for `Export JPG`). `rawpicker` **never modifies original RAWs and does not write Lightroom `.xmp` ratings or Develop settings**—your files enter Lightroom completely clean.
-
----
-
-### 4. Finish Cleanly: Send Only Keepers to Lightroom, or Share JPGs From the Boat
-
-![Move Picked RAWs](docs/images/move-picked.png)
-
-- **Turn Thousands into One Clean Keeper Folder (`Move Picked...`)**:
-  - Gather all `Picked` RAWs into `_Picked_RAWs/` so **Lightroom imports only your keepers**, cutting import time and keeping your catalog lean.
-  - Supports **Move** (with one-click `Undo Move` safety) or **Copy**, and optionally brings along existing `.xmp`/`.dop` sidecars and paired `.jpg` files.
-
-![Export JPG](docs/images/export-jpg.png)
-
-- **Share Favorites Without Opening Lightroom (`Export JPG`)**:
-  - Want to share a few favorites with dive buddies or post from the resort? Batch-export `Picked` photos with your live `Tone` tweaks applied.
-  - Choose `sRGB`, `Display P3`, or `Adobe RGB` (with embedded ICC v2 profile), long-edge resize (`Original` / `3840` / `2560` / `2048` / `1920`), and screen sharpening—while preserving full EXIF and GPS metadata.
-
----
-
 ## Built-In Dive-Trip Tools
 
-### Match Lightroom & RAW Editor Color: Import & Switch `.dcp` Profiles In-App (Off by Default)
+### Match Lightroom Color & Apply Custom 3D LUTs: Import `.dcp` & `.cube` In-App (Both Off by Default)
 
-> **Why is DCP off by default?**  
-> `rawpicker` keeps **`Camera Matching DCP` disabled by default** (and does not bundle third-party `.dcp` files), because the author considers camera-profile matching unnecessary for fast culling—you can browse, check focus, and evaluate exposure and white balance right out of the box. However, if you want to reproduce the colors shown in Lightroom or other RAW editors, simply import your camera manufacturer's or Adobe's `.dcp` profiles below (in-app import enables `Camera Matching DCP` automatically, and you can toggle it anytime from the top-right `···` menu).
+> **Why are DCP and 3D LUT off by default?**  
+> `rawpicker` keeps both **`Camera Matching DCP` and `3D LUT` disabled by default** (and does not bundle third-party `.dcp` or `.cube` files), because neither is required for fast culling—you can browse, check focus, and evaluate exposure and white balance right out of the box. If you want to reproduce Lightroom colors or preview custom underwater/creative 3D LUTs, simply import them in-app (importing enables them automatically, and you can toggle either anytime from the top bar or the top-right `···` menu).
 
 No command line required—import and switch profiles directly inside the app:
 
 ![Color Profiles (DCP) Manager](docs/images/dcp-import-modal.png)
 
-1. **Open the Profile Manager**: Before profiles are imported, the top bar displays **`DCP: Import...`**—click it to open `Color Profiles (DCP)` (you can also reopen it anytime from **`··· → Manage DCP Profiles...`**).
-2. **Choose the import path that matches your setup** (hot-reloads immediately without restarting, and never modifies original Adobe folders):
+1. **Open the DCP Profile Manager**: Before profiles are imported, the top bar displays **`DCP: Import...`**—click it to open `Color Profiles (DCP)` (you can also reopen it anytime from **`··· → Manage DCP Profiles...`**).
+2. **Import `.dcp` profiles for your setup** (hot-reloads live without restarting, and never modifies original Adobe folders):
    - **Already have Lightroom / Adobe Camera Raw**: `rawpicker` auto-detects your local Adobe profile folder—just click **`Import from Adobe`** (optionally check `Supported brands only` to keep things lean).
    - **No Lightroom on your travel laptop**: Click **`Download Adobe DNG Converter`** right inside the dialog (free from Adobe, no Creative Cloud subscription required), then click `Re-scan` → `Import from Adobe`. You can uninstall DNG Converter afterward.
    - **Custom or third-party `.dcp` profiles** (such as ColorChecker or custom underwater profiles): Click **`Import from Folder...`** or **`Import .dcp Files...`** to load them directly.
 
 ![Switching Camera DCP Profiles from Top Bar](docs/images/dcp-profile-picker.png)
 
-3. **Switch camera profiles & custom 3D LUTs live while culling**: Once imported, the **`DCP`** dropdown automatically matches the camera profile recorded in each RAW file's EXIF (Nikon Picture Control / Sony Creative Style / Canon Picture Style / Olympus & OM System Picture Mode) and shows the active matched profile name right in the top bar (e.g., `DCP: Standard`, `DCP: FL`, `DCP: Natural`), with `Off`, `Match Camera EXIF`, and per-camera manual overrides. Next to it, **`LUT: Off`** is dedicated to user-selected custom creative sRGB `.cube` LUTs (all cameras, stacking after DCP or Linear Matrix and reflected in `Export JPG`) or camera-calibrated `[RAW]` `.cube` LUTs (e.g., Nikon Z8 `NX_Studio.cube`)—off by default with no vague `Auto` mode, and remembered across restarts.
+3. **Switch camera DCP profiles live while culling**: Once imported, the **`DCP`** dropdown automatically matches the camera profile recorded in each RAW file's EXIF (Nikon Picture Control / Sony Creative Style / Canon Picture Style / Olympus & OM System Picture Mode) and shows the active matched profile name right in the top bar (e.g., `DCP: Standard`, `DCP: FL`, `DCP: Natural`), with `Off`, `Match Camera EXIF`, and per-camera manual overrides.
+
+![Importing and switching .cube 3D LUTs from Top Bar](docs/images/lut-picker.png)
+
+4. **Stack creative sRGB `.cube` LUTs or apply camera `[RAW]` LUTs**: Click **`LUT: Off`** → **`Import .cube LUT...`** in the top bar (or drop files via **`Open LUT Folder...`** and click **`Rescan LUTs`**) to load any standard 3D `.cube` LUT (all camera brands, stacking after DCP or Linear Matrix and reflected identically in `Export JPG`) or camera-calibrated `[RAW]` `.cube` LUT (e.g., Nikon Z8 `NX_Studio.cube`, safely bypassed when viewing photos from another camera). LUTs start off with no vague `Auto` mode, and your selection is remembered across restarts.
 
 ---
 
@@ -147,6 +139,36 @@ Once you're back on resort or boat Wi-Fi, open `··· → Backup to Google Driv
 - Automatically organizes files by EXIF capture date (`<backup folder>/<year>/<YYYY-MM-DD>/<file>`).
 - Built-in SHA-256 deduplication and post-upload verification so interrupted uploads safely resume without duplicates.
 - Uses least-privilege `drive.file` access and never writes to your local photo folders.
+
+---
+
+## Performance Benchmarks
+
+`rawpicker` keeps culling responsive through four architectural choices rather than relying on low-res previews alone:
+
+- **Header-Only Grid Scanning**: Opening a folder skips catalog creation and full RAW decoding, reading only embedded previews and EXIF metadata from file headers.
+- **Custom Pure-Rust RAW Decoders**: Dedicated lossless and tiled decoders for Nikon, Sony, Canon, and OM SYSTEM cut decode time by roughly 20%–37% compared to the generic `rawler` path (with multi-core Rayon tile decoding on Sony `.ARW`).
+- **Direction-Adaptive Prefetch & Tiered Caching**: Background workers prefetch adjacent frames (`+1` / `+2` / `-1`) into a Tier 1 GPU VRAM slot ring and Tier 2 CPU LRU cache, so stepping through prefetched bursts renders directly from VRAM without re-decoding.
+- **Zero-Readback GPU Pipeline & Lazy Heatmaps**: 16-bit Bayer data uploads once to build `Rgba16Float` mipmaps; zoom, pan, and `Tone` sliders run entirely in GPU shaders, while the sharpness heatmap computes on demand only when `[H]` is enabled.
+
+### Measured Timings
+
+Test machine: Windows (x86_64), AMD Ryzen 7 3700X (8C/16T), NVIDIA GeForce RTX 2070 SUPER (Vulkan), local drive (warm OS page cache). Header extraction, RAW decode, and GPU upload/mipmap are medians of 5 runs; GPU focus heatmap is the median of 3 runs.
+
+| Camera & Test File | Resolution / Size | Header Thumb + EXIF | `rawpicker` Decode<br>(vs. `rawler`) | GPU Upload + Mipmap | GPU Sharpness Heatmap<br>(on `[H]` only) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Sony A7R V** (`DSC09047.ARW`) | 61.2 MP / 61.5 MB | 0.09 ms | 44.9 ms (`53.9 ms`, 1.20×) | 24.3 ms | 42.0 ms |
+| **Sony A7S III** (`DSC01381.ARW`) | 12.2 MP / 12.8 MB | 0.07 ms | 13.2 ms (`12.1 ms`, 0.91×*) | 6.6 ms | 11.3 ms |
+| **Nikon Z 8** (`_UMA1196` / `_BWD1286.NEF`) | 45.7 MP / 51–53 MB | 0.07 ms | 180–187 ms (`280–298 ms`, 1.56–1.59×) | 18.7–19.1 ms | 32.3–35.5 ms |
+| **Canon EOS 5D IV** (`5F1A6868.CR2`) | 31.3 MP / 35.7 MB | 0.07 ms | 152.0 ms (`228.3 ms`, 1.50×) | 14.0 ms | 24.5 ms |
+| **Nikon D300S** (`DSC_3485` / `DSC_3504.NEF`) | 12.5 MP / 8.9–9.3 MB | 0.26–0.29 ms | 44.2–44.8 ms (`68.5–69.1 ms`, 1.54–1.55×) | 5.5–5.6 ms | 10.0–11.0 ms |
+
+> **Methodology & Caveats**:
+> - `*` `rawpicker` decode timings include full EXIF/MakerNote AF-box parsing, color matrix setup, and black-level prep, whereas the `rawler` baseline measures pixel decoding only—accounting for the ~1 ms difference on the 12.2 MP file.
+> - **Cold Reads & Card Readers**: Numbers above reflect a warm local-drive cache. Cold reads off slower SD card readers or external drives remain bounded by storage I/O.
+> - **Outrunning Prefetch**: Rapidly tapping arrow keys beyond the prefetch window (`+1` / `+2` / `-1`) on 45 MP single-strip lossless RAWs (such as Z8 NEF) still incurs ~180–200 ms of decode wait.
+> - **Hardware & Format Limits**: Without a hardware GPU (falling back to software rasterizers), GPU rendering and heatmap times increase substantially. Nikon `HE`/`HE*` and Canon `C-RAW` bypass the custom fast decoders and fall back to the built-in decoder or embedded JPEG preview.
+> - **No Cross-App Benchmark Claims**: The table compares `rawpicker`'s custom decoders against `rawler`'s default path only—it does not claim measured speedups over Lightroom, Photo Mechanic, or FastRawViewer.
 
 ---
 
@@ -203,10 +225,10 @@ Download prebuilt binaries from **[GitHub Releases (Latest)](https://github.com/
 ## Advanced Setup & Developer Info
 
 <details>
-<summary>Camera Color Matching: Import Adobe `.dcp` Profiles & Extract Nikon NX Studio `.cube` LUTs</summary>
+<summary>Color Profiles & 3D LUTs: Import Adobe `.dcp`, Standard sRGB `.cube` & Nikon NX Studio RAW LUTs</summary>
 
 ### Import Adobe `.dcp` Camera Profiles
-- **In-App Import (Recommended)**: Click `DCP: Import...` or `··· → Manage DCP Profiles...` to automatically detect local Adobe Camera Raw / Adobe DNG Converter folders (or pick custom `.dcp` files/folders) with instant hot-reload.
+- **In-App Import (Recommended)**: Click `DCP: Import...` or `··· → Manage DCP Profiles...` to automatically detect local Adobe Camera Raw / Adobe DNG Converter folders (or pick custom `.dcp` files/folders) with live hot-reload.
 - **CLI Import**:
   ```bash
   cargo run --release --bin dcp_import -- [--adobe <dir>] [--out <dir>] [--dry-run]
