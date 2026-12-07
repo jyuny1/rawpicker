@@ -39,7 +39,9 @@ When shooting macro in surge with less than 1 mm of depth of field, 20 consecuti
 - **Sharpness Heatmap (`[H]`) Ends the Guesswork**: Torn between two nearly identical frames? Press `H` to toggle the sharpness heatmap and see right away whether peak focus landed on the critter's eye or the coral behind it.
 - **Underwater Macro Optics & Diffraction Check (`Optics Performance`)**:
   - Automatically computes **Effective Aperture**, **Focus Distance**, **Magnification**, and **Depth of Field** for underwater refraction (`n = 1.333`), with built-in wet-lens `Diopter` presets (`+5` / `+10` / `+15` / `+20`).
-  - A 3-zone diffraction gauge tells you at a glance whether stopping down softened the frame for `100%`, `4K`, or `Phone/Web` output—helping you cut diffraction-soft frames and adjust aperture before the next dive.
+  - A green / amber / red 3-zone diffraction gauge maps your `Effective Aperture` to `Clear`, `Softening`, or `Soft` at `100%` view based on the camera's pixel pitch; hover over the gauge to see the Airy disk size plus diffraction limits and sharpness status for `100%`, `4K`, and `Phone/Web` output—helping you diagnose soft frames and adjust aperture before the next dive.
+
+![Underwater macro optics card and 3-zone diffraction gauge tooltip](docs/images/optics-diffraction.png)
 
 ---
 
