@@ -14904,6 +14904,20 @@ struct OpticsMetricTile {
     tooltip: Option<String>,
 }
 
+fn format_metric_m(m: f64) -> String {
+    if !m.is_finite() {
+        return "\u{2014}".to_owned();
+    }
+    let m = m.max(0.0);
+    if m < 10.0 {
+        format!("{m:.2}")
+    } else if m < 100.0 {
+        format!("{m:.1}")
+    } else {
+        format!("{m:.0}")
+    }
+}
+
 fn format_wide_focus_tile(w: &optics::WideDofReport) -> OpticsMetricTile {
     let label = match w.port {
         optics::ResolvedPort::Air => "Focus Dist.",
@@ -14911,7 +14925,7 @@ fn format_wide_focus_tile(w: &optics::WideDofReport) -> OpticsMetricTile {
     };
     let (value, color) = match w.focus_distance {
         Some(optics::WideFocusDistance::FiniteM(d)) => {
-            (format!("~{d:.2} m"), ui::theme::ON_SURFACE)
+            (format!("~{} m", format_metric_m(d)), ui::theme::ON_SURFACE)
         }
         Some(optics::WideFocusDistance::Infinity) => {
             ("\u{221E}".to_owned(), ui::theme::ON_SURFACE)
@@ -15000,12 +15014,12 @@ fn format_wide_dof_range_tile(
             let s = if near < 0.005 {
                 "0m\u{2013}\u{221E}".to_owned()
             } else {
-                format!("~{near:.2}m\u{2013}\u{221E}")
+                format!("~{}m\u{2013}\u{221E}", format_metric_m(near))
             };
             (s, ui::theme::ON_SURFACE)
         }
         (Some(near), Some(far)) => (
-            format!("~{near:.2}\u{2013}{far:.2}m"),
+            format!("~{}\u{2013}{}m", format_metric_m(near), format_metric_m(far)),
             ui::theme::ON_SURFACE,
         ),
         _ => ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT),
@@ -15016,14 +15030,25 @@ fn format_wide_dof_range_tile(
     match (w.near_m, w.far_m) {
         (Some(near), Some(far)) => {
             lines.push(format!(
-                "Near: {near:.2} m \u{00B7} Far: {far:.2} m \u{00B7} Span: {:.2} m",
-                (far - near).max(0.0)
+                "Near: {} m \u{00B7} Far: {} m \u{00B7} Span: {} m",
+                format_metric_m(near),
+                format_metric_m(far),
+                format_metric_m((far - near).max(0.0)),
             ));
         }
         (Some(near), None) => {
             lines.push(format!(
-                "Near: {near:.2} m \u{00B7} Far: \u{221E} (beyond hyperfocal)"
+                "Near: {} m \u{00B7} Far: \u{221E} (beyond hyperfocal)",
+                format_metric_m(near),
             ));
+        }
+        _ if w.focus_distance == Some(optics::WideFocusDistance::PastDomeInfinity)
+            && w.near_m.is_none() =>
+        {
+            lines.push(
+                "Focus distance lies past dome infinity \u{2014} switch Port to Air or a larger dome"
+                    .to_owned(),
+            );
         }
         _ => {
             lines.push(
@@ -15055,13 +15080,13 @@ fn format_wide_hyperfocal_tile(w: &optics::WideDofReport) -> OpticsMetricTile {
     let value = if w.hyperfocal_m < 0.005 {
         "0 m".to_owned()
     } else {
-        format!("~{:.2} m", w.hyperfocal_m)
+        format!("~{} m", format_metric_m(w.hyperfocal_m))
     };
     let auto_tag = if w.is_auto_port { " (Auto)" } else { "" };
     let tooltip = Some(format!(
-        "Focus at ~{:.2} m \u{2192} sharp ~{:.2} m to \u{221E}\nPort: {}{}",
-        w.hyperfocal_m,
-        w.hyperfocal_near_m,
+        "Focus at ~{} m \u{2192} sharp ~{} m to \u{221E}\nPort: {}{}",
+        format_metric_m(w.hyperfocal_m),
+        format_metric_m(w.hyperfocal_near_m),
         w.port.label(),
         auto_tag
     ));
@@ -15684,6 +15709,14 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("switch Port to Air"));
+        assert_eq!(past_inf_tiles[1].value, "\u{2014}");
+        assert!(past_inf_tiles[1]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains(
+                "Focus distance lies past dome infinity \u{2014} switch Port to Air or a larger dome"
+            ));
 
         // 4. InsideDome
         let inside_rep = optics::analyze_optics(&optics::OpticsInput {
@@ -15743,6 +15776,32 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("generic pupil"));
+
+        // 7. Adaptive distance formatting near dome asymptote
+        assert_eq!(format_metric_m(0.454), "0.45");
+        assert_eq!(format_metric_m(9.94), "9.94");
+        assert_eq!(format_metric_m(54.45), "54.5");
+        assert_eq!(format_metric_m(219.9), "220");
+
+        let large_w = optics::WideDofReport {
+            port: optics::ResolvedPort::Dome { diameter_mm: 110.0 },
+            is_auto_port: false,
+            focus_distance: Some(optics::WideFocusDistance::FiniteM(54.45)),
+            virtual_image_sensor_m: Some(0.3245),
+            virtual_image_dome_m: Some(0.1645),
+            dome_infinity_sensor_m: Some(0.3252),
+            near_m: Some(0.45),
+            far_m: Some(219.9),
+            hyperfocal_m: 123.4,
+            hyperfocal_near_m: 12.34,
+            used_lens_table: true,
+        };
+        assert_eq!(format_wide_focus_tile(&large_w).value, "~54.5 m");
+        assert_eq!(
+            format_wide_dof_range_tile(&fish_rep, &large_w).value,
+            "~0.45\u{2013}220m"
+        );
+        assert_eq!(format_wide_hyperfocal_tile(&large_w).value, "~123 m");
     }
 
     #[test]
