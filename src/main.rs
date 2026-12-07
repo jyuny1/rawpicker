@@ -9151,6 +9151,21 @@ impl RawPickerApp {
         }
     }
 
+    fn optics_report_for_photo(&self, photo: &CachedPhoto) -> Option<optics::OpticsReport> {
+        let sensor_image_w = photo
+            .analysis
+            .as_ref()
+            .map(|a| a.crop_rect.2)
+            .or_else(|| photo.exif.image_dims_exif.map(|(w, _)| w as usize))
+            .unwrap_or(photo.orig_w);
+        optics::analyze_optics_from_exif_with_port(
+            &photo.exif,
+            sensor_image_w,
+            self.wet_lens,
+            self.optics_port,
+        )
+    }
+
     fn render_side_panel(&mut self, ui: &mut egui::Ui) {
         let Some(photo) = self.current_photo() else {
             ui.add_space(16.0);
@@ -9171,20 +9186,9 @@ impl RawPickerApp {
             photo.exif.vendor,
             photo.exif.camera_model.as_deref().unwrap_or(""),
         );
-        let sensor_image_w = photo
-            .analysis
-            .as_ref()
-            .map(|a| a.crop_rect.2)
-            .or_else(|| photo.exif.image_dims_exif.map(|(w, _)| w as usize))
-            .unwrap_or(photo.orig_w);
         let mut wet_lens_edit = self.wet_lens;
         let mut optics_port_edit = self.optics_port;
-        let optics_report = optics::analyze_optics_from_exif_with_port(
-            &photo.exif,
-            sensor_image_w,
-            self.wet_lens,
-            self.optics_port,
-        );
+        let optics_report = self.optics_report_for_photo(photo);
 
         let filename = photo
             .path
@@ -9654,15 +9658,13 @@ impl RawPickerApp {
             ui::widgets::studio_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                // Row 1: Card Header ("Optics Performance" + mode pill + Diopter/Port selector)
+                // Row 1: Card Header ("Optics Performance" + Diopter/Port selector)
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Optics Performance")
                             .font(ui::theme::font_inter_semibold(14.0))
                             .color(ui::theme::ON_SURFACE),
                     );
-                    let (pill_bg, pill_fg) = optics_category_pill_colors(opt.lens_category);
-                    draw_pill(ui, opt.lens_category.label(), pill_bg, pill_fg);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if opt.lens_category.is_macro() {
                             egui::ComboBox::from_id_salt("optics_wet_lens")
@@ -9686,7 +9688,7 @@ impl RawPickerApp {
                             let port_text =
                                 port_combo_selected_text(optics_port_edit, opt.lens_category);
                             egui::ComboBox::from_id_salt("optics_port")
-                                .width(84.0)
+                                .width(96.0)
                                 .selected_text(port_text)
                                 .show_ui(ui, |ui| {
                                     for opt_port in optics::OpticalPort::ALL {
@@ -10943,9 +10945,24 @@ impl RawPickerApp {
             }
         }
 
+        // Top-left viewport badge stack (Lens category -> MF -> transient RAW Clip / Zoom HUD)
+        const TOP_LEFT_PILL_GAP: f32 = 6.0;
+        let top_left_x = viewport_rect.left() + 14.0;
+        let mut top_left_y = viewport_rect.top() + 12.0;
+
+        if let Some(opt) = self.optics_report_for_photo(photo) {
+            let badge_rect = draw_lens_category_badge(
+                &painter,
+                egui::pos2(top_left_x, top_left_y),
+                opt.lens_category,
+            );
+            top_left_y = badge_rect.bottom() + TOP_LEFT_PILL_GAP;
+        }
+
         // AF box overlay (or MF badge)
         if photo.exif.focus_mode == FocusMode::Manual {
-            draw_mf_badge(&painter, viewport_rect);
+            let mf_rect = draw_mf_badge(&painter, egui::pos2(top_left_x, top_left_y));
+            top_left_y = mf_rect.bottom() + TOP_LEFT_PILL_GAP;
         } else if self.show_af_box && !photo.exif.af_regions.is_empty() {
             draw_af_overlays(&painter, viewport_rect, img_rect, photo);
         }
@@ -10953,7 +10970,7 @@ impl RawPickerApp {
         // Mutually exclusive top-left viewport HUD pill (DESIGN.md §5.6 & §5.7)
         let mut clear_raw_clip = false;
         if self.display_source == DisplaySource::GpuRaw && self.raw_show_clip {
-            let pill_pos = egui::pos2(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
+            let pill_pos = egui::pos2(top_left_x, top_left_y);
             let pill_rect = egui::Rect::from_min_size(pill_pos, egui::vec2(174.0, 28.0));
             painter.rect(
                 pill_rect,
@@ -11010,7 +11027,7 @@ impl RawPickerApp {
             };
             draw_text_pill(
                 &painter,
-                egui::pos2(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0),
+                egui::pos2(top_left_x + TEXT_PILL_PAD_X, top_left_y + TEXT_PILL_PAD_Y),
                 egui::Align2::LEFT_TOP,
                 &hud_text,
                 ui::theme::BADGE_SCRIM,
@@ -11283,6 +11300,9 @@ fn draw_pill_tooltip(
     }
 }
 
+const TEXT_PILL_PAD_X: f32 = 7.0;
+const TEXT_PILL_PAD_Y: f32 = 3.0;
+
 fn draw_text_pill(
     painter: &egui::Painter,
     pos: egui::Pos2,
@@ -11291,11 +11311,11 @@ fn draw_text_pill(
     bg: egui::Color32,
     fg: egui::Color32,
     border: egui::Stroke,
-) {
+) -> egui::Rect {
     let font = egui::FontId::proportional(12.5);
     let galley = painter.layout_no_wrap(text.to_string(), font, fg);
     let text_rect = anchor.anchor_size(pos, galley.size());
-    let pill_rect = text_rect.expand2(egui::vec2(7.0, 3.0));
+    let pill_rect = text_rect.expand2(egui::vec2(TEXT_PILL_PAD_X, TEXT_PILL_PAD_Y));
     painter.rect_filled(pill_rect, egui::CornerRadius::same(4), bg);
     if border.width > 0.0 {
         painter.rect_stroke(
@@ -11306,20 +11326,38 @@ fn draw_text_pill(
         );
     }
     painter.galley(text_rect.min, galley, fg);
+    pill_rect
 }
 
-fn draw_mf_badge(painter: &egui::Painter, viewport_rect: egui::Rect) {
+fn draw_lens_category_badge(
+    painter: &egui::Painter,
+    outer_top_left: egui::Pos2,
+    category: optics::LensCategory,
+) -> egui::Rect {
+    let (bg, fg, border) = optics_category_badge_style(category);
+    draw_text_pill(
+        painter,
+        outer_top_left + egui::vec2(TEXT_PILL_PAD_X, TEXT_PILL_PAD_Y),
+        egui::Align2::LEFT_TOP,
+        category.label(),
+        bg,
+        fg,
+        border,
+    )
+}
+
+fn draw_mf_badge(painter: &egui::Painter, outer_top_left: egui::Pos2) -> egui::Rect {
     let amber = egui::Color32::from_rgb(250, 180, 45);
     let bg = egui::Color32::from_rgba_unmultiplied(40, 26, 6, 225);
     draw_text_pill(
         painter,
-        viewport_rect.min + egui::vec2(14.0, 14.0),
+        outer_top_left + egui::vec2(TEXT_PILL_PAD_X, TEXT_PILL_PAD_Y),
         egui::Align2::LEFT_TOP,
         "MF - MANUAL FOCUS (No AF Box)",
         bg,
         amber,
         egui::Stroke::new(1.5_f32, amber),
-    );
+    )
 }
 
 fn focus_result_color(result: FocusResult) -> egui::Color32 {
@@ -14851,18 +14889,30 @@ fn format_optics_dof_tooltip(opt: &optics::OpticsReport, is_est_mag: bool) -> Op
     }
 }
 
-fn optics_category_pill_colors(category: optics::LensCategory) -> (egui::Color32, egui::Color32) {
+fn optics_category_badge_style(
+    category: optics::LensCategory,
+) -> (egui::Color32, egui::Color32, egui::Stroke) {
     match category {
-        optics::LensCategory::Macro => (ui::theme::PRIMARY_TINT_BG, ui::theme::PRIMARY),
-        optics::LensCategory::Wide { is_fisheye: true } => {
-            (ui::theme::SURFACE_HIGH, ui::theme::OLYMPUS_CYAN)
-        }
-        optics::LensCategory::Wide { is_fisheye: false } => {
-            (ui::theme::SURFACE_HIGH, ui::theme::SHARP_PEAK)
-        }
-        optics::LensCategory::Standard => {
-            (ui::theme::SURFACE_CONTAINER, ui::theme::ON_SURFACE_VARIANT)
-        }
+        optics::LensCategory::Macro => (
+            egui::Color32::from_rgba_unmultiplied(10, 36, 26, 225),
+            ui::theme::PRIMARY,
+            egui::Stroke::new(1.0_f32, ui::theme::PRIMARY.gamma_multiply(0.7)),
+        ),
+        optics::LensCategory::Wide { is_fisheye: true } => (
+            egui::Color32::from_rgba_unmultiplied(8, 30, 38, 225),
+            ui::theme::OLYMPUS_CYAN,
+            egui::Stroke::new(1.0_f32, ui::theme::OLYMPUS_CYAN.gamma_multiply(0.7)),
+        ),
+        optics::LensCategory::Wide { is_fisheye: false } => (
+            egui::Color32::from_rgba_unmultiplied(10, 28, 44, 225),
+            ui::theme::SHARP_PEAK,
+            egui::Stroke::new(1.0_f32, ui::theme::SHARP_PEAK.gamma_multiply(0.7)),
+        ),
+        optics::LensCategory::Standard => (
+            ui::theme::BADGE_SCRIM,
+            ui::theme::ON_SURFACE_VARIANT,
+            egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT),
+        ),
     }
 }
 
@@ -15802,6 +15852,28 @@ mod tests {
             "~0.45\u{2013}220m"
         );
         assert_eq!(format_wide_hyperfocal_tile(&large_w).value, "~123 m");
+
+        // 8. Viewport top-left lens-category badge styles
+        for (cat, expected_fg) in [
+            (optics::LensCategory::Macro, ui::theme::PRIMARY),
+            (
+                optics::LensCategory::Wide { is_fisheye: true },
+                ui::theme::OLYMPUS_CYAN,
+            ),
+            (
+                optics::LensCategory::Wide { is_fisheye: false },
+                ui::theme::SHARP_PEAK,
+            ),
+            (
+                optics::LensCategory::Standard,
+                ui::theme::ON_SURFACE_VARIANT,
+            ),
+        ] {
+            let (bg, fg, border) = optics_category_badge_style(cat);
+            assert_eq!(fg, expected_fg);
+            assert!(bg.a() >= 200, "viewport badge bg must stay readable over bright photos");
+            assert!(border.width >= 1.0);
+        }
     }
 
     #[test]
