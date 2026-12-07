@@ -56,6 +56,8 @@ pub struct UserPrefs {
     pub raw_use_cube_lut: bool,
     #[serde(default)]
     pub lut_selection: Option<PersistedLutSelection>,
+    #[serde(default)]
+    pub optics_port: crate::optics::OpticalPort,
 }
 
 impl Default for UserPrefs {
@@ -68,6 +70,7 @@ impl Default for UserPrefs {
             raw_use_dcp: false,
             raw_use_cube_lut: false,
             lut_selection: None,
+            optics_port: crate::optics::OpticalPort::Auto,
         }
     }
 }
@@ -162,6 +165,7 @@ mod tests {
         assert!(!prefs.raw_use_dcp);
         assert!(!prefs.raw_use_cube_lut);
         assert_eq!(prefs.lut_selection, None);
+        assert_eq!(prefs.optics_port, crate::optics::OpticalPort::Auto);
     }
 
     #[test]
@@ -178,6 +182,7 @@ mod tests {
             lut_selection: Some(PersistedLutSelection::GlobalSrgb {
                 path: PathBuf::from("/profiles/luts/Kodak_2383.cube"),
             }),
+            optics_port: crate::optics::OpticalPort::Dome170mm,
         };
         save_prefs_to_path(&path, &expected).unwrap();
         let loaded = load_prefs_from_path(&path);
@@ -200,6 +205,7 @@ mod tests {
         assert!(legacy.raw_use_dcp);
         assert!(!legacy.raw_use_cube_lut);
         assert_eq!(legacy.lut_selection, None);
+        assert_eq!(legacy.optics_port, crate::optics::OpticalPort::Auto);
 
         // GlobalSrgb variant roundtrip
         let srgb_prefs = UserPrefs {
@@ -232,6 +238,34 @@ mod tests {
     }
 
     #[test]
+    fn optics_port_roundtrip_and_old_json_compat() {
+        let dir = unique_tmp_dir("optics_port");
+        let path = dir.join("prefs.json");
+
+        // Legacy prefs.json without optics_port defaults cleanly to Auto.
+        fs::write(
+            &path,
+            r#"{"move_mode":"Copy","collision_policy":"AutoRename","include_sidecars":false}"#,
+        )
+        .unwrap();
+        let legacy = load_prefs_from_path(&path);
+        assert_eq!(legacy.move_mode, MoveMode::Copy);
+        assert_eq!(legacy.optics_port, crate::optics::OpticalPort::Auto);
+
+        for port in crate::optics::OpticalPort::ALL {
+            let prefs = UserPrefs {
+                optics_port: port,
+                ..UserPrefs::default()
+            };
+            save_prefs_to_path(&path, &prefs).unwrap();
+            let loaded = load_prefs_from_path(&path);
+            assert_eq!(loaded.optics_port, port);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_and_corrupt_json_fallback_to_defaults() {
         let dir = unique_tmp_dir("fallback");
         let missing = dir.join("does_not_exist.json");
@@ -257,6 +291,7 @@ mod tests {
         assert!(!loaded.raw_use_dcp);
         assert!(!loaded.raw_use_cube_lut);
         assert_eq!(loaded.lut_selection, None);
+        assert_eq!(loaded.optics_port, crate::optics::OpticalPort::Auto);
 
         let with_dcp = UserPrefs {
             raw_use_dcp: true,
@@ -300,6 +335,8 @@ mod tests {
                     } else {
                         None
                     },
+                    optics_port: crate::optics::OpticalPort::ALL
+                        [i % crate::optics::OpticalPort::ALL.len()],
                 };
                 save_prefs_to_path(&p, &prefs)
             }));

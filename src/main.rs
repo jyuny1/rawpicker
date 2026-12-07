@@ -50,7 +50,7 @@ use rawpicker::move_picked::{
     MoveBatchSummary, MoveConfig, MoveProgress, PickedCandidate, UndoResult, PICKED_SUBFOLDER_NAME,
 };
 use rawpicker::nef_writer::{self, NefExportReport};
-use rawpicker::optics::{self, Medium as OpticsMedium};
+use rawpicker::optics;
 use rawpicker::prefs::{
     load_prefs, save_prefs, CollisionPolicy, MoveMode, PersistedLutSelection, UserPrefs,
 };
@@ -1332,6 +1332,7 @@ struct RawPickerApp {
     black_level_fix_enabled: bool,
     display_color_space: ColorSpace,
     wet_lens: optics::WetLensDiopter,
+    optics_port: optics::OpticalPort,
     color_tex_seq: u64,
     show_af_box: bool,
     show_heatmap: bool,
@@ -1608,6 +1609,7 @@ impl RawPickerApp {
         let now = Instant::now();
         let mut prefs = load_prefs();
         let raw_use_dcp = prefs.raw_use_dcp;
+        let optics_port = prefs.optics_port;
         let (raw_use_cube_lut, lut_selection) =
             reconcile_lut_selection(prefs.raw_use_cube_lut, prefs.lut_selection.clone());
         prefs.raw_use_cube_lut = raw_use_cube_lut;
@@ -1687,6 +1689,7 @@ impl RawPickerApp {
             black_level_fix_enabled: true,
             display_color_space: ColorSpace::Srgb,
             wet_lens: optics::WetLensDiopter::None,
+            optics_port,
             color_tex_seq: 0,
             show_af_box: true,
             show_heatmap: false,
@@ -9175,11 +9178,12 @@ impl RawPickerApp {
             .or_else(|| photo.exif.image_dims_exif.map(|(w, _)| w as usize))
             .unwrap_or(photo.orig_w);
         let mut wet_lens_edit = self.wet_lens;
-        let optics_report = optics::analyze_optics_from_exif_with_wet_lens(
+        let mut optics_port_edit = self.optics_port;
+        let optics_report = optics::analyze_optics_from_exif_with_port(
             &photo.exif,
             sensor_image_w,
-            OpticsMedium::Underwater,
             self.wet_lens,
+            self.optics_port,
         );
 
         let filename = photo
@@ -9650,31 +9654,55 @@ impl RawPickerApp {
             ui::widgets::studio_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
-                // Row 1: Card Header ("Optics Performance" + Diopter selector)
+                // Row 1: Card Header ("Optics Performance" + mode pill + Diopter/Port selector)
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Optics Performance")
                             .font(ui::theme::font_inter_semibold(14.0))
                             .color(ui::theme::ON_SURFACE),
                     );
+                    let (pill_bg, pill_fg) = optics_category_pill_colors(opt.lens_category);
+                    draw_pill(ui, opt.lens_category.label(), pill_bg, pill_fg);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt("optics_wet_lens")
-                            .width(62.0)
-                            .selected_text(wet_lens_edit.label())
-                            .show_ui(ui, |ui| {
-                                for opt_wl in optics::WetLensDiopter::ALL {
-                                    ui.selectable_value(
-                                        &mut wet_lens_edit,
-                                        opt_wl,
-                                        opt_wl.label(),
-                                    );
-                                }
-                            });
-                        ui.label(
-                            egui::RichText::new("Diopter")
-                                .font(egui::FontId::proportional(10.5))
-                                .color(ui::theme::ON_SURFACE_VARIANT),
-                        );
+                        if opt.lens_category.is_macro() {
+                            egui::ComboBox::from_id_salt("optics_wet_lens")
+                                .width(62.0)
+                                .selected_text(wet_lens_edit.label())
+                                .show_ui(ui, |ui| {
+                                    for opt_wl in optics::WetLensDiopter::ALL {
+                                        ui.selectable_value(
+                                            &mut wet_lens_edit,
+                                            opt_wl,
+                                            opt_wl.label(),
+                                        );
+                                    }
+                                });
+                            ui.label(
+                                egui::RichText::new("Diopter")
+                                    .font(egui::FontId::proportional(10.5))
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                        } else {
+                            let port_text =
+                                port_combo_selected_text(optics_port_edit, opt.lens_category);
+                            egui::ComboBox::from_id_salt("optics_port")
+                                .width(84.0)
+                                .selected_text(port_text)
+                                .show_ui(ui, |ui| {
+                                    for opt_port in optics::OpticalPort::ALL {
+                                        ui.selectable_value(
+                                            &mut optics_port_edit,
+                                            opt_port,
+                                            opt_port.label(),
+                                        );
+                                    }
+                                });
+                            ui.label(
+                                egui::RichText::new("Port")
+                                    .font(egui::FontId::proportional(10.5))
+                                    .color(ui::theme::ON_SURFACE_VARIANT),
+                            );
+                        }
                     });
                 });
                 ui.add_space(6.0);
@@ -9861,79 +9889,15 @@ impl RawPickerApp {
                 ui.add_space(8.0);
 
                 // 3-column metric sub-tiles (#0c0e11, 1px #3c4a42/60, rounded 8px)
-                let is_est_mag = opt.magnification_source
-                    == Some(optics::MagnificationSource::EstimatedFromFocusDistance);
-                let wet_active = self.wet_lens != optics::WetLensDiopter::None;
-                let approx_prefix = if wet_active || is_est_mag { "~" } else { "" };
-                let dist_col = if opt.focus_distance_m.is_some() {
-                    ui::theme::ON_SURFACE
-                } else {
-                    ui::theme::ON_SURFACE_VARIANT
-                };
-                let dist_str = opt
-                    .focus_distance_m
-                    .map(|d| {
-                        if wet_active {
-                            format!("~{d:.2} m")
-                        } else {
-                            format!("{d:.2} m")
-                        }
-                    })
-                    .unwrap_or_else(|| "\u{2014}".to_owned());
-                let mag_opt = opt.effective_magnification.filter(|&m| m > 1e-4);
-                let mag_col = if mag_opt.is_some() {
-                    if is_est_mag {
-                        ui::theme::AMBER
-                    } else {
-                        ui::theme::ON_SURFACE
-                    }
-                } else {
-                    ui::theme::ON_SURFACE_VARIANT
-                };
-                let mag_str = mag_opt
-                    .map(|m| {
-                        if m >= 1.0 {
-                            format!("{approx_prefix}{m:.1}:1")
-                        } else {
-                            format!("{approx_prefix}1:{:.1}", 1.0 / m)
-                        }
-                    })
-                    .unwrap_or_else(|| "\u{2014}".to_owned());
-                let (dof_str, dof_col) = if let Some(d) = opt.shot_balanced_dof_mm {
-                    (format!("{approx_prefix}{d:.2} mm"), ui::theme::ON_SURFACE)
-                } else if let Some(std_dof) = opt.standard_dof {
-                    let s = match std_dof {
-                        optics::StandardDofResult::FiniteMm(mm) => {
-                            if mm >= 1000.0 {
-                                format!("~{:.2} m", mm / 1000.0)
-                            } else {
-                                format!("~{mm:.1} mm")
-                            }
-                        }
-                        optics::StandardDofResult::HyperfocalInfinity => "\u{221E}".to_owned(),
-                    };
-                    (s, ui::theme::ON_SURFACE)
-                } else {
-                    ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT)
-                };
-                let dof_tip = format_optics_dof_tooltip(&opt, is_est_mag && mag_opt.is_some());
-                let mag_tip = if wet_active {
-                    Some("Effective magnification combines native magnification with (focal_length / 1000) \u{00D7} diopter")
-                } else if is_est_mag && mag_opt.is_some() {
-                    Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)")
-                } else {
-                    None
-                };
-                let tiles: [(&str, String, egui::Color32, Option<&str>); 3] = [
-                    ("Focus Dist.", dist_str, dist_col, None),
-                    ("Magnification", mag_str, mag_col, mag_tip),
-                    ("Depth of Field", dof_str, dof_col, dof_tip.as_deref()),
-                ];
+                let tiles = build_optics_metric_tiles(opt, self.wet_lens);
 
                 ui.columns(3, |cols| {
-                    for (col, (lbl, val, val_col, tip)) in
-                        cols.iter_mut().zip(tiles.iter())
-                    {
+                    for (col, tile) in cols.iter_mut().zip(tiles.iter()) {
+                        let val_size = if tile.value.chars().count() > 9 {
+                            11.5
+                        } else {
+                            13.0
+                        };
                         let frame_resp = egui::Frame::new()
                             .fill(ui::theme::SURFACE_LOWEST)
                             .stroke(egui::Stroke::new(1.0_f32, ui::theme::OUTLINE_VARIANT_SUBTLE))
@@ -9944,22 +9908,25 @@ impl RawPickerApp {
                                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(*lbl)
+                                            egui::RichText::new(tile.label)
                                                 .font(egui::FontId::proportional(9.5))
                                                 .color(ui::theme::ON_SURFACE_VARIANT),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend),
                                     );
                                     ui.add_space(2.0);
-                                    ui.label(
-                                        egui::RichText::new(val)
-                                            .font(ui::theme::font_mono_medium(13.0))
-                                            .color(*val_col),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&tile.value)
+                                                .font(ui::theme::font_mono_medium(val_size))
+                                                .color(tile.color),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                     );
                                 });
                             });
-                        if let Some(t) = tip {
-                            frame_resp.response.on_hover_text(*t);
+                        if let Some(ref t) = tile.tooltip {
+                            frame_resp.response.on_hover_text(t);
                         }
                     }
                 });
@@ -10545,6 +10512,11 @@ impl RawPickerApp {
 
         if wet_lens_edit != self.wet_lens {
             self.wet_lens = wet_lens_edit;
+        }
+        if optics_port_edit != self.optics_port {
+            self.optics_port = optics_port_edit;
+            self.prefs.optics_port = optics_port_edit;
+            self.persist_prefs_async();
         }
 
         if tone_changed && (raw_active || reset_all_tone) {
@@ -14879,6 +14851,327 @@ fn format_optics_dof_tooltip(opt: &optics::OpticsReport, is_est_mag: bool) -> Op
     }
 }
 
+fn optics_category_pill_colors(category: optics::LensCategory) -> (egui::Color32, egui::Color32) {
+    match category {
+        optics::LensCategory::Macro => (ui::theme::PRIMARY_TINT_BG, ui::theme::PRIMARY),
+        optics::LensCategory::Wide { is_fisheye: true } => {
+            (ui::theme::SURFACE_HIGH, ui::theme::OLYMPUS_CYAN)
+        }
+        optics::LensCategory::Wide { is_fisheye: false } => {
+            (ui::theme::SURFACE_HIGH, ui::theme::SHARP_PEAK)
+        }
+        optics::LensCategory::Standard => {
+            (ui::theme::SURFACE_CONTAINER, ui::theme::ON_SURFACE_VARIANT)
+        }
+    }
+}
+
+fn port_combo_selected_text(
+    port: optics::OpticalPort,
+    category: optics::LensCategory,
+) -> String {
+    match port {
+        optics::OpticalPort::Auto => match port.resolve(category) {
+            optics::ResolvedPort::Dome { diameter_mm } => {
+                if (diameter_mm - 100.0).abs() < 0.5 {
+                    "Auto (4\")".to_owned()
+                } else if (diameter_mm - 110.0).abs() < 0.5 {
+                    "Auto (4.33\")".to_owned()
+                } else if (diameter_mm - 140.0).abs() < 0.5 {
+                    "Auto (5.5\")".to_owned()
+                } else if (diameter_mm - 170.0).abs() < 0.5 {
+                    "Auto (7\")".to_owned()
+                } else if (diameter_mm - 200.0).abs() < 0.5 {
+                    "Auto (8\")".to_owned()
+                } else if (diameter_mm - 230.0).abs() < 0.5 {
+                    "Auto (9\")".to_owned()
+                } else {
+                    format!("Auto ({diameter_mm:.0}mm)")
+                }
+            }
+            optics::ResolvedPort::FlatUnderwater => "Auto (Flat)".to_owned(),
+            optics::ResolvedPort::Air => "Auto (Air)".to_owned(),
+        },
+        other => other.short_label().to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpticsMetricTile {
+    label: &'static str,
+    value: String,
+    color: egui::Color32,
+    tooltip: Option<String>,
+}
+
+fn format_wide_focus_tile(w: &optics::WideDofReport) -> OpticsMetricTile {
+    let label = match w.port {
+        optics::ResolvedPort::Air => "Focus Dist.",
+        optics::ResolvedPort::Dome { .. } | optics::ResolvedPort::FlatUnderwater => "UW Dist.",
+    };
+    let (value, color) = match w.focus_distance {
+        Some(optics::WideFocusDistance::FiniteM(d)) => {
+            (format!("~{d:.2} m"), ui::theme::ON_SURFACE)
+        }
+        Some(optics::WideFocusDistance::Infinity) => {
+            ("\u{221E}".to_owned(), ui::theme::ON_SURFACE)
+        }
+        Some(optics::WideFocusDistance::PastDomeInfinity) => {
+            ("Past \u{221E}".to_owned(), ui::theme::AMBER)
+        }
+        Some(optics::WideFocusDistance::InsideDome) => {
+            ("< Dome".to_owned(), ui::theme::AMBER)
+        }
+        None => ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT),
+    };
+
+    let mut lines = Vec::new();
+    match w.port {
+        optics::ResolvedPort::Dome { .. } => {
+            lines.push(format!(
+                "{} virtual-image distance in water (n={:.3})",
+                w.port.label(),
+                optics::WATER_REFRACTIVE_INDEX
+            ));
+            if let Some(d_air) = w.virtual_image_sensor_m {
+                if let Some(dv) = w.virtual_image_dome_m {
+                    lines.push(format!(
+                        "Lens air FocusDistance: {d_air:.2} m from sensor ({dv:.2} m from dome)"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Lens air FocusDistance: {d_air:.2} m from sensor"
+                    ));
+                }
+            }
+            if let Some(d_inf) = w.dome_infinity_sensor_m {
+                lines.push(format!("Dome infinity limit: {d_inf:.2} m from sensor"));
+            }
+            match w.focus_distance {
+                Some(optics::WideFocusDistance::PastDomeInfinity) => {
+                    lines.push(
+                        "Focused past dome infinity \u{2014} likely shot in Air (switch Port to Air) or focused beyond dome limit"
+                            .to_owned(),
+                    );
+                }
+                Some(optics::WideFocusDistance::InsideDome) => {
+                    lines.push(
+                        "Focus distance is inside the dome radius \u{2014} try a smaller dome port or check lens entrance pupil offset"
+                            .to_owned(),
+                    );
+                }
+                None => {
+                    lines.push("Focus distance not recorded in EXIF".to_owned());
+                }
+                _ => {}
+            }
+        }
+        optics::ResolvedPort::FlatUnderwater => {
+            lines.push(format!(
+                "Apparent underwater distance scaled by n={:.3} across flat port",
+                optics::WATER_REFRACTIVE_INDEX
+            ));
+            if w.focus_distance.is_none() {
+                lines.push("Focus distance not recorded in EXIF".to_owned());
+            }
+        }
+        optics::ResolvedPort::Air => {
+            lines.push("Subject distance in air from sensor (EXIF FocusDistance)".to_owned());
+            if w.focus_distance.is_none() {
+                lines.push("Focus distance not recorded in EXIF".to_owned());
+            }
+        }
+    }
+
+    OpticsMetricTile {
+        label,
+        value,
+        color,
+        tooltip: Some(lines.join("\n")),
+    }
+}
+
+fn format_wide_dof_range_tile(
+    opt: &optics::OpticsReport,
+    w: &optics::WideDofReport,
+) -> OpticsMetricTile {
+    let (value, color) = match (w.near_m, w.far_m) {
+        (Some(near), None) => {
+            let s = if near < 0.005 {
+                "0m\u{2013}\u{221E}".to_owned()
+            } else {
+                format!("~{near:.2}m\u{2013}\u{221E}")
+            };
+            (s, ui::theme::ON_SURFACE)
+        }
+        (Some(near), Some(far)) => (
+            format!("~{near:.2}\u{2013}{far:.2}m"),
+            ui::theme::ON_SURFACE,
+        ),
+        _ => ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT),
+    };
+
+    let coc_mm = 0.03 * (opt.sensor_width_mm / 36.0);
+    let mut lines = Vec::new();
+    match (w.near_m, w.far_m) {
+        (Some(near), Some(far)) => {
+            lines.push(format!(
+                "Near: {near:.2} m \u{00B7} Far: {far:.2} m \u{00B7} Span: {:.2} m",
+                (far - near).max(0.0)
+            ));
+        }
+        (Some(near), None) => {
+            lines.push(format!(
+                "Near: {near:.2} m \u{00B7} Far: \u{221E} (beyond hyperfocal)"
+            ));
+        }
+        _ => {
+            lines.push(
+                "DoF range unavailable (missing or inside-dome focus distance)".to_owned(),
+            );
+        }
+    }
+    let auto_tag = if w.is_auto_port { " (Auto)" } else { "" };
+    lines.push(format!(
+        "Port: {}{} \u{00B7} CoC = {coc_mm:.3} mm",
+        w.port.label(),
+        auto_tag
+    ));
+    lines.push(if w.used_lens_table {
+        "Optics: lens-table pupil & HH' geometry".to_owned()
+    } else {
+        "Optics: generic pupil & HH' estimate".to_owned()
+    });
+
+    OpticsMetricTile {
+        label: "DoF Range",
+        value,
+        color,
+        tooltip: Some(lines.join("\n")),
+    }
+}
+
+fn format_wide_hyperfocal_tile(w: &optics::WideDofReport) -> OpticsMetricTile {
+    let value = if w.hyperfocal_m < 0.005 {
+        "0 m".to_owned()
+    } else {
+        format!("~{:.2} m", w.hyperfocal_m)
+    };
+    let auto_tag = if w.is_auto_port { " (Auto)" } else { "" };
+    let tooltip = Some(format!(
+        "Focus at ~{:.2} m \u{2192} sharp ~{:.2} m to \u{221E}\nPort: {}{}",
+        w.hyperfocal_m,
+        w.hyperfocal_near_m,
+        w.port.label(),
+        auto_tag
+    ));
+    OpticsMetricTile {
+        label: "Hyperfocal",
+        value,
+        color: ui::theme::ON_SURFACE,
+        tooltip,
+    }
+}
+
+fn build_optics_metric_tiles(
+    opt: &optics::OpticsReport,
+    wet_lens: optics::WetLensDiopter,
+) -> [OpticsMetricTile; 3] {
+    if !opt.lens_category.is_macro() {
+        if let Some(ref w) = opt.wide_dof {
+            return [
+                format_wide_focus_tile(w),
+                format_wide_dof_range_tile(opt, w),
+                format_wide_hyperfocal_tile(w),
+            ];
+        }
+    }
+
+    let is_est_mag = opt.magnification_source
+        == Some(optics::MagnificationSource::EstimatedFromFocusDistance);
+    let wet_active = wet_lens != optics::WetLensDiopter::None;
+    let approx_prefix = if wet_active || is_est_mag { "~" } else { "" };
+    let dist_col = if opt.focus_distance_m.is_some() {
+        ui::theme::ON_SURFACE
+    } else {
+        ui::theme::ON_SURFACE_VARIANT
+    };
+    let dist_str = opt
+        .focus_distance_m
+        .map(|d| {
+            if wet_active {
+                format!("~{d:.2} m")
+            } else {
+                format!("{d:.2} m")
+            }
+        })
+        .unwrap_or_else(|| "\u{2014}".to_owned());
+    let mag_opt = opt.effective_magnification.filter(|&m| m > 1e-4);
+    let mag_col = if mag_opt.is_some() {
+        if is_est_mag {
+            ui::theme::AMBER
+        } else {
+            ui::theme::ON_SURFACE
+        }
+    } else {
+        ui::theme::ON_SURFACE_VARIANT
+    };
+    let mag_str = mag_opt
+        .map(|m| {
+            if m >= 1.0 {
+                format!("{approx_prefix}{m:.1}:1")
+            } else {
+                format!("{approx_prefix}1:{:.1}", 1.0 / m)
+            }
+        })
+        .unwrap_or_else(|| "\u{2014}".to_owned());
+    let (dof_str, dof_col) = if let Some(d) = opt.shot_balanced_dof_mm {
+        (format!("{approx_prefix}{d:.2} mm"), ui::theme::ON_SURFACE)
+    } else if let Some(std_dof) = opt.standard_dof {
+        let s = match std_dof {
+            optics::StandardDofResult::FiniteMm(mm) => {
+                if mm >= 1000.0 {
+                    format!("~{:.2} m", mm / 1000.0)
+                } else {
+                    format!("~{mm:.1} mm")
+                }
+            }
+            optics::StandardDofResult::HyperfocalInfinity => "\u{221E}".to_owned(),
+        };
+        (s, ui::theme::ON_SURFACE)
+    } else {
+        ("\u{2014}".to_owned(), ui::theme::ON_SURFACE_VARIANT)
+    };
+    let dof_tip = format_optics_dof_tooltip(opt, is_est_mag && mag_opt.is_some());
+    let mag_tip = if wet_active {
+        Some("Effective magnification combines native magnification with (focal_length / 1000) \u{00D7} diopter".to_owned())
+    } else if is_est_mag && mag_opt.is_some() {
+        Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)".to_owned())
+    } else {
+        None
+    };
+    [
+        OpticsMetricTile {
+            label: "Focus Dist.",
+            value: dist_str,
+            color: dist_col,
+            tooltip: None,
+        },
+        OpticsMetricTile {
+            label: "Magnification",
+            value: mag_str,
+            color: mag_col,
+            tooltip: mag_tip,
+        },
+        OpticsMetricTile {
+            label: "Depth of Field",
+            value: dof_str,
+            color: dof_col,
+            tooltip: dof_tip,
+        },
+    ]
+}
+
 fn can_accept_folder_drop(files_empty: bool, view_mode: ViewMode, has_modal_open: bool) -> bool {
     !has_modal_open && (files_empty || view_mode == ViewMode::Grid)
 }
@@ -15231,6 +15524,7 @@ mod tests {
             olympus_effective_aperture_ratio: None,
             medium: optics::Medium::Underwater,
             wet_lens: optics::WetLensDiopter::None,
+            port: None,
         };
         let non_macro = optics::analyze_optics(&non_macro_input).expect("non-macro optics");
         let ap_tip = format_optics_aperture_tooltip(&non_macro);
@@ -15269,6 +15563,186 @@ mod tests {
             format_optics_dof_tooltip(&macro_opt, true).expect("macro est dof tooltip");
         assert!(macro_dof_est_tip.contains("Flat-port UW (n=1.333)"));
         assert!(macro_dof_est_tip.contains("uncertainty"));
+    }
+
+    #[test]
+    fn optics_metric_tiles_cover_macro_fisheye_dome_edges_air_and_standard() {
+        // Port combo display helper
+        assert_eq!(
+            port_combo_selected_text(
+                optics::OpticalPort::Auto,
+                optics::LensCategory::Wide { is_fisheye: true }
+            ),
+            "Auto (4.33\")"
+        );
+        assert_eq!(
+            port_combo_selected_text(
+                optics::OpticalPort::Auto,
+                optics::LensCategory::Wide { is_fisheye: false }
+            ),
+            "Auto (7\")"
+        );
+        assert_eq!(
+            port_combo_selected_text(
+                optics::OpticalPort::Auto,
+                optics::LensCategory::Standard
+            ),
+            "Auto (Flat)"
+        );
+        assert_eq!(
+            port_combo_selected_text(
+                optics::OpticalPort::Dome170mm,
+                optics::LensCategory::Wide { is_fisheye: false }
+            ),
+            "7\" Dome"
+        );
+
+        let base = optics::OpticsInput {
+            vendor: rawpicker::meta::quirks::Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            lens_model: Some("NIKKOR Z MC 105mm f/2.8 VR S"),
+            f_number: Some(16.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(105.0),
+            focal_length_35mm: Some(105.0),
+            sony_focus_position2: None,
+            focus_distance_m: Some(0.29),
+            is_infinity: false,
+            image_width_px: 8256,
+            image_height_px: Some(5504),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            medium: optics::Medium::Underwater,
+            wet_lens: optics::WetLensDiopter::None,
+            port: Some(optics::OpticalPort::Auto),
+        };
+
+        // 1. Macro keeps legacy tiles
+        let macro_rep = optics::analyze_optics(&base).expect("macro");
+        let macro_tiles = build_optics_metric_tiles(&macro_rep, optics::WetLensDiopter::None);
+        assert_eq!(macro_tiles[0].label, "Focus Dist.");
+        assert_eq!(macro_tiles[1].label, "Magnification");
+        assert_eq!(macro_tiles[2].label, "Depth of Field");
+        assert!(macro_tiles[2]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("Flat-port UW"));
+
+        // 2. Fisheye (Auto -> 110mm Dome)
+        let fish_rep = optics::analyze_optics(&optics::OpticsInput {
+            lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+            f_number: Some(11.0),
+            focal_length_mm: Some(15.0),
+            focal_length_35mm: Some(15.0),
+            focus_distance_m: Some(0.266),
+            ..base
+        })
+        .expect("fisheye");
+        let fish_tiles = build_optics_metric_tiles(&fish_rep, optics::WetLensDiopter::None);
+        assert_eq!(fish_tiles[0].label, "UW Dist.");
+        assert_eq!(fish_tiles[0].color, ui::theme::ON_SURFACE);
+        assert!(fish_tiles[0].value.starts_with("~0."));
+        assert!(fish_tiles[0]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("0.27 m from sensor"));
+        assert_eq!(fish_tiles[1].label, "DoF Range");
+        assert!(fish_tiles[1]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("lens-table pupil"));
+        assert_eq!(fish_tiles[2].label, "Hyperfocal");
+        assert!(fish_tiles[2]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("Focus at ~"));
+
+        // 3. PastDomeInfinity
+        let past_inf_rep = optics::analyze_optics(&optics::OpticsInput {
+            lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+            f_number: Some(11.0),
+            focal_length_mm: Some(15.0),
+            focal_length_35mm: Some(15.0),
+            focus_distance_m: Some(2.0),
+            port: Some(optics::OpticalPort::Dome110mm),
+            ..base
+        })
+        .expect("past inf");
+        let past_inf_tiles =
+            build_optics_metric_tiles(&past_inf_rep, optics::WetLensDiopter::None);
+        assert_eq!(past_inf_tiles[0].label, "UW Dist.");
+        assert_eq!(past_inf_tiles[0].value, "Past \u{221E}");
+        assert_eq!(past_inf_tiles[0].color, ui::theme::AMBER);
+        assert!(past_inf_tiles[0]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("switch Port to Air"));
+
+        // 4. InsideDome
+        let inside_rep = optics::analyze_optics(&optics::OpticsInput {
+            lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+            f_number: Some(11.0),
+            focal_length_mm: Some(15.0),
+            focal_length_35mm: Some(15.0),
+            focus_distance_m: Some(0.16),
+            port: Some(optics::OpticalPort::Dome230mm),
+            ..base
+        })
+        .expect("inside dome");
+        let inside_tiles = build_optics_metric_tiles(&inside_rep, optics::WetLensDiopter::None);
+        assert_eq!(inside_tiles[0].label, "UW Dist.");
+        assert_eq!(inside_tiles[0].value, "< Dome");
+        assert_eq!(inside_tiles[0].color, ui::theme::AMBER);
+        assert!(inside_tiles[0]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("inside the dome radius"));
+        assert_eq!(inside_tiles[1].value, "\u{2014}");
+
+        // 5. Air
+        let air_rep = optics::analyze_optics(&optics::OpticsInput {
+            lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+            f_number: Some(11.0),
+            focal_length_mm: Some(15.0),
+            focal_length_35mm: Some(15.0),
+            focus_distance_m: Some(0.266),
+            port: Some(optics::OpticalPort::Air),
+            ..base
+        })
+        .expect("air");
+        let air_tiles = build_optics_metric_tiles(&air_rep, optics::WetLensDiopter::None);
+        assert_eq!(air_tiles[0].label, "Focus Dist.");
+        assert_eq!(air_tiles[0].value, "~0.27 m");
+        assert!(air_tiles[1].tooltip.as_deref().unwrap().contains("Port: Air"));
+
+        // 6. Standard (Auto -> Flat UW)
+        let std_rep = optics::analyze_optics(&optics::OpticsInput {
+            lens_model: Some("NIKKOR Z 24-50mm f/4-6.3"),
+            f_number: Some(6.3),
+            focal_length_mm: Some(50.0),
+            focal_length_35mm: Some(50.0),
+            focus_distance_m: Some(7.37),
+            port: Some(optics::OpticalPort::Auto),
+            ..base
+        })
+        .expect("standard");
+        let std_tiles = build_optics_metric_tiles(&std_rep, optics::WetLensDiopter::None);
+        assert_eq!(std_tiles[0].label, "UW Dist.");
+        assert_eq!(std_tiles[1].label, "DoF Range");
+        assert_eq!(std_tiles[2].label, "Hyperfocal");
+        assert!(std_tiles[1]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("generic pupil"));
     }
 
     #[test]

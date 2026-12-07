@@ -145,6 +145,211 @@ pub enum MagnificationSource {
     EstimatedFromFocusDistance,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensCategory {
+    Macro,
+    Wide { is_fisheye: bool },
+    Standard,
+}
+
+impl LensCategory {
+    #[inline]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Macro => "Macro",
+            Self::Wide { is_fisheye: true } => "Fisheye",
+            Self::Wide { is_fisheye: false } => "Wide",
+            Self::Standard => "Standard",
+        }
+    }
+
+    #[inline]
+    pub fn is_macro(self) -> bool {
+        matches!(self, Self::Macro)
+    }
+
+    #[inline]
+    pub fn is_wide(self) -> bool {
+        matches!(self, Self::Wide { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResolvedPort {
+    Dome { diameter_mm: f64 },
+    FlatUnderwater,
+    Air,
+}
+
+impl ResolvedPort {
+    pub fn label(self) -> String {
+        match self {
+            Self::Dome { diameter_mm } => {
+                if (diameter_mm - 100.0).abs() < 0.5 {
+                    "4\" (100mm) Dome".to_owned()
+                } else if (diameter_mm - 110.0).abs() < 0.5 {
+                    "4.33\" (110mm) Dome".to_owned()
+                } else if (diameter_mm - 140.0).abs() < 0.5 {
+                    "5.5\" (140mm) Dome".to_owned()
+                } else if (diameter_mm - 170.0).abs() < 0.5 {
+                    "7\" (170mm) Dome".to_owned()
+                } else if (diameter_mm - 200.0).abs() < 0.5 {
+                    "8\" (200mm) Dome".to_owned()
+                } else if (diameter_mm - 230.0).abs() < 0.5 {
+                    "9\" (230mm) Dome".to_owned()
+                } else {
+                    format!("{diameter_mm:.0}mm Dome")
+                }
+            }
+            Self::FlatUnderwater => "Flat UW".to_owned(),
+            Self::Air => "Air".to_owned(),
+        }
+    }
+
+    #[inline]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Dome { diameter_mm } => {
+                if (diameter_mm - 100.0).abs() < 0.5 {
+                    "4\" Dome"
+                } else if (diameter_mm - 110.0).abs() < 0.5 {
+                    "4.33\" Dome"
+                } else if (diameter_mm - 140.0).abs() < 0.5 {
+                    "5.5\" Dome"
+                } else if (diameter_mm - 170.0).abs() < 0.5 {
+                    "7\" Dome"
+                } else if (diameter_mm - 200.0).abs() < 0.5 {
+                    "8\" Dome"
+                } else if (diameter_mm - 230.0).abs() < 0.5 {
+                    "9\" Dome"
+                } else {
+                    "Dome"
+                }
+            }
+            Self::FlatUnderwater => "Flat UW",
+            Self::Air => "Air",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpticalPort {
+    #[default]
+    Auto,
+    Dome100mm,
+    Dome110mm,
+    Dome140mm,
+    Dome170mm,
+    Dome200mm,
+    Dome230mm,
+    FlatUnderwater,
+    Air,
+}
+
+impl OpticalPort {
+    pub const ALL: [Self; 9] = [
+        Self::Auto,
+        Self::Dome100mm,
+        Self::Dome110mm,
+        Self::Dome140mm,
+        Self::Dome170mm,
+        Self::Dome200mm,
+        Self::Dome230mm,
+        Self::FlatUnderwater,
+        Self::Air,
+    ];
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Dome100mm => "4\" (100mm)",
+            Self::Dome110mm => "4.33\" (110mm)",
+            Self::Dome140mm => "5.5\" (140mm)",
+            Self::Dome170mm => "7\" (170mm)",
+            Self::Dome200mm => "8\" (200mm)",
+            Self::Dome230mm => "9\" (230mm)",
+            Self::FlatUnderwater => "Flat UW",
+            Self::Air => "Air",
+        }
+    }
+
+    #[inline]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Dome100mm => "4\" Dome",
+            Self::Dome110mm => "4.33\" Dome",
+            Self::Dome140mm => "5.5\" Dome",
+            Self::Dome170mm => "7\" Dome",
+            Self::Dome200mm => "8\" Dome",
+            Self::Dome230mm => "9\" Dome",
+            Self::FlatUnderwater => "Flat UW",
+            Self::Air => "Air",
+        }
+    }
+
+    #[inline]
+    pub fn dome_diameter_mm(self) -> Option<f64> {
+        match self {
+            Self::Dome100mm => Some(100.0),
+            Self::Dome110mm => Some(110.0),
+            Self::Dome140mm => Some(140.0),
+            Self::Dome170mm => Some(170.0),
+            Self::Dome200mm => Some(200.0),
+            Self::Dome230mm => Some(230.0),
+            Self::Auto | Self::FlatUnderwater | Self::Air => None,
+        }
+    }
+
+    #[inline]
+    pub fn resolve(self, category: LensCategory) -> ResolvedPort {
+        match self {
+            Self::Auto => match category {
+                LensCategory::Wide { is_fisheye: true } => {
+                    ResolvedPort::Dome { diameter_mm: 110.0 }
+                }
+                LensCategory::Wide { is_fisheye: false } => {
+                    ResolvedPort::Dome { diameter_mm: 170.0 }
+                }
+                LensCategory::Macro | LensCategory::Standard => ResolvedPort::FlatUnderwater,
+            },
+            Self::Dome100mm => ResolvedPort::Dome { diameter_mm: 100.0 },
+            Self::Dome110mm => ResolvedPort::Dome { diameter_mm: 110.0 },
+            Self::Dome140mm => ResolvedPort::Dome { diameter_mm: 140.0 },
+            Self::Dome170mm => ResolvedPort::Dome { diameter_mm: 170.0 },
+            Self::Dome200mm => ResolvedPort::Dome { diameter_mm: 200.0 },
+            Self::Dome230mm => ResolvedPort::Dome { diameter_mm: 230.0 },
+            Self::FlatUnderwater => ResolvedPort::FlatUnderwater,
+            Self::Air => ResolvedPort::Air,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WideFocusDistance {
+    FiniteM(f64),
+    PastDomeInfinity,
+    InsideDome,
+    Infinity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WideDofReport {
+    pub port: ResolvedPort,
+    pub is_auto_port: bool,
+    pub focus_distance: Option<WideFocusDistance>,
+    pub virtual_image_sensor_m: Option<f64>,
+    pub virtual_image_dome_m: Option<f64>,
+    pub dome_infinity_sensor_m: Option<f64>,
+    pub near_m: Option<f64>,
+    pub far_m: Option<f64>,
+    pub hyperfocal_m: f64,
+    pub hyperfocal_near_m: f64,
+    pub used_lens_table: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct OpticsInput<'a> {
     pub vendor: Vendor,
@@ -165,6 +370,7 @@ pub struct OpticsInput<'a> {
     pub olympus_effective_aperture_ratio: Option<f64>,
     pub medium: Medium,
     pub wet_lens: WetLensDiopter,
+    pub port: Option<OpticalPort>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +393,9 @@ pub struct OpticsReport {
     pub body_thresholds: Option<BodySharpnessThresholds>,
     pub shot_balanced_dof_mm: Option<f64>,
     pub standard_dof: Option<StandardDofResult>,
+    pub lens_category: LensCategory,
+    pub equiv_35mm_focal_length_mm: Option<f64>,
+    pub wide_dof: Option<WideDofReport>,
 }
 
 fn is_apsc_model(model: Option<&str>) -> bool {
@@ -735,6 +944,560 @@ pub fn estimate_magnification_from_focus_distance_for_vendor(
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WideLensSpec {
+    vendor: Option<Vendor>,
+    any_patterns: &'static [&'static [&'static str]],
+    exact_uppercase: Option<(&'static str, (f64, f64))>,
+    is_fisheye: bool,
+    hh_prime_mm: f64,
+    entrance_pupil_from_sensor_mm: f64,
+    pupil_mag: f64,
+}
+
+const WIDE_LENS_SPECS: &[WideLensSpec] = &[
+    WideLensSpec {
+        vendor: Some(Vendor::Nikon),
+        any_patterns: &[&["8-15MM"]],
+        exact_uppercase: None,
+        is_fisheye: true,
+        hh_prime_mm: 80.8,
+        entrance_pupil_from_sensor_mm: 105.0,
+        pupil_mag: 2.5,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Nikon),
+        any_patterns: &[&["16MM F/2.8"], &["16.0 MM F/2.8"]],
+        exact_uppercase: None,
+        is_fisheye: true,
+        hh_prime_mm: 55.0,
+        entrance_pupil_from_sensor_mm: 88.0,
+        pupil_mag: 2.2,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Canon),
+        any_patterns: &[&["8-15MM"]],
+        exact_uppercase: None,
+        is_fisheye: true,
+        hh_prime_mm: 70.8,
+        entrance_pupil_from_sensor_mm: 103.0,
+        pupil_mag: 2.5,
+    },
+    WideLensSpec {
+        vendor: None,
+        any_patterns: &[&["15MM", "FISHEYE"]],
+        exact_uppercase: Some(("15MM", (14.0, 16.0))),
+        is_fisheye: true,
+        hh_prime_mm: 59.0,
+        entrance_pupil_from_sensor_mm: 90.0,
+        pupil_mag: 2.2,
+    },
+    WideLensSpec {
+        vendor: None,
+        any_patterns: &[&["10-17MM"]],
+        exact_uppercase: None,
+        is_fisheye: true,
+        hh_prime_mm: 55.8,
+        entrance_pupil_from_sensor_mm: 95.0,
+        pupil_mag: 2.2,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Olympus),
+        any_patterns: &[&["8MM F1.8"], &["8MM F/1.8"], &["8MM", "FISHEYE"]],
+        exact_uppercase: None,
+        is_fisheye: true,
+        hh_prime_mm: 62.4,
+        entrance_pupil_from_sensor_mm: 82.0,
+        pupil_mag: 2.5,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Nikon),
+        any_patterns: &[&["14-30MM"]],
+        exact_uppercase: None,
+        is_fisheye: false,
+        hh_prime_mm: 35.0,
+        entrance_pupil_from_sensor_mm: 90.0,
+        pupil_mag: 1.8,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Nikon),
+        any_patterns: &[&["14-24MM"]],
+        exact_uppercase: None,
+        is_fisheye: false,
+        hh_prime_mm: 44.3,
+        entrance_pupil_from_sensor_mm: 115.0,
+        pupil_mag: 2.0,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Sony),
+        any_patterns: &[&["16-35MM"]],
+        exact_uppercase: None,
+        is_fisheye: false,
+        hh_prime_mm: 40.0,
+        entrance_pupil_from_sensor_mm: 105.0,
+        pupil_mag: 1.8,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Sony),
+        any_patterns: &[&["12-24MM"]],
+        exact_uppercase: None,
+        is_fisheye: false,
+        hh_prime_mm: 45.0,
+        entrance_pupil_from_sensor_mm: 110.0,
+        pupil_mag: 2.0,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Canon),
+        any_patterns: &[&["15-35MM"], &["14-35MM"], &["16-35MM"]],
+        exact_uppercase: None,
+        is_fisheye: false,
+        hh_prime_mm: 40.0,
+        entrance_pupil_from_sensor_mm: 110.0,
+        pupil_mag: 1.8,
+    },
+    WideLensSpec {
+        vendor: Some(Vendor::Olympus),
+        any_patterns: &[&["7-14MM"], &["8-25MM"]],
+        exact_uppercase: None,
+        is_fisheye: false,
+        hh_prime_mm: 45.0,
+        entrance_pupil_from_sensor_mm: 95.0,
+        pupil_mag: 2.0,
+    },
+];
+
+fn lookup_wide_lens_spec(
+    vendor: Vendor,
+    lens_model: Option<&str>,
+    focal_length_mm: Option<f64>,
+) -> Option<WideLensSpec> {
+    let raw = lens_model?;
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    WIDE_LENS_SPECS.iter().copied().find(|spec| {
+        let vendor_match = spec
+            .vendor
+            .is_none_or(|v| v == vendor || vendor == Vendor::Other);
+        let kw_match = spec
+            .any_patterns
+            .iter()
+            .any(|group| group.iter().all(|kw| upper.contains(kw)));
+        let exact_match = spec.exact_uppercase.is_some_and(|(exact, (lo, hi))| {
+            upper == exact
+                && focal_length_mm.is_some_and(|fl| fl.is_finite() && (lo..=hi).contains(&fl))
+        });
+        vendor_match && (kw_match || exact_match)
+    })
+}
+
+/// Computes 35mm-equivalent focal length in mm from EXIF `FocalLengthIn35mmFormat`
+/// or `focal_length_mm * (36.0 / sensor_width_mm)`.
+pub fn equiv_35mm_focal_length(
+    fl_mm: Option<f64>,
+    fl35_mm: Option<f32>,
+    sensor_width_mm: f64,
+) -> Option<f64> {
+    if let Some(fl35) = fl35_mm.map(f64::from).filter(|v| v.is_finite() && *v > 0.0) {
+        return Some(fl35);
+    }
+    let fl = fl_mm.filter(|v| v.is_finite() && *v > 0.0)?;
+    if !sensor_width_mm.is_finite() || sensor_width_mm <= 0.0 {
+        return None;
+    }
+    Some(fl * (36.0 / sensor_width_mm))
+}
+
+/// Classifies a shot/lens into [`LensCategory`] using EXIF lens names, focal length,
+/// magnification, and wet diopter state.
+pub fn classify_lens(
+    vendor: Vendor,
+    lens_model: Option<&str>,
+    focal_length_mm: Option<f64>,
+    equiv_35mm_mm: Option<f64>,
+    effective_magnification: Option<f64>,
+    wet_lens: WetLensDiopter,
+) -> LensCategory {
+    if lookup_macro_lens_spec(vendor, lens_model, focal_length_mm).is_some() {
+        return LensCategory::Macro;
+    }
+    let upper = lens_model
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if !upper.is_empty()
+        && (upper.contains("MACRO")
+            || upper.contains("MICRO-NIKKOR")
+            || upper.contains("MICRO NIKKOR")
+            || upper.contains("Z MC")
+            || upper.contains(" MC "))
+    {
+        return LensCategory::Macro;
+    }
+    if let Some(spec) = lookup_wide_lens_spec(vendor, lens_model, focal_length_mm) {
+        if spec.is_fisheye {
+            return LensCategory::Wide { is_fisheye: true };
+        } else if equiv_35mm_mm.is_none_or(|eq| eq <= 35.0) {
+            return LensCategory::Wide { is_fisheye: false };
+        }
+    }
+    if !upper.is_empty() && (upper.contains("FISHEYE") || upper.contains("FISH-EYE")) {
+        return LensCategory::Wide { is_fisheye: true };
+    }
+    if let Some(eq) = equiv_35mm_mm.filter(|v| v.is_finite() && *v > 0.0) {
+        if eq <= 15.5 {
+            return LensCategory::Wide { is_fisheye: true };
+        }
+        if eq <= 28.0 {
+            return LensCategory::Wide { is_fisheye: false };
+        }
+    }
+    if effective_magnification
+        .is_some_and(|m| m.is_finite() && m >= MACRO_VERDICT_MIN_MAGNIFICATION)
+        || wet_lens != WetLensDiopter::None
+    {
+        return LensCategory::Macro;
+    }
+    LensCategory::Standard
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DomeMappedMm {
+    InsideDome,
+    FiniteMm(f64),
+    Infinity,
+}
+
+/// Computes thick-lens asymmetrical DoF and dome-port virtual image mapping for
+/// wide-angle and standard lenses.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wide_dof(
+    vendor: Vendor,
+    model: Option<&str>,
+    lens_model: Option<&str>,
+    category: LensCategory,
+    focal_length_mm: f64,
+    f_number: f64,
+    sensor_width_mm: f64,
+    focus_distance_m: Option<f32>,
+    is_infinity: bool,
+    port: OpticalPort,
+) -> Option<WideDofReport> {
+    if !focal_length_mm.is_finite()
+        || focal_length_mm <= 0.0
+        || !f_number.is_finite()
+        || f_number <= 0.0
+        || !sensor_width_mm.is_finite()
+        || sensor_width_mm <= 0.0
+    {
+        return None;
+    }
+
+    let coc_mm = 0.03 * (sensor_width_mm / 36.0);
+    let (hh, l_ep, p, used_lens_table) =
+        if let Some(spec) = lookup_wide_lens_spec(vendor, lens_model, Some(focal_length_mm)) {
+            (
+                spec.hh_prime_mm,
+                spec.entrance_pupil_from_sensor_mm,
+                spec.pupil_mag,
+                true,
+            )
+        } else {
+            let is_m43 = is_m43_model(vendor, model);
+            let (hh_g, lep_g, p_g) = match category {
+                LensCategory::Wide { is_fisheye: true } => {
+                    (60.0, if is_m43 { 80.0 } else { 100.0 }, 2.2)
+                }
+                LensCategory::Wide { is_fisheye: false } => {
+                    (40.0, if is_m43 { 80.0 } else { 95.0 }, 1.8)
+                }
+                LensCategory::Standard | LensCategory::Macro => (0.0, 90.0, 1.0),
+            };
+            (hh_g, lep_g, p_g, false)
+        };
+
+    let q = f_number * coc_mm / (p * focal_length_mm);
+    let pq = f_number * coc_mm / focal_length_mm;
+    if !q.is_finite() || !pq.is_finite() || q >= 0.99 || pq <= 0.0 {
+        return None;
+    }
+
+    let air_near_far_mm = |d_sensor_mm: f64| -> Option<(f64, Option<f64>)> {
+        if !d_sensor_mm.is_finite() || d_sensor_mm <= 4.05 * focal_length_mm {
+            return None;
+        }
+        let hh_eff = if d_sensor_mm <= hh + 4.05 * focal_length_mm {
+            (d_sensor_mm - 4.05 * focal_length_mm).max(0.0)
+        } else {
+            hh
+        };
+        let d_eff = d_sensor_mm - hh_eff;
+        let u = d_eff / focal_length_mm - 2.0;
+        let disc = u * u - 4.0;
+        if !disc.is_finite() || disc <= 0.0 {
+            return None;
+        }
+        let m = 2.0 / (u + disc.sqrt());
+        if !m.is_finite() || m <= 0.0 {
+            return None;
+        }
+        let l_h1 = focal_length_mm * (1.0 + m) + hh_eff;
+        let m_near = (m + pq) / (1.0 - q);
+        let d_near = l_h1 + focal_length_mm * (1.0 + 1.0 / m_near);
+        let d_far = if m <= pq {
+            None
+        } else {
+            let m_far = (m - pq) / (1.0 + q);
+            Some(l_h1 + focal_length_mm * (1.0 + 1.0 / m_far))
+        };
+        Some((d_near, d_far))
+    };
+
+    let m_h = pq;
+    let l_h1_h = focal_length_mm * (1.0 + m_h) + hh;
+    let h_air_mm = l_h1_h + focal_length_mm * (1.0 + 1.0 / m_h);
+    let h_air_near_mm = air_near_far_mm(h_air_mm)
+        .map(|(n, _)| n)
+        .unwrap_or(h_air_mm * 0.5);
+
+    let resolved = port.resolve(category);
+    let is_auto_port = port == OpticalPort::Auto;
+    let valid_dist_m = if is_infinity {
+        None
+    } else {
+        focus_distance_m
+            .map(f64::from)
+            .filter(|d| d.is_finite() && *d > 0.0)
+    };
+
+    match resolved {
+        ResolvedPort::Air => {
+            let hyperfocal_m = h_air_mm / 1000.0;
+            let hyperfocal_near_m = h_air_near_mm / 1000.0;
+            let (focus_distance, near_m, far_m) = if is_infinity {
+                (
+                    Some(WideFocusDistance::Infinity),
+                    Some(hyperfocal_m),
+                    None,
+                )
+            } else if let Some(d_m) = valid_dist_m {
+                let (near, far) = if let Some((dn, df)) = air_near_far_mm(d_m * 1000.0) {
+                    (Some(dn / 1000.0), df.map(|v| v / 1000.0))
+                } else {
+                    (None, None)
+                };
+                (Some(WideFocusDistance::FiniteM(d_m)), near, far)
+            } else {
+                (None, None, None)
+            };
+            Some(WideDofReport {
+                port: resolved,
+                is_auto_port,
+                focus_distance,
+                virtual_image_sensor_m: None,
+                virtual_image_dome_m: None,
+                dome_infinity_sensor_m: None,
+                near_m,
+                far_m,
+                hyperfocal_m,
+                hyperfocal_near_m,
+                used_lens_table,
+            })
+        }
+        ResolvedPort::FlatUnderwater => {
+            let hyperfocal_m = (h_air_mm / 1000.0) * WATER_REFRACTIVE_INDEX;
+            let hyperfocal_near_m = (h_air_near_mm / 1000.0) * WATER_REFRACTIVE_INDEX;
+            let (focus_distance, near_m, far_m) = if is_infinity {
+                (
+                    Some(WideFocusDistance::Infinity),
+                    Some(hyperfocal_m),
+                    None,
+                )
+            } else if let Some(d_m) = valid_dist_m {
+                let (near, far) = if let Some((dn, df)) = air_near_far_mm(d_m * 1000.0) {
+                    (
+                        Some((dn / 1000.0) * WATER_REFRACTIVE_INDEX),
+                        df.map(|v| (v / 1000.0) * WATER_REFRACTIVE_INDEX),
+                    )
+                } else {
+                    (None, None)
+                };
+                (
+                    Some(WideFocusDistance::FiniteM(d_m * WATER_REFRACTIVE_INDEX)),
+                    near,
+                    far,
+                )
+            } else {
+                (None, None, None)
+            };
+            Some(WideDofReport {
+                port: resolved,
+                is_auto_port,
+                focus_distance,
+                virtual_image_sensor_m: None,
+                virtual_image_dome_m: None,
+                dome_infinity_sensor_m: None,
+                near_m,
+                far_m,
+                hyperfocal_m,
+                hyperfocal_near_m,
+                used_lens_table,
+            })
+        }
+        ResolvedPort::Dome { diameter_mm } => {
+            let r = diameter_mm * 0.5;
+            let l_dome = l_ep + r;
+            let dv_inf = r / (WATER_REFRACTIVE_INDEX - 1.0);
+            let d_inf_sensor = l_dome + dv_inf;
+
+            let map_dome = |d_sensor_mm: f64| -> DomeMappedMm {
+                let dv = d_sensor_mm - l_dome;
+                if dv <= 0.0 {
+                    DomeMappedMm::InsideDome
+                } else if dv >= dv_inf {
+                    DomeMappedMm::Infinity
+                } else {
+                    let denom = r - (WATER_REFRACTIVE_INDEX - 1.0) * dv;
+                    if denom <= 1e-9 {
+                        DomeMappedMm::Infinity
+                    } else {
+                        let dw_mm = WATER_REFRACTIVE_INDEX * r * dv / denom;
+                        DomeMappedMm::FiniteMm(dw_mm)
+                    }
+                }
+            };
+
+            let lo_init = (hh + 4.05 * focal_length_mm).max(l_dome + 0.5);
+            let (hyperfocal_m, hyperfocal_near_m) = if lo_init >= d_inf_sensor {
+                (0.0, 0.0)
+            } else {
+                let reaches_dome_inf = |d_focus: f64| -> bool {
+                    match air_near_far_mm(d_focus) {
+                        Some((_, None)) => true,
+                        Some((_, Some(d_far))) => d_far >= d_inf_sensor,
+                        None => false,
+                    }
+                };
+                if reaches_dome_inf(lo_init) {
+                    (0.0, 0.0)
+                } else if !reaches_dome_inf(d_inf_sensor) {
+                    return None;
+                } else {
+                    let mut lo = lo_init;
+                    let mut hi = d_inf_sensor;
+                    for _ in 0..60 {
+                        let mid = 0.5 * (lo + hi);
+                        if reaches_dome_inf(mid) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    let d_focus_air = hi;
+                    let h_m = match map_dome(d_focus_air) {
+                        DomeMappedMm::InsideDome => 0.0,
+                        DomeMappedMm::FiniteMm(mm) => mm / 1000.0,
+                        DomeMappedMm::Infinity => match map_dome(lo) {
+                            DomeMappedMm::FiniteMm(mm) => mm / 1000.0,
+                            DomeMappedMm::InsideDome | DomeMappedMm::Infinity => 0.0,
+                        },
+                    };
+                    let h_near_m = air_near_far_mm(d_focus_air)
+                        .map(|(d_near, _)| match map_dome(d_near) {
+                            DomeMappedMm::InsideDome => 0.0,
+                            DomeMappedMm::FiniteMm(mm) => mm / 1000.0,
+                            DomeMappedMm::Infinity => h_m,
+                        })
+                        .unwrap_or(0.0);
+                    (h_m, h_near_m)
+                }
+            };
+
+            let virtual_image_sensor_m = valid_dist_m;
+            let virtual_image_dome_m =
+                valid_dist_m.map(|d_m| (d_m * 1000.0 - l_dome) / 1000.0);
+            let dome_infinity_sensor_m = Some(d_inf_sensor / 1000.0);
+
+            let (focus_distance, near_m, far_m) = if is_infinity {
+                let near = if h_air_mm < d_inf_sensor {
+                    match map_dome(h_air_mm) {
+                        DomeMappedMm::InsideDome => Some(0.0),
+                        DomeMappedMm::FiniteMm(mm) => Some(mm / 1000.0),
+                        DomeMappedMm::Infinity => None,
+                    }
+                } else {
+                    None
+                };
+                (Some(WideFocusDistance::PastDomeInfinity), near, None)
+            } else if let Some(d_m) = valid_dist_m {
+                let d_mm = d_m * 1000.0;
+                if d_mm <= l_dome {
+                    (Some(WideFocusDistance::InsideDome), None, None)
+                } else if d_mm >= d_inf_sensor {
+                    let near = air_near_far_mm(d_mm).and_then(|(d_near, _)| {
+                        if d_near < d_inf_sensor {
+                            match map_dome(d_near) {
+                                DomeMappedMm::InsideDome => Some(0.0),
+                                DomeMappedMm::FiniteMm(mm) => Some(mm / 1000.0),
+                                DomeMappedMm::Infinity => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    (Some(WideFocusDistance::PastDomeInfinity), near, None)
+                } else {
+                    let focus_dist = match map_dome(d_mm) {
+                        DomeMappedMm::InsideDome => Some(WideFocusDistance::InsideDome),
+                        DomeMappedMm::FiniteMm(mm) => {
+                            Some(WideFocusDistance::FiniteM(mm / 1000.0))
+                        }
+                        DomeMappedMm::Infinity => Some(WideFocusDistance::PastDomeInfinity),
+                    };
+                    let (near, far) = if let Some((d_near, d_far)) = air_near_far_mm(d_mm) {
+                        let near_mapped = match map_dome(d_near) {
+                            DomeMappedMm::InsideDome => Some(0.0),
+                            DomeMappedMm::FiniteMm(mm) => Some(mm / 1000.0),
+                            DomeMappedMm::Infinity => None,
+                        };
+                        let far_mapped = d_far.and_then(|df| {
+                            if df >= d_inf_sensor {
+                                None
+                            } else {
+                                match map_dome(df) {
+                                    DomeMappedMm::InsideDome => Some(0.0),
+                                    DomeMappedMm::FiniteMm(mm) => Some(mm / 1000.0),
+                                    DomeMappedMm::Infinity => None,
+                                }
+                            }
+                        });
+                        (near_mapped, far_mapped)
+                    } else {
+                        (None, None)
+                    };
+                    (focus_dist, near, far)
+                }
+            } else {
+                (None, None, None)
+            };
+
+            Some(WideDofReport {
+                port: resolved,
+                is_auto_port,
+                focus_distance,
+                virtual_image_sensor_m,
+                virtual_image_dome_m,
+                dome_infinity_sensor_m,
+                near_m,
+                far_m,
+                hyperfocal_m,
+                hyperfocal_near_m,
+                used_lens_table,
+            })
+        }
+    }
+}
+
 /// Computes the complete optical and diffraction readout for a frame.
 pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
     let sony_crop = match (input.focal_length_mm, input.focal_length_35mm) {
@@ -809,7 +1572,23 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
     let sharpness_4k = sharpness_band_4k(effective_f_number, sensor_width_mm);
     let sharpness_phone = sharpness_band_phone(effective_f_number, sensor_width_mm);
 
-    let d_diopter = input.wet_lens.diopters();
+    let equiv_35mm_focal_length_mm =
+        equiv_35mm_focal_length(input.focal_length_mm, input.focal_length_35mm, sensor_width_mm);
+    let prelim_category = classify_lens(
+        input.vendor,
+        input.lens_model,
+        input.focal_length_mm,
+        equiv_35mm_focal_length_mm,
+        magnification,
+        WetLensDiopter::None,
+    );
+    let active_wet_lens = if prelim_category.is_wide() {
+        WetLensDiopter::None
+    } else {
+        input.wet_lens
+    };
+
+    let d_diopter = active_wet_lens.diopters();
     let (effective_is_infinity, display_focus_distance_m, effective_mag) = if d_diopter > 0.0 {
         let display_dist = if is_infinity {
             Some((1.0 / d_diopter) as f32)
@@ -835,15 +1614,30 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         (is_infinity, display_dist, magnification)
     };
 
+    let lens_category = classify_lens(
+        input.vendor,
+        input.lens_model,
+        input.focal_length_mm,
+        equiv_35mm_focal_length_mm,
+        effective_mag,
+        active_wet_lens,
+    );
+
+    let dof_medium = match input.port {
+        Some(OpticalPort::Air) => Medium::Air,
+        Some(_) => Medium::Underwater,
+        None => input.medium,
+    };
+
     let (shot_balanced_dof_mm, standard_dof) = if let Some(m) =
         effective_mag.filter(|&m| !effective_is_infinity && m.is_finite() && m > 0.0)
     {
         if m >= MACRO_VERDICT_MIN_MAGNIFICATION {
-            let shot_dof = balanced_dof_mm(effective_f_number, m, input.medium);
+            let shot_dof = balanced_dof_mm(effective_f_number, m, dof_medium);
             (Some(shot_dof), None)
         } else {
             let std_dof = input.focal_length_mm.and_then(|fl| {
-                standard_coc_dof(effective_f_number, m, fl, sensor_width_mm, input.medium)
+                standard_coc_dof(effective_f_number, m, fl, sensor_width_mm, dof_medium)
             });
             (None, std_dof)
         }
@@ -851,8 +1645,32 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         (None, None)
     };
 
+    let nominal_f_number = input.f_number.filter(|v| v.is_finite() && *v > 0.0);
+    let selected_port = input.port.unwrap_or(match input.medium {
+        Medium::Air => OpticalPort::Air,
+        Medium::Underwater => OpticalPort::Auto,
+    });
+    let wide_dof = if !lens_category.is_macro() {
+        input.focal_length_mm.and_then(|fl| {
+            compute_wide_dof(
+                input.vendor,
+                input.model,
+                input.lens_model,
+                lens_category,
+                fl,
+                nominal_f_number.unwrap_or(effective_f_number),
+                sensor_width_mm,
+                input.focus_distance_m,
+                is_infinity,
+                selected_port,
+            )
+        })
+    } else {
+        None
+    };
+
     Some(OpticsReport {
-        nominal_f_number: input.f_number.filter(|v| v.is_finite() && *v > 0.0),
+        nominal_f_number,
         effective_f_number,
         effective_source,
         magnification,
@@ -870,16 +1688,19 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         body_thresholds,
         shot_balanced_dof_mm,
         standard_dof,
+        lens_category,
+        equiv_35mm_focal_length_mm,
+        wide_dof,
     })
 }
 
-/// Convenience wrapper building [`OpticsInput`] from [`NikonExifSummary`] with an optional wet lens.
-pub fn analyze_optics_from_exif_with_wet_lens(
-    exif: &NikonExifSummary,
+fn build_exif_optics_input<'a>(
+    exif: &'a NikonExifSummary,
     image_width_px: usize,
     medium: Medium,
     wet_lens: WetLensDiopter,
-) -> Option<OpticsReport> {
+    port: Option<OpticalPort>,
+) -> OpticsInput<'a> {
     let (resolved_w, resolved_h) = if image_width_px > 0 {
         (
             image_width_px,
@@ -890,7 +1711,7 @@ pub fn analyze_optics_from_exif_with_wet_lens(
     } else {
         (0, None)
     };
-    let input = OpticsInput {
+    OpticsInput {
         vendor: exif.vendor,
         model: exif.camera_model.as_deref(),
         lens_model: exif.lens_model.as_deref(),
@@ -909,7 +1730,61 @@ pub fn analyze_optics_from_exif_with_wet_lens(
         olympus_effective_aperture_ratio: exif.olympus_effective_aperture_ratio,
         medium,
         wet_lens,
+        port,
+    }
+}
+
+/// Convenience wrapper building [`OpticsInput`] from [`NikonExifSummary`] with an optional port.
+pub fn analyze_optics_from_exif_with_port(
+    exif: &NikonExifSummary,
+    image_width_px: usize,
+    wet_lens: WetLensDiopter,
+    port: OpticalPort,
+) -> Option<OpticsReport> {
+    let equiv_35mm = equiv_35mm_focal_length(
+        exif.focal_length_mm,
+        exif.focal_length_35mm,
+        infer_sensor_width_mm_ex(
+            exif.vendor,
+            exif.focal_length_mm.map(|v| v as f32),
+            exif.focal_length_35mm,
+            exif.camera_model.as_deref(),
+            exif.focal_plane_diagonal_mm,
+            image_width_px,
+            exif.image_dims_exif.map(|(_, h)| h as usize),
+            exif.focal_plane_x_res_ppmm,
+        ),
+    );
+    let prelim = classify_lens(
+        exif.vendor,
+        exif.lens_model.as_deref(),
+        exif.focal_length_mm,
+        equiv_35mm,
+        None,
+        WetLensDiopter::None,
+    );
+    let effective_wet_lens = if prelim.is_wide() {
+        WetLensDiopter::None
+    } else {
+        wet_lens
     };
+    let medium = if port == OpticalPort::Air {
+        Medium::Air
+    } else {
+        Medium::Underwater
+    };
+    let input = build_exif_optics_input(exif, image_width_px, medium, effective_wet_lens, Some(port));
+    analyze_optics(&input)
+}
+
+/// Convenience wrapper building [`OpticsInput`] from [`NikonExifSummary`] with an optional wet lens.
+pub fn analyze_optics_from_exif_with_wet_lens(
+    exif: &NikonExifSummary,
+    image_width_px: usize,
+    medium: Medium,
+    wet_lens: WetLensDiopter,
+) -> Option<OpticsReport> {
+    let input = build_exif_optics_input(exif, image_width_px, medium, wet_lens, None);
     analyze_optics(&input)
 }
 
@@ -958,6 +1833,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .expect("z8 report");
         assert_eq!(report_f8.effective_source, EffectiveApertureSource::NikonExif);
@@ -984,6 +1860,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .expect("z8 f16");
         assert_eq!(report_f16.sharpness_100pct, Some(SharpnessBand::Soft));
@@ -1012,6 +1889,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .expect("7rm5");
 
@@ -1046,6 +1924,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .expect("7sm3");
         let m_7sm3 = r_7sm3.magnification.expect("m");
@@ -1075,6 +1954,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .unwrap();
 
@@ -1097,6 +1977,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .unwrap();
 
@@ -1129,6 +2010,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Air,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .unwrap();
         assert!(inf.is_infinity);
@@ -1156,6 +2038,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .unwrap();
         assert_eq!(
@@ -1188,6 +2071,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .unwrap();
         assert!((est_explicit.magnification.unwrap() - expected_apsc_m).abs() < 1e-6);
@@ -1212,6 +2096,7 @@ mod tests {
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .unwrap();
         assert!((ff_7rm5.magnification.unwrap() - 0.285).abs() < 0.002);
@@ -1333,6 +2218,7 @@ mod tests {
             olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         })
         .expect("z8 pitch priority");
         assert!((rep.pixel_pitch_um.unwrap() - 4.35).abs() < 1e-6);
@@ -1376,6 +2262,7 @@ mod tests {
             olympus_effective_aperture_ratio: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
+            port: None,
         };
         let dry = analyze_optics(&base_input).expect("dry");
         let native_mag = dry.magnification.expect("native mag");
@@ -1585,4 +2472,294 @@ mod tests {
             SharpnessBand::SlightSoftening
         );
     }
+
+    #[test]
+    fn classify_lens_handles_macro_fisheye_wide_and_standard() {
+        // Known macro lens
+        assert_eq!(
+            classify_lens(
+                Vendor::Nikon,
+                Some("NIKKOR Z MC 105mm f/2.8 VR S"),
+                Some(105.0),
+                Some(105.0),
+                Some(0.5),
+                WetLensDiopter::None,
+            ),
+            LensCategory::Macro
+        );
+
+        // D300S 60mm no-model macro inferred from magnification >= 0.25
+        let d300s_rep = analyze_optics(&OpticsInput {
+            vendor: Vendor::Nikon,
+            model: Some("NIKON D300S"),
+            lens_model: None,
+            f_number: Some(11.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(60.0),
+            focal_length_35mm: Some(90.0),
+            sony_focus_position2: None,
+            focus_distance_m: Some(0.28),
+            is_infinity: false,
+            image_width_px: 4288,
+            image_height_px: Some(2848),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            medium: Medium::Underwater,
+            wet_lens: WetLensDiopter::None,
+            port: None,
+        })
+        .expect("d300s 60mm");
+        assert_eq!(d300s_rep.lens_category, LensCategory::Macro);
+        assert!(d300s_rep.wide_dof.is_none());
+
+        // Nikon 8-15mm fisheye (even at MOD where mag ~0.34 >= 0.25)
+        assert_eq!(
+            classify_lens(
+                Vendor::Nikon,
+                Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+                Some(15.0),
+                Some(15.0),
+                Some(0.34),
+                WetLensDiopter::None,
+            ),
+            LensCategory::Wide { is_fisheye: true }
+        );
+
+        // Sigma 15mm fisheye reported simply as "15mm"
+        assert_eq!(
+            classify_lens(
+                Vendor::Canon,
+                Some("15mm"),
+                Some(15.0),
+                Some(15.0),
+                None,
+                WetLensDiopter::None,
+            ),
+            LensCategory::Wide { is_fisheye: true }
+        );
+
+        // Nikon Z 14-30mm rectilinear wide (even at 30mm <= 35mm)
+        assert_eq!(
+            classify_lens(
+                Vendor::Nikon,
+                Some("NIKKOR Z 14-30mm f/4 S"),
+                Some(30.0),
+                Some(30.0),
+                None,
+                WetLensDiopter::None,
+            ),
+            LensCategory::Wide { is_fisheye: false }
+        );
+
+        // Nikon Z 24-50mm @ 50mm is Standard
+        assert_eq!(
+            classify_lens(
+                Vendor::Nikon,
+                Some("NIKKOR Z 24-50mm f/4-6.3"),
+                Some(50.0),
+                Some(50.0),
+                Some(0.01),
+                WetLensDiopter::None,
+            ),
+            LensCategory::Standard
+        );
+    }
+
+    #[test]
+    fn nikon_8_15_thick_lens_hh_prime_consistency_at_mod() {
+        let rep = analyze_optics(&OpticsInput {
+            vendor: Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+            f_number: Some(11.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(15.0),
+            focal_length_35mm: Some(15.0),
+            sony_focus_position2: None,
+            focus_distance_m: Some(0.16),
+            is_infinity: false,
+            image_width_px: 8256,
+            image_height_px: Some(5504),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            medium: Medium::Air,
+            wet_lens: WetLensDiopter::None,
+            port: Some(OpticalPort::Air),
+        })
+        .expect("8-15 MOD air");
+        let w = rep.wide_dof.expect("wide_dof");
+        assert!(w.used_lens_table);
+        assert_eq!(w.focus_distance, Some(WideFocusDistance::FiniteM(0.16)));
+        let near = w.near_m.expect("near");
+        let far = w.far_m.expect("far");
+        assert!(near < 0.16 && far > 0.16, "near={near} far={far}");
+        // Verify thick-lens HH' = 80.8 mm gives m ~ 0.34 at MOD 0.16 m
+        let d_eff = 160.0 - 80.8;
+        let u = d_eff / 15.0 - 2.0;
+        let m = 2.0 / (u + (u * u - 4.0).sqrt());
+        assert!((m - 0.34).abs() < 0.01, "m={m}");
+    }
+
+    #[test]
+    fn dome_port_dof_z8_8_15mm_across_domes_and_air() {
+        let base = |port: OpticalPort| {
+            analyze_optics(&OpticsInput {
+                vendor: Vendor::Nikon,
+                model: Some("NIKON Z 8"),
+                lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+                f_number: Some(11.0),
+                sony_f_number_2: None,
+                focal_length_mm: Some(15.0),
+                focal_length_35mm: Some(15.0),
+                sony_focus_position2: None,
+                focus_distance_m: Some(0.266),
+                is_infinity: false,
+                image_width_px: 8256,
+                image_height_px: Some(5504),
+                focal_plane_diagonal_mm: None,
+                focal_plane_x_res_ppmm: None,
+                sensor_pixel_pitch_um: None,
+                olympus_effective_aperture_ratio: None,
+                medium: Medium::Underwater,
+                wet_lens: WetLensDiopter::None,
+                port: Some(port),
+            })
+            .expect("z8 8-15")
+            .wide_dof
+            .expect("wide_dof")
+        };
+
+        let d100 = base(OpticalPort::Dome100mm);
+        assert_eq!(d100.far_m, None, "100mm dome far should be infinity");
+        assert!(d100.near_m.is_some());
+
+        let d110 = base(OpticalPort::Dome110mm);
+        match d110.focus_distance {
+            Some(WideFocusDistance::FiniteM(uw)) => {
+                assert!((uw - 0.40).abs() < 0.02, "110mm uw={uw}");
+            }
+            other => panic!("expected FiniteM, got {other:?}"),
+        }
+        let far110 = d110.far_m.expect("110mm far finite");
+        assert!(far110 > 1.5, "110mm far={far110}");
+        assert!(
+            (0.45..=0.52).contains(&d110.hyperfocal_m),
+            "110mm H={}",
+            d110.hyperfocal_m
+        );
+
+        let d140 = base(OpticalPort::Dome140mm);
+        let d230 = base(OpticalPort::Dome230mm);
+        match (d140.focus_distance, d230.focus_distance) {
+            (
+                Some(WideFocusDistance::FiniteM(uw140)),
+                Some(WideFocusDistance::FiniteM(uw230)),
+            ) => {
+                assert!(uw140 > 0.30 && uw230 > uw140, "uw140={uw140} uw230={uw230}");
+            }
+            other => panic!("expected FiniteM for 140/230 domes, got {other:?}"),
+        }
+
+        let air = base(OpticalPort::Air);
+        assert_eq!(air.port, ResolvedPort::Air);
+        match air.focus_distance {
+            Some(WideFocusDistance::FiniteM(d)) => assert!((d - 0.266).abs() < 1e-4),
+            other => panic!("expected Air FiniteM, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dome_past_infinity_and_inside_dome_edge_cases() {
+        let past_inf = analyze_optics(&OpticsInput {
+            vendor: Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+            f_number: Some(11.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(15.0),
+            focal_length_35mm: Some(15.0),
+            sony_focus_position2: None,
+            focus_distance_m: Some(2.0),
+            is_infinity: false,
+            image_width_px: 8256,
+            image_height_px: Some(5504),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            medium: Medium::Underwater,
+            wet_lens: WetLensDiopter::None,
+            port: Some(OpticalPort::Dome110mm),
+        })
+        .expect("past inf")
+        .wide_dof
+        .expect("wide_dof");
+        assert_eq!(
+            past_inf.focus_distance,
+            Some(WideFocusDistance::PastDomeInfinity)
+        );
+        assert_eq!(past_inf.far_m, None);
+
+        let inside = analyze_optics(&OpticsInput {
+            vendor: Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            lens_model: Some("AF-S Fisheye NIKKOR 8-15mm f/3.5-4.5E ED"),
+            f_number: Some(11.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(15.0),
+            focal_length_35mm: Some(15.0),
+            sony_focus_position2: None,
+            focus_distance_m: Some(0.16),
+            is_infinity: false,
+            image_width_px: 8256,
+            image_height_px: Some(5504),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            medium: Medium::Underwater,
+            wet_lens: WetLensDiopter::None,
+            port: Some(OpticalPort::Dome230mm),
+        })
+        .expect("inside dome")
+        .wide_dof
+        .expect("wide_dof");
+        assert_eq!(inside.focus_distance, Some(WideFocusDistance::InsideDome));
+        assert_eq!(inside.near_m, None);
+        assert_eq!(inside.far_m, None);
+    }
+
+    #[test]
+    fn missing_focus_distance_still_computes_hyperfocal_and_ignores_wet_lens_on_wide() {
+        let mut exif = NikonExifSummary::default();
+        exif.vendor = Vendor::Canon;
+        exif.camera_model = Some("Canon EOS 5D Mark IV".to_owned());
+        exif.lens_model = Some("15mm".to_owned());
+        exif.f_number = Some(8.0);
+        exif.focal_length_mm = Some(15.0);
+        exif.focus_distance_m = None;
+        exif.image_dims_exif = Some((6720, 4480));
+
+        let rep = analyze_optics_from_exif_with_port(
+            &exif,
+            6720,
+            WetLensDiopter::Plus10,
+            OpticalPort::Auto,
+        )
+        .expect("canon 15mm");
+        assert_eq!(rep.lens_category, LensCategory::Wide { is_fisheye: true });
+        assert_eq!(rep.effective_magnification, None);
+        let w = rep.wide_dof.expect("wide_dof");
+        assert_eq!(w.port, ResolvedPort::Dome { diameter_mm: 110.0 });
+        assert!(w.is_auto_port);
+        assert_eq!(w.focus_distance, None);
+        assert_eq!(w.near_m, None);
+        assert_eq!(w.far_m, None);
+        assert!(w.hyperfocal_m > 0.1 && w.hyperfocal_m < 2.0, "H={}", w.hyperfocal_m);
+    }
 }
+
