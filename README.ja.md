@@ -10,6 +10,12 @@
 
 👉 **[最新版をダウンロード（Windows / macOS）](https://github.com/jyuny1/rawpicker/releases/latest)** · [実測ベンチマーク](#実測ベンチマークと高速化の仕組み) · [お使いのカメラは対応していますか？](#お使いのカメラは対応していますか) · [よく使うショートカット](#よく使うショートカット)
 
+> [!IMPORTANT]
+> **初回起動時のご注意（v1.3.3+ · Windows / macOS）**  
+> 本プロジェクトは無料のオープンソースソフトウェアであり、配布バイナリは GitHub Actions 上で公開ビルドされていますが、商用コード署名／公証はまだ行っていません。そのため**初回起動時のみ**OSのセキュリティ警告が表示されます（一度許可すれば次回以降は通常どおり起動します）：
+> - **Windows（SmartScreen）**：「Windows によって PC が保護されました」と表示されたら、**「詳細情報（More info）」→「実行（Run anyway）」** をクリックしてください（または `rawpicker.exe` を右クリック → **プロパティ** → 下部の **「許可する（Unblock）」** にチェック）。
+> - **macOS（Gatekeeper）**：`rawpicker.app` を「アプリケーション」フォルダへ入れて初回起動を試したあと、**システム設定 → プライバシーとセキュリティ** の下部から **「このまま開く（Open Anyway）」** をクリックするか、ターミナルで `xattr -cr /Applications/rawpicker.app` を実行してください。
+
 ![rawpicker ビュー画面](docs/images/detail-view.png)
 
 ## 枚数が多くても迷わない、4ステップのセレクトフロー

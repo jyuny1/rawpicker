@@ -10,6 +10,12 @@
 
 👉 **[立即下載最新版（Windows / macOS）](https://github.com/jyuny1/rawpicker/releases/latest)** · [效能實測](#效能實測與加速機制) · [我的相機支援嗎？](#我的相機支援嗎) · [常用快速鍵](#常用快速鍵)
 
+> [!IMPORTANT]
+> **首次執行注意事項（v1.3.3+ · Windows / macOS）**  
+> 本專案為免費開源軟體，預編譯檔皆由 GitHub Actions 公開建置，但尚未付費購買商業程式碼簽章，因此**第一次開啟**會觸發系統安全提醒（只需放行一次，之後即可直接雙擊開啟）：
+> - **Windows（SmartScreen 藍色警示視窗）**：看到「Windows 已保護您的電腦」時，點選 **「其他資訊（More info）」→「仍要執行（Run anyway）」**；或對 `rawpicker.exe` 按右鍵 → **內容** → 勾選底部 **「解除封鎖（Unblock）」** 後再開啟。
+> - **macOS（Gatekeeper 阻擋）**：將 `rawpicker.app` 拖進「應用程式」並首次開啟後，前往 **系統設定 → 隱私權與安全性** 底部點選 **「仍要打開（Open Anyway）」**，或在終端機執行 `xattr -cr /Applications/rawpicker.app`。
+
 ![rawpicker 檢視介面](docs/images/detail-view.png)
 
 ## 4 步驟把幾千張篩成精華

@@ -10,6 +10,12 @@
 
 **[立即下载最新版（Windows / macOS）](https://github.com/jyuny1/rawpicker/releases/latest)** · [性能实测](#性能实测与加速机制) · [我的相机支持吗？](#我的相机支持吗) · [常用快捷键](#常用快捷键)
 
+> [!IMPORTANT]
+> **首次运行注意事项（v1.3.3+ · Windows / macOS）**  
+> 本项目为免费开源软件，预编译包均由 GitHub Actions 公开构建，但尚未购买商业代码签名证书，因此**首次打开**会触发系统安全提示（仅需放行一次，之后即可直接双击打开）：
+> - **Windows（SmartScreen 蓝色提示窗）**：看到“Windows 已保护你的电脑”时，点击 **“更多信息（More info）”→“仍要运行（Run anyway）”**；或右键 `rawpicker.exe` → **属性** → 勾选底部 **“解除锁定（Unblock）”** 后再运行。
+> - **macOS（Gatekeeper 拦截）**：将 `rawpicker.app` 拖入“应用程序”并首次打开后，前往 **系统设置 → 隐私与安全性** 底部点击 **“仍要打开（Open Anyway）”**，或在终端执行 `xattr -cr /Applications/rawpicker.app`。
+
 ![rawpicker 视图界面](docs/images/detail-view.png)
 
 ## 4 步从几千张水下 RAW 中果断筛出精选

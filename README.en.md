@@ -10,6 +10,12 @@ Back from a dive trip with 300+ RAWs a day—or 3,300+ across a liveaboard? With
 
 **[Download Latest Release (Windows / macOS)](https://github.com/jyuny1/rawpicker/releases/latest)** · [Benchmarks](#performance-benchmarks) · [Is My Camera Supported?](#is-my-camera-supported) · [Keyboard Shortcuts](#keyboard-shortcuts)
 
+> [!IMPORTANT]
+> **First-Launch Note (v1.3.3+ · Windows / macOS)**  
+> `rawpicker` is free open-source software built publicly on GitHub Actions, but release binaries are not yet commercially code-signed/notarized. You will see an OS security prompt **on the first run only** (once allowed, subsequent launches open normally):
+> - **Windows (SmartScreen)**: When "Windows protected your PC" appears, click **More info → Run anyway** (or right-click `rawpicker.exe` → **Properties** → check **Unblock** → **Apply**).
+> - **macOS (Gatekeeper)**: After dragging `rawpicker.app` into Applications and attempting to open it once, go to **System Settings → Privacy & Security** and click **Open Anyway**, or run `xattr -cr /Applications/rawpicker.app` in Terminal.
+
 ![rawpicker Detail View](docs/images/detail-view.png)
 
 ## From Thousands of RAWs to Keepers in 4 Steps
