@@ -2577,7 +2577,7 @@ mod tests {
         let far = w.far_m.expect("far");
         assert!(near < 0.16 && far > 0.16, "near={near} far={far}");
         // Verify thick-lens HH' = 80.8 mm gives m ~ 0.34 at MOD 0.16 m
-        let d_eff = 160.0 - 80.8;
+        let d_eff: f64 = 160.0 - 80.8;
         let u = d_eff / 15.0 - 2.0;
         let m = 2.0 / (u + (u * u - 4.0).sqrt());
         assert!((m - 0.34).abs() < 0.01, "m={m}");
