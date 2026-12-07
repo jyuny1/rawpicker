@@ -371,6 +371,8 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                 1 => FocusResult::Focus,
                 other => FocusResult::Unknown(other),
             }
+        } else if let Some(res) = raw.phase_detect_focus_result {
+            res
         } else {
             FocusResult::NotRecorded
         };
@@ -415,6 +417,38 @@ pub fn parse_nikon_metadata(nef_bytes: &[u8]) -> Result<NikonExifSummary, String
                                     role: AfRegionRole::Used,
                                     precision: AfPrecision::GridApprox,
                                     label: Some(label.to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+            } else if raw.phase_detect == 7 {
+                if let Some(grid) = summary.camera_model.as_deref().and_then(grid_for_model) {
+                    let mut primary_label: Option<String> = None;
+                    if raw.primary_point != 0 {
+                        if let Some(label) = crate::meta::nikon::point153_label(raw.primary_point) {
+                            if let Some(rect) = crate::meta::nikon::point153_rect(grid, &label) {
+                                summary.af_regions.push(AfRegion {
+                                    rect,
+                                    role: AfRegionRole::Primary,
+                                    precision: AfPrecision::GridApprox,
+                                    label: Some(label.clone()),
+                                });
+                                primary_label = Some(label);
+                            }
+                        }
+                    }
+                    for pt in raw.used_points {
+                        if let Some(label) = crate::meta::nikon::point153_label(pt) {
+                            if primary_label.as_deref() == Some(label.as_str()) {
+                                continue;
+                            }
+                            if let Some(rect) = crate::meta::nikon::point153_rect(grid, &label) {
+                                summary.af_regions.push(AfRegion {
+                                    rect,
+                                    role: AfRegionRole::Used,
+                                    precision: AfPrecision::GridApprox,
+                                    label: Some(label),
                                 });
                             }
                         }
@@ -535,7 +569,7 @@ mod tests {
         assert_eq!(meta_3485.camera_model.as_deref(), Some("NIKON D300S"));
         assert_eq!(meta_3485.af_area_mode, Some(AfAreaMode::DynamicPoints(51)));
         assert_eq!(meta_3485.af_box, None);
-        assert_eq!(meta_3485.focus_result, FocusResult::NotRecorded);
+        assert_eq!(meta_3485.focus_result, FocusResult::Focus);
         assert_eq!(meta_3485.af_regions.len(), 1);
         assert_eq!(meta_3485.af_regions[0].role, AfRegionRole::Primary);
         assert_eq!(meta_3485.af_regions[0].precision, AfPrecision::GridApprox);
@@ -558,7 +592,7 @@ mod tests {
         assert_eq!(meta_3504.af_regions[0].role, AfRegionRole::Primary);
         assert_eq!(meta_3504.af_regions[0].label.as_deref(), Some("C6"));
         assert_eq!(meta_3504.af_box, None);
-        assert_eq!(meta_3504.focus_result, FocusResult::NotRecorded);
+        assert_eq!(meta_3504.focus_result, FocusResult::OutOfFocus);
 
         // Multi-used: byte 8 = 0x03 (C6 + B6) -> Primary C6 and Used B6
         let mut multi = dsc_3485;
@@ -594,7 +628,7 @@ mod tests {
         assert_eq!(meta_d3000.camera_model.as_deref(), Some("NIKON D3000"));
         assert!(meta_d3000.af_regions.is_empty());
         assert_eq!(meta_d3000.af_box, None);
-        assert_eq!(meta_d3000.focus_result, FocusResult::NotRecorded);
+        assert_eq!(meta_d3000.focus_result, FocusResult::Focus);
     }
 
     #[test]

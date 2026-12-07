@@ -3,7 +3,9 @@
 pub mod af_grids;
 pub mod afinfo2;
 
-pub use af_grids::{grid_for_model, point51_label, point51_rect, AfGridId};
+pub use af_grids::{
+    grid_for_model, point153_label, point153_rect, point51_label, point51_rect, AfGridId,
+};
 pub use afinfo2::{area_mode_legacy, area_mode_v0400, AfAreaMode};
 
 use crate::color::ColorSpace;
@@ -11,13 +13,14 @@ use crate::meta::frame::af_box_to_norm;
 use crate::meta::model::{AfPrecision, AfRegion, AfRegionRole};
 use crate::meta::quirks::Vendor;
 use crate::meta::tiff::TiffReader;
-use afinfo2::{parse_af_info2_v0100, parse_af_info2_v0400, NikonAfRaw};
+use afinfo2::{parse_af_info2_v0100, parse_af_info2_v0101, parse_af_info2_v0400, NikonAfRaw};
 
 pub(crate) const TAG_MN_FOCUS_MODE: u16 = 0x0007;
 pub(crate) const TAG_MN_SERIAL_NUMBER: u16 = 0x001D;
 pub(crate) const TAG_MN_COLOR_SPACE: u16 = 0x001E;
 pub(crate) const TAG_MN_PICTURE_CONTROL_DATA: u16 = 0x0023;
 pub(crate) const TAG_MN_CROP_AREA: u16 = 0x0045;
+pub(crate) const TAG_MN_LENS: u16 = 0x0084;
 pub(crate) const TAG_MN_LENS_DATA: u16 = 0x0098;
 pub(crate) const TAG_MN_SENSOR_PIXEL_SIZE: u16 = 0x009A;
 pub(crate) const TAG_MN_SHUTTER_COUNT: u16 = 0x00A7;
@@ -87,60 +90,142 @@ fn decode_nikon_distance_u8(raw_u8: u8) -> Option<f32> {
     (meters.is_finite() && meters > 0.0 && meters < 1000.0).then_some(meters as f32)
 }
 
-fn parse_nikon_lens_data_focus_distance(
+/// Maps the 7-byte Nikon F-mount LensData signature
+/// `[LensIDNumber, LensFStops, MinFocalLength, MaxFocalLength, MaxApertureAtMinFocal, MaxApertureAtMaxFocal, MCUVersion]`
+/// to a canonical lens name when ExifIFD `LensModel` (0xA434) is absent (e.g. Nikon DSLRs).
+fn lookup_nikon_f_mount_lens(sig7: [u8; 7]) -> Option<&'static str> {
+    match sig7 {
+        // Nikon F-mount Micro / Macro lenses
+        [0x8A, 0x54, 0x6A, 0x6A, 0x24, 0x24, 0x8C] => Some("AF-S VR Micro-Nikkor 105mm f/2.8G IF-ED"),
+        [0x9C, 0x54, 0x56, 0x56, 0x24, 0x24, 0x9E] => Some("AF-S Micro Nikkor 60mm f/2.8G ED"),
+        [0x31, 0x54, 0x56, 0x56, 0x24, 0x24, 0x25] => Some("AF Micro-Nikkor 60mm f/2.8D"),
+        [0x1E, 0x54, 0x56, 0x56, 0x24, 0x24, 0x13] => Some("AF Micro-Nikkor 60mm f/2.8"),
+        [0x32, 0x54, 0x6A, 0x6A, 0x24, 0x24, 0x35] => Some("AF Micro-Nikkor 105mm f/2.8D"),
+        [0x1F, 0x54, 0x6A, 0x6A, 0x24, 0x24, 0x14] => Some("AF Micro-Nikkor 105mm f/2.8"),
+        [0xA7, 0x4B, 0x62, 0x62, 0x2C, 0x2C, 0xA9] => Some("AF-S DX Micro Nikkor 85mm f/3.5G ED VR"),
+        [0xB1, 0x48, 0x48, 0x48, 0x24, 0x24, 0xB3] => Some("AF-S DX Micro Nikkor 40mm f/2.8G"),
+        [0x2D, 0x48, 0x80, 0x80, 0x30, 0x30, 0x21] => Some("AF Micro-Nikkor 200mm f/4D IF-ED"),
+        [0x06, 0x54, 0x53, 0x53, 0x24, 0x24, 0x06] => Some("AF Micro-Nikkor 55mm f/2.8"),
+        // Nikon F-mount Fisheye & Wide lenses
+        [0xA7, 0x40, 0x11, 0x26, 0x2C, 0x34, 0xD2] => Some("AF-S Fisheye Nikkor 8-15mm f/3.5-4.5E ED"),
+        [0x34, 0x48, 0x29, 0x29, 0x24, 0x24, 0x32] => Some("AF Fisheye Nikkor 16mm f/2.8D"),
+        [0x80, 0x48, 0x1A, 0x1A, 0x24, 0x24, 0x85] => Some("AF DX Fisheye-Nikkor 10.5mm f/2.8G ED"),
+        [0x92, 0x48, 0x24, 0x37, 0x24, 0x24, 0x94] => Some("AF-S Zoom-Nikkor 14-24mm f/2.8G ED"),
+        [0xA3, 0x3C, 0x29, 0x44, 0x30, 0x30, 0xA5] => Some("AF-S Nikkor 16-35mm f/4G ED VR"),
+        // Common 3rd-party F-mount Macro & Fisheye lenses
+        [0x00, 0x40, 0x18, 0x2B, 0x2C, 0x34, 0x00] => Some("Tokina AT-X 107 AF DX Fisheye (AF 10-17mm f/3.5-4.5)"),
+        [0x26, 0x48, 0x27, 0x27, 0x24, 0x24, 0x1C] | [0xEA, 0x48, 0x27, 0x27, 0x24, 0x24, 0x1C] => {
+            Some("Sigma 15mm F2.8 EX Diagonal Fisheye")
+        }
+        [0x97, 0x48, 0x6A, 0x6A, 0x24, 0x24, 0x4B] => Some("Sigma Macro 105mm F2.8 EX DG OS HSM"),
+        [0xE5, 0x54, 0x6A, 0x6A, 0x24, 0x24, 0x35] => Some("Sigma Macro 105mm F2.8 EX DG"),
+        [0xFE, 0x54, 0x64, 0x64, 0x24, 0x24, 0xDF] | [0xE4, 0x54, 0x64, 0x64, 0x24, 0x24, 0xDF] => {
+            Some("Tamron SP 90mm f/2.8 Di VC USD Macro 1:1")
+        }
+        [0xF8, 0x55, 0x64, 0x64, 0x24, 0x24, 0x84] | [0xF8, 0x54, 0x64, 0x64, 0x24, 0x24, 0xDF] => {
+            Some("Tamron SP AF 90mm f/2.8 Di Macro 1:1")
+        }
+        _ => None,
+    }
+}
+
+fn lookup_f_mount_lens_at(buf: &[u8], offset: usize) -> Option<&'static str> {
+    let slice = buf.get(offset..offset + 7)?;
+    let sig7: [u8; 7] = slice.try_into().ok()?;
+    lookup_nikon_f_mount_lens(sig7)
+}
+
+fn format_compact_num(v: f64) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// Formats Nikon MakerNote `Lens` (0x0084) `[min_fl, max_fl, min_f, max_f]` rationals
+/// as a fallback lens label when neither ExifIFD `LensModel` nor F-mount LensData lookup matches.
+fn format_nikon_lens_spec_tag(vals: &[(u32, u32)]) -> Option<String> {
+    if vals.len() < 4 || vals.iter().take(4).any(|&(_, d)| d == 0) {
+        return None;
+    }
+    let min_fl = f64::from(vals[0].0) / f64::from(vals[0].1);
+    let max_fl = f64::from(vals[1].0) / f64::from(vals[1].1);
+    let min_f = f64::from(vals[2].0) / f64::from(vals[2].1);
+    let max_f = f64::from(vals[3].0) / f64::from(vals[3].1);
+    if ![min_fl, max_fl, min_f, max_f].into_iter().all(|v| v.is_finite() && v > 0.0) {
+        return None;
+    }
+    let fl_str = if (max_fl - min_fl).abs() < 0.1 {
+        format!("{}mm", format_compact_num(min_fl))
+    } else {
+        format!("{}-{}mm", format_compact_num(min_fl), format_compact_num(max_fl))
+    };
+    let f_str = if (max_f - min_f).abs() < 0.05 {
+        format!("f/{}", format_compact_num(min_f))
+    } else {
+        format!("f/{}-{}", format_compact_num(min_f), format_compact_num(max_f))
+    };
+    Some(format!("{fl_str} {f_str}"))
+}
+
+fn parse_nikon_lens_data(
     ld: &[u8],
     serial: Option<u32>,
     count: Option<u32>,
     is_manual_focus: bool,
-) -> (Option<f32>, bool) {
+) -> (Option<f32>, bool, Option<&'static str>) {
     let Some(ver) = ld.get(0..4) else {
-        return (None, false);
+        return (None, false, None);
     };
     match ver {
         b"0100" | b"0101" => {
+            let f_lens = lookup_f_mount_lens_at(ld, 0x0B);
             let Some(&raw_u8) = ld.get(0x09) else {
-                return (None, false);
+                return (None, false, f_lens);
             };
             if raw_u8 == 0 {
-                (None, true)
+                (None, true, f_lens)
             } else {
-                (decode_nikon_distance_u8(raw_u8), false)
+                (decode_nikon_distance_u8(raw_u8), false, f_lens)
             }
         }
         b"0201" | b"0202" | b"0203" => {
             let (Some(serial), Some(count)) = (serial, count) else {
-                return (None, false);
+                return (None, false, None);
             };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
+            let f_lens = lookup_f_mount_lens_at(&dec, 0x0B);
             let Some(&raw_u8) = dec.get(0x09) else {
-                return (None, false);
+                return (None, false, f_lens);
             };
             if raw_u8 == 0 {
-                (None, true)
+                (None, true, f_lens)
             } else {
-                (decode_nikon_distance_u8(raw_u8), false)
+                (decode_nikon_distance_u8(raw_u8), false, f_lens)
             }
         }
         b"0204" => {
             let (Some(serial), Some(count)) = (serial, count) else {
-                return (None, false);
+                return (None, false, None);
             };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
+            let f_lens = lookup_f_mount_lens_at(&dec, 0x0C);
             let Some(&raw_u8) = dec.get(0x0A) else {
-                return (None, false);
+                return (None, false, f_lens);
             };
             if raw_u8 == 0 {
-                (None, true)
+                (None, true, f_lens)
             } else {
-                (decode_nikon_distance_u8(raw_u8), false)
+                (decode_nikon_distance_u8(raw_u8), false, f_lens)
             }
         }
         b"0800" | b"0801" | b"0802" | b"0803" => {
             if ld.len() < 0x15 {
-                return (None, false);
+                return (None, false, None);
             }
             let (Some(serial), Some(count)) = (serial, count) else {
-                return (None, false);
+                return (None, false, None);
             };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
             let lens_id = dec
@@ -157,18 +242,18 @@ fn parse_nikon_lens_data_focus_distance(
                 // marks infinity; FocusDistanceRangeWidth (0x4C) can be 0 at finite far
                 // distances (e.g. NIKKOR Z 24-50mm at 7.37 m with 0x58 == 2).
                 if dec.get(0x58) == Some(&0) || (!is_manual_focus && dec.get(0x56) == Some(&2)) {
-                    return (None, true);
+                    return (None, true, None);
                 }
                 let raw_u16 = u16::from_le_bytes([dec[0x4E], dec[0x4F]]);
                 if raw_u16 == 0 || raw_u16 == 0xFFFF {
-                    return (None, false);
+                    return (None, false, None);
                 }
                 let val = f64::from(raw_u16) / 256.0;
                 let meters = 2.0_f64.powf((val - 80.0) / 12.0);
                 if meters.is_finite() && meters > 0.0 && meters < 1000.0 {
-                    return (Some(meters as f32), false);
+                    return (Some(meters as f32), false, None);
                 }
-                return (None, false);
+                return (None, false, None);
             }
 
             // FTZ-adapted F-mount lenses populate 0x04..0x15 (and auxiliary F-mount data in
@@ -178,16 +263,28 @@ fn parse_nikon_lens_data_focus_distance(
                 .is_some_and(|s| s.iter().all(|&b| b == 0));
             let mount_is_f = dec.get(0x5F).is_none_or(|&b| (b & 0x01) == 1);
             if lens_id == 0 && !old_all_zero && new_all_zero && mount_is_f {
+                let f_lens = lookup_f_mount_lens_at(&dec, 0x0D);
                 let raw_u8 = dec[0x0B];
                 if raw_u8 == 0 {
-                    return (None, true);
+                    return (None, true, f_lens);
                 }
-                return (decode_nikon_distance_u8(raw_u8), false);
+                return (decode_nikon_distance_u8(raw_u8), false, f_lens);
             }
-            (None, false)
+            (None, false, None)
         }
-        _ => (None, false),
+        _ => (None, false, None),
     }
+}
+
+#[cfg(test)]
+fn parse_nikon_lens_data_focus_distance(
+    ld: &[u8],
+    serial: Option<u32>,
+    count: Option<u32>,
+    is_manual_focus: bool,
+) -> (Option<f32>, bool) {
+    let (dist, inf, _) = parse_nikon_lens_data(ld, serial, count, is_manual_focus);
+    (dist, inf)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +448,7 @@ pub(crate) fn parse_nikon_makernote(
     let mut serial_key: Option<u32> = None;
     let mut shutter_count: Option<u32> = None;
     let mut lens_data_bytes: Option<&[u8]> = None;
+    let mut lens_spec_fallback: Option<String> = None;
 
     for entry in &entries {
         match entry.tag {
@@ -395,6 +493,11 @@ pub(crate) fn parse_nikon_makernote(
                     }
                 }
             }
+            TAG_MN_LENS => {
+                if let Some(vals) = mn_reader.entry_rational_list(entry, 4) {
+                    lens_spec_fallback = format_nikon_lens_spec_tag(&vals);
+                }
+            }
             TAG_MN_SHUTTER_COUNT => {
                 shutter_count = mn_reader.entry_u32(entry);
             }
@@ -425,7 +528,7 @@ pub(crate) fn parse_nikon_makernote(
             TAG_MN_AF_INFO_2 => {
                 if let Some(af_bytes) = mn_reader.entry_bytes(entry) {
                     match af_bytes.get(0..4) {
-                        Some(b"0400") | Some(b"0401") | Some(b"0402") => {
+                        Some(b"0400") | Some(b"0401") | Some(b"0402") | Some(b"0403") => {
                             if let Some((area_mode, af_box, focus_res)) =
                                 parse_af_info2_v0400(af_bytes, mn_reader.endian)
                             {
@@ -453,6 +556,14 @@ pub(crate) fn parse_nikon_makernote(
                                 af_raw = Some(raw);
                             }
                         }
+                        Some(b"0101") => {
+                            if let Some((area_mode, raw)) =
+                                parse_af_info2_v0101(af_bytes, mn_reader.endian)
+                            {
+                                summary.af_area_mode = area_mode;
+                                af_raw = Some(raw);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -467,16 +578,26 @@ pub(crate) fn parse_nikon_makernote(
         if let Some(ref mut raw) = af_raw {
             raw.exact_box = None;
             raw.phase_detect = 0;
+            raw.phase_detect_focus_result = None;
         }
     }
 
+    let mut f_mount_lens: Option<&'static str> = None;
     if let Some(ld) = lens_data_bytes {
         let is_manual = summary.focus_mode == FocusMode::Manual;
-        let (dist_m, is_inf) =
-            parse_nikon_lens_data_focus_distance(ld, serial_key, shutter_count, is_manual);
+        let (dist_m, is_inf, lens_name) =
+            parse_nikon_lens_data(ld, serial_key, shutter_count, is_manual);
         summary.is_infinity = is_inf;
         if let Some(d) = dist_m {
             summary.focus_distance_m = Some(d);
+        }
+        f_mount_lens = lens_name;
+    }
+    if summary.lens_model.is_none() {
+        if let Some(name) = f_mount_lens {
+            summary.lens_model = Some(name.to_owned());
+        } else if let Some(spec) = lens_spec_fallback {
+            summary.lens_model = Some(spec);
         }
     }
 
@@ -1167,5 +1288,42 @@ mod tests {
         assert!(!inf204);
         let d204 = d204.expect("0204");
         assert!((d204 - 1.0).abs() < 1e-4, "d204={d204}");
+    }
+
+    #[test]
+    fn nikon_f_mount_lens_data_0204_resolves_macro_lenses_and_spec_fallback() {
+        let serial = 8218674u32;
+        let count = 24967u32;
+
+        // AF-S VR Micro-Nikkor 105mm f/2.8G IF-ED (D850 LensData0204)
+        let mut plain_105 = vec![0u8; 33];
+        plain_105[0..4].copy_from_slice(b"0204");
+        plain_105[0x0A] = 82; // 1.122 m
+        plain_105[0x0C..0x13].copy_from_slice(&[0x8A, 0x54, 0x6A, 0x6A, 0x24, 0x24, 0x8C]);
+        let enc_105 = decrypt_nikon_data(&plain_105, 4, serial, count);
+        let (d_105, inf_105, lens_105) =
+            parse_nikon_lens_data(&enc_105, Some(serial), Some(count), false);
+        assert!(!inf_105);
+        assert!((d_105.expect("105 dist") - 1.122).abs() < 0.01);
+        assert_eq!(lens_105, Some("AF-S VR Micro-Nikkor 105mm f/2.8G IF-ED"));
+
+        // AF-S Micro Nikkor 60mm f/2.8G ED (D300S LensData0204)
+        let mut plain_60 = vec![0u8; 33];
+        plain_60[0..4].copy_from_slice(b"0204");
+        plain_60[0x0A] = 57; // ~0.266 m
+        plain_60[0x0C..0x13].copy_from_slice(&[0x9C, 0x54, 0x56, 0x56, 0x24, 0x24, 0x9E]);
+        let enc_60 = decrypt_nikon_data(&plain_60, 4, serial, count);
+        let (_, _, lens_60) = parse_nikon_lens_data(&enc_60, Some(serial), Some(count), false);
+        assert_eq!(lens_60, Some("AF-S Micro Nikkor 60mm f/2.8G ED"));
+
+        // TAG_MN_LENS fallback formatting
+        assert_eq!(
+            format_nikon_lens_spec_tag(&[(105, 1), (105, 1), (28, 10), (28, 10)]).as_deref(),
+            Some("105mm f/2.8")
+        );
+        assert_eq!(
+            format_nikon_lens_spec_tag(&[(8, 1), (15, 1), (35, 10), (45, 10)]).as_deref(),
+            Some("8-15mm f/3.5-4.5")
+        );
     }
 }

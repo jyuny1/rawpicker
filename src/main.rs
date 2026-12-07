@@ -41,7 +41,7 @@ use rawpicker::gdrive::{
 use rawpicker::gpu_raw::export::{GpuExportEngine, GpuExportRequest};
 use rawpicker::gpu_raw::{GpuRawPaintCallback, GpuRawShared};
 use rawpicker::meta::{
-    self, caps_for_vendor_model, frame as meta_frame, vendor_from_make, AfAreaMode, AfPrecision,
+    self, caps_for_vendor_model, frame as meta_frame, vendor_from_make, AfAreaMode,
     AfRegion, CameraCaps, FocusMode, FocusResult, NikonExifSummary, NormRect, Vendor,
 };
 use rawpicker::move_picked::{
@@ -11937,34 +11937,20 @@ fn draw_af_overlays(
 
     // Single mode label pill anchored above primary AF box
     let mode_text = format_focus_mode(exif);
-    let mut label = if caps.has_camera_focus_result {
-        let res_text = match exif.focus_result {
-            FocusResult::Focus => "Focus",
-            FocusResult::OutOfFocus => "OOF",
-            FocusResult::NotRecorded => "n/a",
-            FocusResult::Unknown(_) => "?",
-        };
-        if mode_text.is_empty() {
-            res_text.to_string()
-        } else {
-            format!("{mode_text} | {res_text}")
+    let res_text = if caps.has_camera_focus_result {
+        match exif.focus_result {
+            FocusResult::Focus => Some("Focus"),
+            FocusResult::OutOfFocus => Some("OOF"),
+            FocusResult::NotRecorded | FocusResult::Unknown(_) => None,
         }
     } else {
-        mode_text
+        None
     };
-    if region.precision == AfPrecision::GridApprox {
-        if let Some(pt_label) = region.label.as_deref() {
-            if label.is_empty() {
-                label = format!("{pt_label} (\u{2248} approx)");
-            } else {
-                label = format!("{label} | {pt_label} (\u{2248} approx)");
-            }
-        } else if label.is_empty() {
-            label = "AF (\u{2248} approx)".to_string();
-        } else {
-            label = format!("{label} (\u{2248} approx)");
-        }
-    }
+    let label = match (mode_text.is_empty(), res_text) {
+        (true, Some(r)) => r.to_string(),
+        (false, Some(r)) => format!("{mode_text} | {r}"),
+        (_, None) => mode_text,
+    };
 
     if !label.is_empty() {
         let place_below = anchor_rect.top() - viewport_rect.top() < 30.0;

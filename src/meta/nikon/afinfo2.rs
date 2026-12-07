@@ -237,6 +237,7 @@ pub(crate) struct NikonAfRaw {
     pub(crate) used_points: Vec<u8>,
     pub(crate) exact_box: Option<AfBox>,
     pub(crate) contrast_detect_in_focus: u8,
+    pub(crate) phase_detect_focus_result: Option<FocusResult>,
 }
 
 pub(crate) fn parse_af_info2_v0100(
@@ -292,6 +293,18 @@ pub(crate) fn parse_af_info2_v0100(
         None
     };
 
+    let phase_detect_focus_result = if !contrast_detect && phase_detect == 1 {
+        if !used_points.is_empty() {
+            Some(FocusResult::Focus)
+        } else if primary_point != 0 {
+            Some(FocusResult::OutOfFocus)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Some((
         af_area_mode,
         NikonAfRaw {
@@ -301,6 +314,105 @@ pub(crate) fn parse_af_info2_v0100(
             used_points,
             exact_box,
             contrast_detect_in_focus,
+            phase_detect_focus_result,
+        },
+    ))
+}
+
+pub(crate) fn parse_af_info2_v0101(
+    af_bytes: &[u8],
+    endian: Endian,
+) -> Option<(Option<AfAreaMode>, NikonAfRaw)> {
+    if af_bytes.len() < 0x45 || af_bytes.get(0..4) != Some(b"0101".as_slice()) {
+        return None;
+    }
+
+    let contrast_detect = *af_bytes.get(0x04)? != 0;
+    let area_code = *af_bytes.get(0x05)?;
+    let af_area_mode = Some(area_mode_legacy(area_code, contrast_detect));
+    let phase_detect = *af_bytes.get(0x06)?;
+    let primary_point = *af_bytes.get(0x44)?;
+
+    let mut used_points = Vec::new();
+    let mut phase_detect_focus_result = None;
+    if phase_detect == 7 {
+        let decode_mask = |mask: &[u8]| -> Vec<u8> {
+            let mut pts = Vec::new();
+            for (i, &byte) in mask.iter().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                for j in 0..8usize {
+                    if (byte & (1 << j)) != 0 {
+                        let idx = i * 8 + j + 1;
+                        if idx <= 153 {
+                            pts.push(idx as u8);
+                        }
+                    }
+                }
+            }
+            pts
+        };
+        // Prefer AFPointsInFocus (0x30..0x44), falling back to AFPointsUsed (0x08..0x1C).
+        let in_focus_pts = af_bytes
+            .get(0x30..0x44)
+            .map(&decode_mask)
+            .unwrap_or_default();
+        let used_mask_pts = af_bytes
+            .get(0x08..0x1C)
+            .map(&decode_mask)
+            .unwrap_or_default();
+        let has_selected = af_bytes
+            .get(0x1C..0x30)
+            .is_some_and(|m| m.iter().any(|&b| b != 0));
+        if !in_focus_pts.is_empty() {
+            used_points = in_focus_pts;
+            if !contrast_detect {
+                phase_detect_focus_result = Some(FocusResult::Focus);
+            }
+        } else {
+            used_points = used_mask_pts;
+            if !contrast_detect && (!used_points.is_empty() || has_selected || primary_point != 0) {
+                phase_detect_focus_result = Some(FocusResult::OutOfFocus);
+            }
+        }
+    }
+
+    let (exact_box, contrast_detect_in_focus) = if contrast_detect && af_bytes.len() >= 0x53 {
+        let af_image_w = u32::from(endian.read_u16(af_bytes.get(0x46..0x48)?)?);
+        let af_image_h = u32::from(endian.read_u16(af_bytes.get(0x48..0x4A)?)?);
+        let x = u32::from(endian.read_u16(af_bytes.get(0x4A..0x4C)?)?);
+        let y = u32::from(endian.read_u16(af_bytes.get(0x4C..0x4E)?)?);
+        let w = u32::from(endian.read_u16(af_bytes.get(0x4E..0x50)?)?);
+        let h = u32::from(endian.read_u16(af_bytes.get(0x50..0x52)?)?);
+        let in_focus = *af_bytes.get(0x52)?;
+        let bx = if af_image_w > 0 && af_image_h > 0 && w > 0 && h > 0 {
+            Some(AfBox {
+                x,
+                y,
+                w,
+                h,
+                af_image_w,
+                af_image_h,
+            })
+        } else {
+            None
+        };
+        (bx, in_focus)
+    } else {
+        (None, 0)
+    };
+
+    Some((
+        af_area_mode,
+        NikonAfRaw {
+            contrast_detect,
+            phase_detect,
+            primary_point,
+            used_points,
+            exact_box,
+            contrast_detect_in_focus,
+            phase_detect_focus_result,
         },
     ))
 }
@@ -312,7 +424,7 @@ pub(crate) fn parse_af_info2_v0400(
     if af_bytes.len() < 0x4B {
         return None;
     }
-    if !matches!(af_bytes.get(0..4), Some(b"0400" | b"0401" | b"0402")) {
+    if !matches!(af_bytes.get(0..4), Some(b"0400" | b"0401" | b"0402" | b"0403")) {
         return None;
     }
 
@@ -589,7 +701,7 @@ mod tests {
 
     #[test]
     fn test_parse_af_info2_v0400_coords_available_and_versions() {
-        for ver in [b"0400", b"0401", b"0402"] {
+        for ver in [b"0400", b"0401", b"0402", b"0403"] {
             let mut buf = vec![0u8; 0x4B];
             buf[0..4].copy_from_slice(ver);
             buf[0x05] = 193; // Single
@@ -615,5 +727,36 @@ mod tests {
             assert_eq!(mode_off, Some(AfAreaMode::Single));
             assert_eq!(box_none, None);
         }
+    }
+
+    #[test]
+    fn test_parse_af_info2_v0100_and_v0101_focus_and_oof() {
+        // v0100 51-pt: used_points non-empty => Focus; empty with primary_point => OOF
+        let mut v100 = vec![0u8; 30];
+        v100[0..4].copy_from_slice(b"0100");
+        v100[0x06] = 1; // PhaseDetectAF = 51-pt
+        v100[0x07] = 1; // PrimaryAFPoint = C6
+        v100[0x08] = 0x01;
+        let (_, raw_focus) = parse_af_info2_v0100(&v100, Endian::Little).expect("v0100 focus");
+        assert_eq!(raw_focus.phase_detect_focus_result, Some(FocusResult::Focus));
+
+        v100[0x08] = 0x00; // no used points => OOF
+        let (_, raw_oof) = parse_af_info2_v0100(&v100, Endian::Little).expect("v0100 oof");
+        assert_eq!(raw_oof.phase_detect_focus_result, Some(FocusResult::OutOfFocus));
+
+        // v0101 153-pt (D850): AFPointsInFocus non-empty => Focus; empty with selected/primary => OOF
+        let mut v101 = vec![0u8; 84];
+        v101[0..4].copy_from_slice(b"0101");
+        v101[0x06] = 7; // PhaseDetectAF = 153-pt
+        v101[0x08] = 0x01; // AFPointsUsed = E9
+        v101[0x1C] = 0x01; // AFPointsSelected = E9
+        v101[0x30] = 0x01; // AFPointsInFocus = E9
+        v101[0x44] = 1; // PrimaryAFPoint = E9
+        let (_, raw101_focus) = parse_af_info2_v0101(&v101, Endian::Little).expect("v0101 focus");
+        assert_eq!(raw101_focus.phase_detect_focus_result, Some(FocusResult::Focus));
+
+        v101[0x30] = 0x00; // AFPointsInFocus empty => OOF
+        let (_, raw101_oof) = parse_af_info2_v0101(&v101, Endian::Little).expect("v0101 oof");
+        assert_eq!(raw101_oof.phase_detect_focus_result, Some(FocusResult::OutOfFocus));
     }
 }

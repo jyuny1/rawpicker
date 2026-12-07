@@ -9,6 +9,10 @@ pub enum AfGridId {
     Nikon51Dx,
     /// 51-point Multi-CAM 3500FX coverage (e.g. D3, D3S, D3X, D700).
     Nikon51Fx,
+    /// 153-point Multi-CAM 20K FX coverage (e.g. D850, D5, D6).
+    Nikon153Fx,
+    /// 153-point Multi-CAM 20K DX coverage (e.g. D500).
+    Nikon153Dx,
 }
 
 /// Maps an EXIF `Model` string (trimmed, ASCII case-insensitive, exact match) to an [`AfGridId`].
@@ -16,14 +20,34 @@ pub enum AfGridId {
 /// Exact matching avoids false positives such as `"NIKON D3000"` or `"NIKON D3100"`.
 pub fn grid_for_model(model: &str) -> Option<AfGridId> {
     let trimmed = model.trim();
-    if trimmed.eq_ignore_ascii_case("NIKON D300") || trimmed.eq_ignore_ascii_case("NIKON D300S") {
+    if trimmed.eq_ignore_ascii_case("NIKON D300")
+        || trimmed.eq_ignore_ascii_case("NIKON D300S")
+        || trimmed.eq_ignore_ascii_case("NIKON D7100")
+        || trimmed.eq_ignore_ascii_case("NIKON D7200")
+        || trimmed.eq_ignore_ascii_case("NIKON D7500")
+    {
         Some(AfGridId::Nikon51Dx)
     } else if trimmed.eq_ignore_ascii_case("NIKON D3")
         || trimmed.eq_ignore_ascii_case("NIKON D3S")
         || trimmed.eq_ignore_ascii_case("NIKON D3X")
+        || trimmed.eq_ignore_ascii_case("NIKON D4")
+        || trimmed.eq_ignore_ascii_case("NIKON D4S")
         || trimmed.eq_ignore_ascii_case("NIKON D700")
+        || trimmed.eq_ignore_ascii_case("NIKON D750")
+        || trimmed.eq_ignore_ascii_case("NIKON D780")
+        || trimmed.eq_ignore_ascii_case("NIKON D800")
+        || trimmed.eq_ignore_ascii_case("NIKON D800E")
+        || trimmed.eq_ignore_ascii_case("NIKON D810")
+        || trimmed.eq_ignore_ascii_case("NIKON D810A")
     {
         Some(AfGridId::Nikon51Fx)
+    } else if trimmed.eq_ignore_ascii_case("NIKON D850")
+        || trimmed.eq_ignore_ascii_case("NIKON D5")
+        || trimmed.eq_ignore_ascii_case("NIKON D6")
+    {
+        Some(AfGridId::Nikon153Fx)
+    } else if trimmed.eq_ignore_ascii_case("NIKON D500") {
+        Some(AfGridId::Nikon153Dx)
     } else {
         None
     }
@@ -128,10 +152,61 @@ pub fn point51_rect(grid: AfGridId, label: &str) -> Option<NormRect> {
     let (x0, dx, row_ys, w, h) = match grid {
         AfGridId::Nikon51Dx => (DX_X0, DX_DX, &DX_ROW_Y, DX_PT_W, DX_PT_H),
         AfGridId::Nikon51Fx => (FX_X0, FX_DX, &FX_ROW_Y, FX_PT_W, FX_PT_H),
+        AfGridId::Nikon153Fx | AfGridId::Nikon153Dx => return None,
     };
 
     let cx = x0 + (c - 1) as f32 * dx;
     let cy = row_ys[row_idx];
+    Some(NormRect::from_center_size(cx, cy, w, h))
+}
+
+/// Maps a 1-based Nikon 153-point Multi-CAM 20K AF point index (`%afPoints153` in ExifTool
+/// `Nikon.pm`) to its label (`"A1"..="I17"`, with `1 => "E9"` at center).
+pub fn point153_label(n: u8) -> Option<String> {
+    if n == 0 || n > 153 {
+        return None;
+    }
+    const ROWS: [char; 9] = ['E', 'D', 'C', 'B', 'A', 'F', 'G', 'H', 'I'];
+    const COLS: [u8; 17] = [9, 10, 11, 8, 7, 12, 13, 14, 15, 16, 17, 6, 5, 4, 3, 2, 1];
+    let idx = usize::from(n - 1);
+    let row = ROWS[idx % 9];
+    let col = COLS[idx / 9];
+    Some(format!("{row}{col}"))
+}
+
+// APPROXIMATE — Multi-CAM 20K 153-point (9 rows A..I x 17 cols 1..17) coverage.
+const FX153_X0: f32 = 0.19;
+const FX153_DX: f32 = 0.03875;
+const FX153_Y0: f32 = 0.26;
+const FX153_DY: f32 = 0.06;
+const FX153_PT_W: f32 = 0.022;
+const FX153_PT_H: f32 = 0.036;
+
+const DX153_X0: f32 = 0.03;
+const DX153_DX: f32 = 0.05875;
+const DX153_Y0: f32 = 0.14;
+const DX153_DY: f32 = 0.09;
+const DX153_PT_W: f32 = 0.033;
+const DX153_PT_H: f32 = 0.054;
+
+/// Computes the approximate normalized rectangle for a 153-point AF label (e.g. `"E9"`, `"A1"`).
+pub fn point153_rect(grid: AfGridId, label: &str) -> Option<NormRect> {
+    let row_byte = *label.as_bytes().first()?;
+    if !(b'A'..=b'I').contains(&row_byte) {
+        return None;
+    }
+    let row_idx = usize::from(row_byte - b'A');
+    let col: usize = label.get(1..)?.parse().ok()?;
+    if col == 0 || col > 17 {
+        return None;
+    }
+    let (x0, dx, y0, dy, w, h) = match grid {
+        AfGridId::Nikon153Fx => (FX153_X0, FX153_DX, FX153_Y0, FX153_DY, FX153_PT_W, FX153_PT_H),
+        AfGridId::Nikon153Dx => (DX153_X0, DX153_DX, DX153_Y0, DX153_DY, DX153_PT_W, DX153_PT_H),
+        AfGridId::Nikon51Dx | AfGridId::Nikon51Fx => return None,
+    };
+    let cx = x0 + (col - 1) as f32 * dx;
+    let cy = y0 + row_idx as f32 * dy;
     Some(NormRect::from_center_size(cx, cy, w, h))
 }
 
@@ -181,5 +256,24 @@ mod tests {
         assert_eq!(point51_rect(AfGridId::Nikon51Dx, "A10"), None);
         assert_eq!(point51_rect(AfGridId::Nikon51Dx, "B12"), None);
         assert_eq!(point51_rect(AfGridId::Nikon51Dx, "F1"), None);
+    }
+
+    #[test]
+    fn test_point153_label_and_rect_geometry() {
+        assert_eq!(grid_for_model("NIKON D850"), Some(AfGridId::Nikon153Fx));
+        assert_eq!(grid_for_model("NIKON D500"), Some(AfGridId::Nikon153Dx));
+        assert_eq!(point153_label(1).as_deref(), Some("E9"));
+        assert_eq!(point153_label(153).as_deref(), Some("I1"));
+        assert_eq!(point153_label(0), None);
+        assert_eq!(point153_label(154), None);
+
+        for grid in [AfGridId::Nikon153Fx, AfGridId::Nikon153Dx] {
+            let e9 = point153_rect(grid, "E9").expect("E9 rect");
+            let (cx, cy) = e9.center();
+            assert!((cx - 0.50).abs() < 1e-5, "E9 cx={cx}");
+            assert!((cy - 0.50).abs() < 1e-5, "E9 cy={cy}");
+        }
+        assert_eq!(point153_rect(AfGridId::Nikon153Fx, "J1"), None);
+        assert_eq!(point153_rect(AfGridId::Nikon153Fx, "A18"), None);
     }
 }
