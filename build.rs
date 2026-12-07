@@ -3,7 +3,20 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn resolve_windows_version() -> (String, (u16, u16, u16, u16)) {
+fn git_latest_tag() -> Option<String> {
+    let out = Command::new("git")
+        .args(["describe", "--tags", "--abbrev=0"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?;
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn resolve_app_version() -> (String, (u16, u16, u16, u16)) {
     let raw = env::var("RAWPICKER_VERSION")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -17,6 +30,7 @@ fn resolve_windows_version() -> (String, (u16, u16, u16, u16)) {
                 None
             }
         })
+        .or_else(git_latest_tag)
         .or_else(|| env::var("CARGO_PKG_VERSION").ok())
         .unwrap_or_else(|| "0.1.0".to_string());
 
@@ -69,9 +83,14 @@ fn render_rc_with_version(template: &str, ver_str: &str, quad: (u16, u16, u16, u
 fn main() {
     println!("cargo:rerun-if-changed=assets/rawpicker.rc");
     println!("cargo:rerun-if-changed=assets/rawpicker.ico");
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/refs/tags");
     println!("cargo:rerun-if-env-changed=RAWPICKER_VERSION");
     println!("cargo:rerun-if-env-changed=GITHUB_REF");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
+
+    let (ver_str, quad) = resolve_app_version();
+    println!("cargo:rustc-env=RAWPICKER_APP_VERSION={ver_str}");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -86,7 +105,6 @@ fn main() {
         .unwrap_or_else(|_| PathBuf::from("."));
     let assets_dir = manifest_dir.join("assets");
     let template_rc_path = assets_dir.join("rawpicker.rc");
-    let (ver_str, quad) = resolve_windows_version();
     let generated_rc_path = PathBuf::from(&out_dir).join("rawpicker.rc");
     let rc_path = match fs::read_to_string(&template_rc_path).and_then(|tpl| {
         let rendered = render_rc_with_version(&tpl, &ver_str, quad);

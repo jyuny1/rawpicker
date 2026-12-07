@@ -54,7 +54,9 @@ use rawpicker::optics;
 use rawpicker::prefs::{
     load_prefs, save_prefs, CollisionPolicy, MoveMode, PersistedLutSelection, UserPrefs,
 };
-use rawpicker::triage::{load_folder_triage, save_folder_triage, FolderTriageState, TriageMark};
+use rawpicker::triage::{
+    load_folder_triage, save_folder_triage, FolderTriageState, PhotoSettings, TriageMark,
+};
 use rawpicker::viewer;
 use rawpicker::wb;
 
@@ -1316,9 +1318,7 @@ struct RawPickerApp {
     status_error: Option<String>,
 
     display_source: DisplaySource,
-    raw_exposure_ev: f32,
-    raw_tone: ToneAdjustments,
-    raw_wb_temp_by_path: HashMap<PathBuf, f32>,
+    triage_dirty_since: Option<Instant>,
     tone_input_edit: Option<(ToneInputField, String, String)>,
     raw_show_clip: bool,
     raw_use_dcp: bool,
@@ -1331,8 +1331,6 @@ struct RawPickerApp {
     dcp_list_cache: HashMap<(String, String), Vec<PathBuf>>,
     black_level_fix_enabled: bool,
     display_color_space: ColorSpace,
-    wet_lens: optics::WetLensDiopter,
-    optics_port: optics::OpticalPort,
     color_tex_seq: u64,
     show_af_box: bool,
     show_heatmap: bool,
@@ -1609,7 +1607,6 @@ impl RawPickerApp {
         let now = Instant::now();
         let mut prefs = load_prefs();
         let raw_use_dcp = prefs.raw_use_dcp;
-        let optics_port = prefs.optics_port;
         let (raw_use_cube_lut, lut_selection) =
             reconcile_lut_selection(prefs.raw_use_cube_lut, prefs.lut_selection.clone());
         prefs.raw_use_cube_lut = raw_use_cube_lut;
@@ -1673,9 +1670,7 @@ impl RawPickerApp {
             loading_analysis: false,
             status_error: None,
             display_source: initial_display_source,
-            raw_exposure_ev: 0.0,
-            raw_tone: ToneAdjustments::default(),
-            raw_wb_temp_by_path: HashMap::new(),
+            triage_dirty_since: None,
             tone_input_edit: None,
             raw_show_clip: false,
             raw_use_dcp,
@@ -1688,8 +1683,6 @@ impl RawPickerApp {
             dcp_list_cache: HashMap::new(),
             black_level_fix_enabled: true,
             display_color_space: ColorSpace::Srgb,
-            wet_lens: optics::WetLensDiopter::None,
-            optics_port,
             color_tex_seq: 0,
             show_af_box: true,
             show_heatmap: false,
@@ -1747,6 +1740,9 @@ impl RawPickerApp {
             self.last_move_manifest = None;
             self.move_result_banner = None;
         }
+        if self.triage_dirty_since.is_some() {
+            self.save_current_triage();
+        }
         self.folder_total_bytes = 0;
         match scan_raw_files(&folder) {
             Ok(files) => {
@@ -1770,7 +1766,7 @@ impl RawPickerApp {
                     dm.clear();
                 }
                 self.analyzed_badges.clear();
-                self.raw_wb_temp_by_path.clear();
+                self.triage_dirty_since = None;
                 self.tone_input_edit = None;
                 self.viewport = ViewportState::default();
                 self.last_fit_zoom_phys = None;
@@ -1958,6 +1954,7 @@ impl RawPickerApp {
     }
 
     fn save_current_triage(&mut self) {
+        self.triage_dirty_since = None;
         let Some(ref folder) = self.folder else {
             return;
         };
@@ -1968,6 +1965,59 @@ impl RawPickerApp {
         }
         if let Err(err) = save_folder_triage(folder, &self.triage_state) {
             self.status_error = Some(err);
+        }
+    }
+
+    fn flush_dirty_triage_if_due(&mut self) {
+        if let Some(since) = self.triage_dirty_since {
+            if since.elapsed() >= Duration::from_millis(350) {
+                self.save_current_triage();
+            }
+        }
+    }
+
+    fn photo_settings_for_path(&self, path: &Path) -> Option<&PhotoSettings> {
+        let name = file_basename(path)?;
+        self.triage_state.photo_settings.get(&name)
+    }
+
+    fn effective_exposure_ev_for_path(&self, path: &Path) -> f32 {
+        self.photo_settings_for_path(path)
+            .and_then(|s| s.exposure_ev)
+            .unwrap_or(0.0)
+    }
+
+    fn effective_tone_for_path(&self, path: &Path) -> ToneAdjustments {
+        self.photo_settings_for_path(path)
+            .and_then(|s| s.tone)
+            .unwrap_or_default()
+    }
+
+    fn effective_wet_lens_for_path(&self, path: &Path) -> optics::WetLensDiopter {
+        self.photo_settings_for_path(path)
+            .and_then(|s| s.wet_lens)
+            .unwrap_or(optics::WetLensDiopter::None)
+    }
+
+    fn effective_optics_port_for_path(&self, path: &Path) -> optics::OpticalPort {
+        self.photo_settings_for_path(path)
+            .and_then(|s| s.optics_port)
+            .unwrap_or(self.prefs.optics_port)
+    }
+
+    fn update_photo_settings_for_path(&mut self, path: &Path, f: impl FnOnce(&mut PhotoSettings)) {
+        let Some(name) = file_basename(path) else {
+            return;
+        };
+        let mut entry = self
+            .triage_state
+            .photo_settings
+            .remove(&name)
+            .unwrap_or_default();
+        f(&mut entry);
+        entry.sanitize();
+        if !entry.is_empty() {
+            self.triage_state.photo_settings.insert(name, entry);
         }
     }
 
@@ -2110,7 +2160,7 @@ impl RawPickerApp {
     }
 
     fn wb_temp_kelvin_for_path(&self, path: &Path) -> Option<f32> {
-        self.raw_wb_temp_by_path.get(path).copied()
+        self.photo_settings_for_path(path).and_then(|s| s.wb_temp_k)
     }
 
     fn evict_farthest_if_full(&mut self) {
@@ -4333,17 +4383,7 @@ impl RawPickerApp {
 
         let out_dir = PathBuf::from(&out_dir_str);
         let options = self.jpg_export_dialog.options.clone();
-        let exposure_ev = if options.apply_tone {
-            self.raw_exposure_ev
-        } else {
-            0.0
-        };
-        let tone = if options.apply_tone {
-            self.raw_tone
-        } else {
-            ToneAdjustments::default()
-        };
-        let wb_temp_by_path = self.raw_wb_temp_by_path.clone();
+        let photo_settings_by_name = self.triage_state.photo_settings.clone();
         let raw_use_cube_lut = self.raw_use_cube_lut;
         let lut_selection = self.lut_selection.clone();
         let raw_use_dcp = self.raw_use_dcp;
@@ -4491,8 +4531,19 @@ impl RawPickerApp {
                     payload.decoded.bl_fix.as_ref(),
                     bl_fix_enabled,
                 );
+                let per_photo = photo_settings_by_name.get(&item.basename);
+                let exposure_ev = if options.apply_tone {
+                    per_photo.and_then(|s| s.exposure_ev).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let tone = if options.apply_tone {
+                    per_photo.and_then(|s| s.tone).unwrap_or_default()
+                } else {
+                    ToneAdjustments::default()
+                };
                 let wb_temp_kelvin = if options.apply_tone {
-                    wb_temp_by_path.get(&item.src).copied()
+                    per_photo.and_then(|s| s.wb_temp_k)
                 } else {
                     None
                 };
@@ -5086,12 +5137,12 @@ impl RawPickerApp {
             self.cache.retain(|c| !moved_set.contains(&c.path));
             for p in &moved_set {
                 self.analyzed_badges.remove(p);
-                self.raw_wb_temp_by_path.remove(p);
                 self.prefetch_in_flight.remove(p);
                 self.prefetch_failed.remove(p);
                 if let Some(name) = file_basename(p) {
                     self.triage_state.marks.remove(&name);
                     self.triage_state.bl_fixed_files.remove(&name);
+                    self.triage_state.photo_settings.remove(&name);
                 }
             }
             self.gdrive.plan = None;
@@ -6939,6 +6990,7 @@ impl eframe::App for RawPickerApp {
         self.drain_gdrive_events();
         self.drain_dcp_events(ctx);
         self.handle_dropped_files(ctx);
+        self.flush_dirty_triage_if_due();
         self.refresh_grid_cache();
         self.handle_keyboard(ctx);
         self.maybe_dispatch_prefetch(ctx);
@@ -9161,8 +9213,8 @@ impl RawPickerApp {
         optics::analyze_optics_from_exif_with_port(
             &photo.exif,
             sensor_image_w,
-            self.wet_lens,
-            self.optics_port,
+            self.effective_wet_lens_for_path(&photo.path),
+            self.effective_optics_port_for_path(&photo.path),
         )
     }
 
@@ -9186,8 +9238,12 @@ impl RawPickerApp {
             photo.exif.vendor,
             photo.exif.camera_model.as_deref().unwrap_or(""),
         );
-        let mut wet_lens_edit = self.wet_lens;
-        let mut optics_port_edit = self.optics_port;
+        let current_wet_lens = self.effective_wet_lens_for_path(&photo.path);
+        let current_optics_port = self.effective_optics_port_for_path(&photo.path);
+        let current_exposure_ev = self.effective_exposure_ev_for_path(&photo.path);
+        let current_tone = self.effective_tone_for_path(&photo.path);
+        let mut wet_lens_edit = current_wet_lens;
+        let mut optics_port_edit = current_optics_port;
         let optics_report = self.optics_report_for_photo(photo);
 
         let filename = photo
@@ -9243,7 +9299,7 @@ impl RawPickerApp {
                     format!(
                         "View: GPU 14-bit RAW ({}, EV {:+.1}, ~{:.1} ms){}",
                         mode_tag,
-                        self.raw_exposure_ev,
+                        current_exposure_ev,
                         info.upload_ms,
                         if self.raw_show_clip { " [Clip]" } else { "" }
                     )
@@ -9891,7 +9947,7 @@ impl RawPickerApp {
                 ui.add_space(8.0);
 
                 // 3-column metric sub-tiles (#0c0e11, 1px #3c4a42/60, rounded 8px)
-                let tiles = build_optics_metric_tiles(opt, self.wet_lens);
+                let tiles = build_optics_metric_tiles(opt, current_wet_lens);
 
                 ui.columns(3, |cols| {
                     for (col, tile) in cols.iter_mut().zip(tiles.iter()) {
@@ -10000,14 +10056,14 @@ impl RawPickerApp {
         ui.add_space(8.0);
         let mut tone_changed = false;
         let mut reset_all_tone = false;
-        let mut ev_edit = self.raw_exposure_ev;
-        let mut tone_edit = self.raw_tone;
+        let mut ev_edit = current_exposure_ev;
+        let mut tone_edit = current_tone;
         let raw_active = self.display_source == DisplaySource::GpuRaw;
         let current_path = self.selected_idx.and_then(|i| self.files.get(i)).cloned();
         let as_shot_kelvin = self.current_photo().and_then(|p| p.as_shot_kelvin);
         let current_wb_override = current_path
             .as_ref()
-            .and_then(|p| self.raw_wb_temp_by_path.get(p).copied());
+            .and_then(|p| self.wb_temp_kelvin_for_path(p));
         let mut next_wb_override = current_wb_override;
         if !raw_active {
             self.tone_input_edit = None;
@@ -10512,27 +10568,33 @@ impl RawPickerApp {
             }
         }
 
-        if wet_lens_edit != self.wet_lens {
-            self.wet_lens = wet_lens_edit;
+        if wet_lens_edit != current_wet_lens {
+            if let Some(ref p) = current_path {
+                self.update_photo_settings_for_path(p, |s| {
+                    s.wet_lens = (wet_lens_edit != optics::WetLensDiopter::None)
+                        .then_some(wet_lens_edit);
+                });
+                self.save_current_triage();
+            }
         }
-        if optics_port_edit != self.optics_port {
-            self.optics_port = optics_port_edit;
-            self.prefs.optics_port = optics_port_edit;
-            self.persist_prefs_async();
+        if optics_port_edit != current_optics_port {
+            if let Some(ref p) = current_path {
+                let default_port = self.prefs.optics_port;
+                self.update_photo_settings_for_path(p, |s| {
+                    s.optics_port = (optics_port_edit != default_port).then_some(optics_port_edit);
+                });
+                self.save_current_triage();
+            }
         }
 
         if tone_changed && (raw_active || reset_all_tone) {
-            self.raw_exposure_ev = ev_edit;
-            self.raw_tone = tone_edit;
             if let Some(ref p) = current_path {
-                match next_wb_override {
-                    Some(k) => {
-                        self.raw_wb_temp_by_path.insert(p.clone(), k);
-                    }
-                    None => {
-                        self.raw_wb_temp_by_path.remove(p);
-                    }
-                }
+                self.update_photo_settings_for_path(p, |s| {
+                    s.exposure_ev = (ev_edit.abs() > 1e-4).then_some(ev_edit);
+                    s.tone = (!tone_edit.is_default()).then_some(tone_edit);
+                    s.wb_temp_k = next_wb_override;
+                });
+                self.triage_dirty_since = Some(Instant::now());
             }
             if raw_active {
                 self.on_raw_grading_changed();
@@ -10557,7 +10619,7 @@ impl RawPickerApp {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space((viewport_rect.height() * 0.35).max(20.0));
-                    ui.heading("rawpicker - RAW Focus Culling");
+                    ui.heading(APP_TITLE);
                     ui.add_space(8.0);
                     ui.weak("Open any RAW (.NEF / .ARW / .CR2 / .CR3 / .ORF) file to load its folder, or pass a path as CLI argument 1.");
                     ui.add_space(12.0);
@@ -10782,8 +10844,8 @@ impl RawPickerApp {
                     zoom_phys: eff_zoom_phys,
                     viewport_phys_w: viewport_rect.width() * ppp,
                     viewport_phys_h: viewport_rect.height() * ppp,
-                    exposure_ev: self.raw_exposure_ev,
-                    tone: self.raw_tone,
+                    exposure_ev: self.effective_exposure_ev_for_path(&photo_path),
+                    tone: self.effective_tone_for_path(&photo_path),
                     wb_temp_kelvin: desired_wb_temp,
                     dst_color_space: self.display_color_space,
                     show_clip: self.raw_show_clip,
@@ -15269,6 +15331,8 @@ fn resolve_dropped_paths(paths: &[PathBuf]) -> DroppedPathsResolution {
     DroppedPathsResolution::Unsupported
 }
 
+const APP_TITLE: &str = concat!("RAWPicker v", env!("RAWPICKER_APP_VERSION"));
+
 fn main() {
     let arg1 = env::args_os().nth(1).map(PathBuf::from);
     let (initial_folder, initial_file) = resolve_cli_arg(arg1);
@@ -15277,7 +15341,7 @@ fn main() {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_title("rawpicker — RAW Focus Culling")
+            .with_title(APP_TITLE)
             .with_icon(Arc::new(ui::icons::app_window_icon()))
             .with_drag_and_drop(true),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {

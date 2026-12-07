@@ -13,8 +13,52 @@ pub enum TriageMark {
     Rejected,
 }
 
+/// Sparse per-photo overrides persisted alongside folder triage metadata.
+///
+/// Only fields explicitly modified away from defaults are stored.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PhotoSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposure_ev: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<crate::focus_gpu::ToneAdjustments>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wb_temp_k: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wet_lens: Option<crate::optics::WetLensDiopter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optics_port: Option<crate::optics::OpticalPort>,
+}
+
+impl PhotoSettings {
+    /// Normalizes fields by clamping valid values and clearing defaults/non-finite numbers.
+    pub fn sanitize(&mut self) {
+        self.exposure_ev = self
+            .exposure_ev
+            .filter(|v| v.is_finite() && v.abs() > 1e-4)
+            .map(|v| v.clamp(-5.0, 5.0));
+        self.tone = self.tone.map(|t| t.clamped()).filter(|t| !t.is_default());
+        self.wb_temp_k = self
+            .wb_temp_k
+            .filter(|v| v.is_finite() && (1500.0..=50000.0).contains(v));
+        if self.wet_lens == Some(crate::optics::WetLensDiopter::None) {
+            self.wet_lens = None;
+        }
+    }
+
+    /// Returns `true` when no per-photo overrides are set.
+    pub fn is_empty(&self) -> bool {
+        self.exposure_ev.is_none()
+            && self.tone.is_none()
+            && self.wb_temp_k.is_none()
+            && self.wet_lens.is_none()
+            && self.optics_port.is_none()
+    }
+}
+
 /// Persisted triage state for a single photo folder.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct FolderTriageState {
     /// Marks keyed by filename basename (for example, `"_DBJ1934.NEF"`).
     pub marks: BTreeMap<String, TriageMark>,
@@ -22,6 +66,8 @@ pub struct FolderTriageState {
     pub last_selected_file: Option<String>,
     /// Basenames of files whose black level was fixed (BL-fixed); persisted across sessions.
     pub bl_fixed_files: BTreeSet<String>,
+    /// Per-photo Tone / WB / Diopter / Port overrides keyed by filename basename.
+    pub photo_settings: BTreeMap<String, PhotoSettings>,
 }
 
 #[cfg(windows)]
@@ -231,7 +277,30 @@ fn serialize_triage_json(folder: &Path, state: &FolderTriageState) -> String {
     if !first_bl {
         out.push_str("\n  ");
     }
-    out.push_str("]\n}\n");
+    out.push(']');
+
+    let clean_settings: BTreeMap<&String, PhotoSettings> = state
+        .photo_settings
+        .iter()
+        .filter_map(|(k, v)| {
+            let mut s = v.clone();
+            s.sanitize();
+            (!s.is_empty()).then_some((k, s))
+        })
+        .collect();
+    if !clean_settings.is_empty() {
+        if let Ok(settings_json) = serde_json::to_string_pretty(&clean_settings) {
+            out.push_str(",\n  \"photo_settings\": ");
+            for (i, line) in settings_json.lines().enumerate() {
+                if i > 0 {
+                    out.push_str("\n  ");
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    out.push_str("\n}\n");
     out
 }
 
@@ -567,6 +636,25 @@ fn parse_triage_json(json_text: &str) -> Option<FolderTriageState> {
                     }
                 }
             }
+            "photo_settings" => {
+                if scanner.peek_byte() == Some(b'n') {
+                    scanner.parse_null()?;
+                } else {
+                    let start = scanner.pos;
+                    scanner.skip_value(0)?;
+                    let raw_slice = &scanner.src[start..scanner.pos];
+                    if let Ok(map) =
+                        serde_json::from_str::<BTreeMap<String, PhotoSettings>>(raw_slice)
+                    {
+                        for (filename, mut s) in map {
+                            s.sanitize();
+                            if !s.is_empty() {
+                                state.photo_settings.insert(filename, s);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {
                 scanner.skip_value(0)?;
             }
@@ -598,6 +686,7 @@ mod tests {
             marks: BTreeMap::new(),
             last_selected_file: Some("photo \"01\" \\ test\t1.NEF".to_string()),
             bl_fixed_files: BTreeSet::new(),
+            photo_settings: BTreeMap::new(),
         };
         state
             .marks
@@ -754,5 +843,53 @@ mod tests {
             None
         );
         assert_eq!(resolve_macos_data_base_dir(None, None), None);
+    }
+
+    #[test]
+    fn test_photo_settings_roundtrip_and_sanitization() {
+        let mut state = FolderTriageState::default();
+        state.photo_settings.insert(
+            "DSC_4640.NEF".to_string(),
+            PhotoSettings {
+                exposure_ev: Some(0.75),
+                tone: Some(crate::focus_gpu::ToneAdjustments {
+                    contrast: 15.0,
+                    highlights: -20.0,
+                    shadows: 30.0,
+                    whites: 5.0,
+                    blacks: -10.0,
+                }),
+                wb_temp_k: Some(5800.0),
+                wet_lens: Some(crate::optics::WetLensDiopter::Plus10),
+                optics_port: Some(crate::optics::OpticalPort::Air),
+            },
+        );
+        // Neutral/default-only entry must be omitted during serialization
+        state.photo_settings.insert(
+            "NEUTRAL.NEF".to_string(),
+            PhotoSettings {
+                exposure_ev: Some(0.0),
+                tone: Some(crate::focus_gpu::ToneAdjustments::default()),
+                wb_temp_k: None,
+                wet_lens: Some(crate::optics::WetLensDiopter::None),
+                optics_port: None,
+            },
+        );
+
+        let json = serialize_triage_json(Path::new("/photos/dive"), &state);
+        assert!(json.contains("\"photo_settings\""));
+        assert!(!json.contains("NEUTRAL.NEF"));
+
+        let parsed = parse_triage_json(&json).expect("photo_settings JSON should parse");
+        assert_eq!(parsed.photo_settings.len(), 1);
+        let s = parsed
+            .photo_settings
+            .get("DSC_4640.NEF")
+            .expect("DSC_4640 settings");
+        assert_eq!(s.exposure_ev, Some(0.75));
+        assert_eq!(s.wb_temp_k, Some(5800.0));
+        assert_eq!(s.wet_lens, Some(crate::optics::WetLensDiopter::Plus10));
+        assert_eq!(s.optics_port, Some(crate::optics::OpticalPort::Air));
+        assert_eq!(s.tone.expect("tone").shadows, 30.0);
     }
 }

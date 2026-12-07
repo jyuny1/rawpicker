@@ -52,7 +52,8 @@ pub struct RawDevelopOutput {
 }
 
 /// Perceptual tone sliders applied in the GPU develop pass (each in `-100.0..=100.0`).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ToneAdjustments {
     pub contrast: f32,
     pub highlights: f32,
@@ -62,6 +63,16 @@ pub struct ToneAdjustments {
 }
 
 impl ToneAdjustments {
+    /// Returns `true` when all five sliders are effectively at their neutral `0.0` position.
+    #[inline]
+    pub fn is_default(self) -> bool {
+        self.contrast.abs() <= 1e-4
+            && self.highlights.abs() <= 1e-4
+            && self.shadows.abs() <= 1e-4
+            && self.whites.abs() <= 1e-4
+            && self.blacks.abs() <= 1e-4
+    }
+
     /// Replace non-finite values with `0.0` and clamp each field to `-100.0..=100.0`.
     pub fn clamped(self) -> Self {
         fn sanitize(v: f32) -> f32 {
