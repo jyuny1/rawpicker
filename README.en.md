@@ -119,6 +119,14 @@ No command line required—import and switch profiles directly inside the app:
 ![Importing and switching .cube 3D LUTs from Top Bar](docs/images/lut-picker.png)
 
 4. **Stack creative sRGB `.cube` LUTs or apply camera `[RAW]` LUTs**: Click **`LUT: Off`** → **`Import .cube LUT...`** in the top bar (or drop files via **`Open LUT Folder...`** and click **`Rescan LUTs`**) to load any standard 3D `.cube` LUT (all camera brands, stacking after DCP or Linear Matrix and reflected identically in `Export JPG`) or camera-calibrated `[RAW]` `.cube` LUT (e.g., Nikon Z8 `NX_Studio.cube`, safely bypassed when viewing photos from another camera). LUTs start off with no vague `Auto` mode, and your selection is remembered across restarts.
+   - **What happens when both `DCP` and `LUT` are selected?**
+     - **DCP + Creative sRGB LUT (`profiles/luts/*.cube`) → Two-stage stacking**: Stage 1 applies the camera DCP color matrices and tone curve into sRGB, and Stage 2 applies the 3D LUT on top (identical in live viewport and `Export JPG`). Both **`DCP:`** and **`LUT:`** stay active in the top bar and can be switched independently.
+
+       ![Stacking Camera Matching DCP with a standard sRGB 3D LUT](docs/images/dcp-lut-stack.png)
+
+     - **DCP + Camera-calibrated `[RAW]` LUT (`profiles/luts/<Vendor>/<Model>/*.cube`) → `[RAW]` LUT takes over and bypasses DCP**: Because a `[RAW]` LUT maps white-balanced camera sensor RGB directly to sRGB, Stage 1 DCP is temporarily bypassed (**`DCP:`** dims in the top bar with a hover explanation while keeping your DCP toggle intact). Switching to another camera body automatically bypasses the `[RAW]` LUT so your DCP takes over seamlessly, and selecting any DCP profile while a `[RAW]` LUT is active automatically switches `LUT` to `Off` so your DCP takes effect immediately.
+
+       ![Camera-calibrated RAW LUT active while DCP is temporarily bypassed](docs/images/dcp-lut-raw-bypass.png)
 
 ---
 

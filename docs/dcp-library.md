@@ -51,7 +51,7 @@ Open the TopNavBar **LUT:** dropdown (`LUT: Off` by default):
 - **Import .cube LUT...**: Copies a standard sRGB `.cube` file into `<root>/luts/` (or a `CameraRaw` `.cube` file into `<root>/luts/<Vendor>/<Model>/`), selects and enables it immediately, and hot-reloads the viewport.
 - **Open LUT Folder...**: Creates and opens `<root>/luts/` in your system file manager so you can drop multiple `.cube` files in bulk.
 - **Rescan LUTs**: Refreshes the LUT dropdown and active viewport after adding or removing `.cube` files manually.
-- LUTs are strictly user-selected (no automatic `Auto` mode) and remembered across restarts: **Creative LUTs (sRGB)** apply across all camera brands after Stage 1 (`DCP` or `Linear Matrix`), while **Camera RAW LUTs** (`<stem> [RAW]`) bypass Stage 1 DCP on their calibrated camera model and automatically bypass when viewing photos from another camera.
+- LUTs are strictly user-selected (no automatic `Auto` mode) and remembered across restarts: **Creative LUTs (sRGB)** stack cleanly after Stage 1 (`DCP` or `Linear Matrix`) across all camera brands (both **`DCP:`** and **`LUT:`** stay active), while **Camera RAW LUTs** (`<stem> [RAW]`) take over and temporarily bypass Stage 1 DCP on their calibrated camera model (**`DCP:`** dims with a bypass tooltip, selecting any DCP switches `LUT` to `Off`, and viewing another camera body automatically bypasses the `[RAW]` LUT back to DCP).
 
 ## CLI Import (`dcp_import`)
 

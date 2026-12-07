@@ -119,6 +119,14 @@
 ![頂部工具列匯入與切換 .cube 3D LUT](docs/images/lut-picker.png)
 
 4. **自由疊加標準 sRGB 創意 `.cube` LUT 或機身 `[RAW]` LUT**：點擊上方工具列 **`LUT: Off`** → **`Import .cube LUT...`**（或透過 **`Open LUT Folder...`** 批次放入後按 **`Rescan LUTs`**）即可載入任意標準 3D `.cube` 檔（全廠牌通用，疊加於 DCP 或線性矩陣之後並同步套用於 `Export JPG`），或機身校準 `[RAW]` `.cube` LUT（例如 Nikon Z8 的 `NX_Studio.cube`，瀏覽其他機身時會自動安全略過）。`LUT` 預設關閉且沒有模糊的 Auto 模式，所選 LUT 會於重新啟動後自動記住。
+   - **同時選取 `DCP` 與 `LUT` 會發生什麼？**
+     - **DCP + 標準 sRGB 創意 LUT（`profiles/luts/*.cube`）→ 兩段疊加**：先由 DCP 完成相機色彩還原與色調曲線，轉至 sRGB 後再套用 3D LUT 調色（即時預覽與 `Export JPG` 一致），上方 `DCP:` 與 `LUT:` 皆維持啟用亮白狀態，可隨時獨立切換。
+
+       ![同時開啟 DCP 與標準 sRGB 3D LUT 兩段疊加](docs/images/dcp-lut-stack.png)
+
+     - **DCP + 機身校準 `[RAW]` LUT（`profiles/luts/<Vendor>/<Model>/*.cube`）→ `[RAW]` LUT 接管並暫時旁路 DCP**：`[RAW]` LUT 直接處理白平衡後的感測器原生訊號，因此會暫時跳過 DCP（上方 `DCP:` 變灰並於懸停提示旁路狀態，不關閉原本的 DCP 設定）；切到其他機身照片時 `[RAW]` LUT 自動旁路並無縫改走 DCP，若在 `[RAW]` LUT 生效時主動點選任一 DCP 則會自動將 LUT 切為 `Off` 讓 DCP 立即生效。
+
+       ![機身校準 RAW LUT 生效時暫時旁路 DCP](docs/images/dcp-lut-raw-bypass.png)
 
 ---
 

@@ -119,6 +119,14 @@
 ![上部バーからの .cube 3D LUT 取り込みと切り替え](docs/images/lut-picker.png)
 
 4. **標準sRGBクリエイティブ`.cube` LUTやカメラ専用`[RAW]` LUTを適用**：上部バーの **`LUT: Off`** → **`Import .cube LUT...`**（または **`Open LUT Folder...`** にまとめて配置して **`Rescan LUTs`**）から、任意の標準3D `.cube` LUT（全カメラ対応・DCPまたはリニアマトリクスに重ね掛け、`Export JPG`にも反映）やカメラ専用`[RAW]` `.cube` LUT（例：Nikon Z8の`NX_Studio.cube`、別カメラ機種では自動的にバイパス）を取り込めます。初期設定は`LUT: Off`で分かりにくい`Auto`モードはなく、選択した`.cube` LUTは再起動後も記憶されます。
+   - **`DCP`と`LUT`を同時に選んだときの挙動**：
+     - **DCP + 標準sRGBクリエイティブLUT（`profiles/luts/*.cube`）→ 2段階の重ね掛け**：第1段階でDCPのカメラ色再現・トーンカーブを適用してsRGBに変換し、第2段階で3D LUTを重ね掛けします（ライブ表示と`Export JPG`は完全一致）。上部バーの **`DCP:`** と **`LUT:`** はどちらも有効表示のまま個別に切り替えられます。
+
+       ![DCP と標準 sRGB 3D LUT の2段階重ね掛け](docs/images/dcp-lut-stack.png)
+
+     - **DCP + カメラ専用`[RAW]` LUT（`profiles/luts/<Vendor>/<Model>/*.cube`）→ `[RAW]` LUTが優先しDCPを一時バイパス**：`[RAW]` LUTはホワイトバランス後のカメラRAW信号から直接sRGBへ変換するため、第1段階のDCPは一時的にバイパスされます（上部バーの **`DCP:`** はグレー表示となりホバー時に理由を表示、DCP設定自体は保持）。別カメラ機種の写真に切り替えると`[RAW]` LUTが自動バイパスされて元のDCPがそのまま適用され、`[RAW]` LUT有効時にDCPを明示選択すると`LUT`が自動で`Off`に切り替わります。
+
+       ![カメラ専用 RAW LUT 有効時に DCP を一時バイパスしている状態](docs/images/dcp-lut-raw-bypass.png)
 
 ---
 
