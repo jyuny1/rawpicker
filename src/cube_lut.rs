@@ -757,7 +757,73 @@ pub fn list_global_srgb_luts() -> Vec<CubeLutEntry> {
     list_global_srgb_luts_from_roots(&roots)
 }
 
-fn candidate_camera_dirs(root: &Path, make: &str, model: &str) -> Vec<PathBuf> {
+fn candidate_lut_camera_dirs(root: &Path, make: &str, model: &str) -> Vec<PathBuf> {
+    let luts_root = root.join("luts");
+    if !luts_root.is_dir() {
+        return Vec::new();
+    }
+
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_dir = |d: PathBuf| {
+        if !d.is_dir() {
+            return;
+        }
+        let key = fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
+        if seen.insert(key) {
+            dirs.push(d);
+        }
+    };
+
+    if let Some(idx_dir) = crate::dcp::library_model_dir(root, make, model) {
+        if let Ok(rel) = idx_dir.strip_prefix(root) {
+            push_dir(luts_root.join(rel));
+        }
+    }
+    if let Some((vendor, model_clean)) = resolve_vendor_model(make, model) {
+        push_dir(luts_root.join(&vendor).join(&model_clean));
+
+        // Scan `<root>/luts/` for case-insensitive vendor matches and compact-normalized model matches
+        // (e.g. `luts/nikon/Z8/` when EXIF says `NIKON Z 8`, or vice versa).
+        let target_compact = compact_model_lower(&model_clean);
+        if let Ok(vendor_entries) = fs::read_dir(&luts_root) {
+            let mut vendor_dirs: Vec<PathBuf> = vendor_entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&vendor))
+                })
+                .collect();
+            vendor_dirs.sort();
+
+            for vendor_dir in vendor_dirs {
+                if let Ok(entries) = fs::read_dir(&vendor_dir) {
+                    let mut subdirs: Vec<PathBuf> = entries
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    subdirs.sort();
+                    for sub in subdirs {
+                        if let Some(name) = sub.file_name().and_then(|s| s.to_str()) {
+                            if compact_model_lower(name) == target_compact {
+                                push_dir(sub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+fn candidate_legacy_camera_dirs(root: &Path, make: &str, model: &str) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
 
@@ -804,8 +870,9 @@ fn candidate_camera_dirs(root: &Path, make: &str, model: &str) -> Vec<PathBuf> {
 /// Lists camera-calibrated `CameraRaw` `.cube` LUTs matching `(make, model)` from the given roots.
 ///
 /// Priority order for deduplicating identical stems:
-/// 1. `<root>/<Vendor>/<Model>/*.cube` (higher-priority root first)
-/// 2. Legacy flat `<root>/*.cube` where header `# camera_model=` matches or strict `TITLE` matches
+/// 1. `<root>/luts/<Vendor>/<Model>/*.cube` (canonical layout, higher-priority root first)
+/// 2. `<root>/<Vendor>/<Model>/*.cube` (legacy read-only camera-dir fallback, higher-priority root first)
+/// 3. `<root>/*.cube` (legacy flat fallback where header `# camera_model=` or strict `TITLE` matches)
 pub fn list_camera_raw_luts_from_roots(
     roots: &[PathBuf],
     make: &str,
@@ -817,9 +884,9 @@ pub fn list_camera_raw_luts_from_roots(
 
     let mut by_stem_lower: HashMap<String, CubeLutEntry> = HashMap::new();
 
-    // Pass 1: nested `<root>/<Vendor>/<Model>/*.cube` across roots in priority order.
+    // Pass 1 (Canonical): `<root>/luts/<Vendor>/<Model>/*.cube` across roots in priority order.
     for root in roots {
-        for cam_dir in candidate_camera_dirs(root, make, model) {
+        for cam_dir in candidate_lut_camera_dirs(root, make, model) {
             for path in collect_cube_files_in_dir(&cam_dir) {
                 let Ok(hdr) = peek_cube_header(&path) else {
                     continue;
@@ -836,7 +903,26 @@ pub fn list_camera_raw_luts_from_roots(
         }
     }
 
-    // Pass 2: legacy flat `<root>/*.cube` strictly filtered by camera model or strict TITLE tokens.
+    // Pass 2 (Legacy camera-dir fallback): `<root>/<Vendor>/<Model>/*.cube` across roots in priority order.
+    for root in roots {
+        for cam_dir in candidate_legacy_camera_dirs(root, make, model) {
+            for path in collect_cube_files_in_dir(&cam_dir) {
+                let Ok(hdr) = peek_cube_header(&path) else {
+                    continue;
+                };
+                if hdr.input_space != CubeInputSpace::CameraRaw {
+                    continue;
+                }
+                if let Some(entry) = entry_from_header(path, hdr) {
+                    by_stem_lower
+                        .entry(entry.stem.to_ascii_lowercase())
+                        .or_insert(entry);
+                }
+            }
+        }
+    }
+
+    // Pass 3 (Legacy flat fallback): `<root>/*.cube` strictly filtered by camera model or strict TITLE tokens.
     for root in roots {
         for path in collect_cube_files_in_dir(root) {
             let Ok(hdr) = peek_cube_header(&path) else {
@@ -924,8 +1010,12 @@ pub fn find_auto_camera_lut(
     find_auto_camera_lut_from_roots(&roots, make, model, look_name, look_base)
 }
 
-fn find_existing_camera_dir_matching_title(root: &Path, title: &str) -> Option<(String, String)> {
-    let Ok(vendors) = fs::read_dir(root) else {
+fn find_camera_dir_matching_title_in(
+    base: &Path,
+    title: &str,
+    skip_luts: bool,
+) -> Option<(String, String)> {
+    let Ok(vendors) = fs::read_dir(base) else {
         return None;
     };
     let mut vendor_paths: Vec<PathBuf> = vendors
@@ -935,7 +1025,7 @@ fn find_existing_camera_dir_matching_title(root: &Path, title: &str) -> Option<(
             p.is_dir()
                 && p.file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|n| !n.eq_ignore_ascii_case("luts"))
+                    .is_some_and(|n| !skip_luts || !n.eq_ignore_ascii_case("luts"))
         })
         .collect();
     vendor_paths.sort();
@@ -965,6 +1055,13 @@ fn find_existing_camera_dir_matching_title(root: &Path, title: &str) -> Option<(
     None
 }
 
+fn find_existing_camera_dir_matching_title(root: &Path, title: &str) -> Option<(String, String)> {
+    if let Some(found) = find_camera_dir_matching_title_in(&root.join("luts"), title, false) {
+        return Some(found);
+    }
+    find_camera_dir_matching_title_in(root, title, true)
+}
+
 fn infer_vendor_model_from_title(
     root: &Path,
     title: &str,
@@ -984,7 +1081,7 @@ fn infer_vendor_model_from_title(
         }
     }
 
-    // 2. If an existing `<root>/<Vendor>/<Model>` folder matches the TITLE tokens, reuse it.
+    // 2. If an existing `<root>/luts/<Vendor>/<Model>` or `<root>/<Vendor>/<Model>` folder matches the TITLE tokens, reuse it.
     if let Some(vm) = find_existing_camera_dir_matching_title(root, trimmed) {
         return Some(vm);
     }
@@ -1027,20 +1124,26 @@ fn infer_vendor_model_from_title(
     None
 }
 
-fn existing_vendor_dir_matches_prefix(root: &Path, text: &str) -> bool {
-    let Some(first_word) = text.split_whitespace().next() else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir(root) else {
+fn dir_has_vendor_prefix(base: &Path, first_word: &str, skip_luts: bool) -> bool {
+    let Ok(entries) = fs::read_dir(base) else {
         return false;
     };
     entries.filter_map(Result::ok).any(|e| {
         let p = e.path();
         p.is_dir()
-            && p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| !n.eq_ignore_ascii_case("luts") && n.eq_ignore_ascii_case(first_word))
+            && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                (!skip_luts || !n.eq_ignore_ascii_case("luts"))
+                    && n.eq_ignore_ascii_case(first_word)
+            })
     })
+}
+
+fn existing_vendor_dir_matches_prefix(root: &Path, text: &str) -> bool {
+    let Some(first_word) = text.split_whitespace().next() else {
+        return false;
+    };
+    dir_has_vendor_prefix(&root.join("luts"), first_word, false)
+        || dir_has_vendor_prefix(root, first_word, true)
 }
 
 fn resolve_camera_model_header_for_import(
@@ -1120,7 +1223,7 @@ fn atomic_write_new_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Validates and imports a `.cube` file into `root` (testable core of [`import_cube_lut`]).
 ///
 /// - `CubeInputSpace::Srgb` -> `<root>/luts/<filename>.cube` (`model_key = None`)
-/// - `CubeInputSpace::CameraRaw` -> `<root>/<Vendor>/<Model>/<filename>.cube`, resolving
+/// - `CubeInputSpace::CameraRaw` -> `<root>/luts/<Vendor>/<Model>/<filename>.cube`, resolving
 ///   `(Vendor, Model)` from `lut.camera_model` -> `TITLE` -> `active_camera`, and returning
 ///   the exact canonical `model_key`.
 ///
@@ -1167,7 +1270,7 @@ pub fn import_cube_lut_to_root(
                 "Camera-calibrated RAW LUT requires a camera model: open a photo from that camera or add `# camera_model=<Make Model>` to the .cube header.".to_string()
             })?;
             let key = normalized_camera_model_key(&vendor, &model);
-            (root.join(&vendor).join(&model), key)
+            (root.join("luts").join(&vendor).join(&model), key)
         }
     };
 
@@ -1447,16 +1550,24 @@ mod tests {
         )
         .unwrap();
 
-        // Nested camera-calibrated LUTs
-        fs::create_dir_all(root_hi.join("Nikon").join("Z 8")).unwrap();
+        // Canonical camera-calibrated LUTs under `<root>/luts/<Vendor>/<Model>/`
+        fs::create_dir_all(root_hi.join("luts").join("Nikon").join("Z 8")).unwrap();
         fs::write(
-            root_hi.join("Nikon").join("Z 8").join("Standard.cube"),
+            root_hi
+                .join("luts")
+                .join("Nikon")
+                .join("Z 8")
+                .join("Standard.cube"),
             sample_cube_2x2x2("# wb_applied_cam_rgb\n# camera_model=Nikon Z 8\n"),
         )
         .unwrap();
-        fs::create_dir_all(root_hi.join("Sony").join("ILCE-7RM5")).unwrap();
+        fs::create_dir_all(root_hi.join("luts").join("Sony").join("ILCE-7RM5")).unwrap();
         fs::write(
-            root_hi.join("Sony").join("ILCE-7RM5").join("Vivid.cube"),
+            root_hi
+                .join("luts")
+                .join("Sony")
+                .join("ILCE-7RM5")
+                .join("Vivid.cube"),
             sample_cube_2x2x2("# input_space=camera_raw\n# camera_model=Sony ILCE-7RM5\n"),
         )
         .unwrap();
@@ -1467,7 +1578,7 @@ mod tests {
             sample_cube_2x2x2("# wb_applied_cam_rgb\n").replace("Test Look", "Nikon Z8 NX Studio"),
         )
         .unwrap();
-        // Legacy flat Standard.cube in root_lo should be shadowed by nested Nikon/Z 8/Standard.cube
+        // Legacy flat Standard.cube in root_lo should be shadowed by canonical luts/Nikon/Z 8/Standard.cube
         fs::write(
             root_lo.join("Standard.cube"),
             sample_cube_2x2x2("# wb_applied_cam_rgb\n").replace("Test Look", "Nikon Z8 Legacy"),
@@ -1476,21 +1587,25 @@ mod tests {
 
         let roots = vec![root_hi.clone(), root_lo.clone()];
 
-        // 1. Global sRGB list: deduped (Film from root_hi wins), sorted, no CameraRaw
+        // 1. Global sRGB list: deduped (Film from root_hi wins), sorted, no CameraRaw, no nested LUTs
         let globals = list_global_srgb_luts_from_roots(&roots);
         assert_eq!(globals.len(), 2);
         assert_eq!(globals[0].stem, "Film");
         assert_eq!(globals[0].path, root_hi.join("luts").join("Film.cube"));
         assert_eq!(globals[1].stem, "Underwater");
 
-        // 2. Nikon Z 8 camera LUTs: gets nested Standard.cube (hi) + legacy flat LJY.cube (lo), NOT Sony Vivid
+        // 2. Nikon Z 8 camera LUTs: gets canonical Standard.cube (hi) + legacy flat LJY.cube (lo), NOT Sony Vivid
         let z8_luts = list_camera_raw_luts_from_roots(&roots, "NIKON CORPORATION", "NIKON Z 8");
         assert_eq!(z8_luts.len(), 2);
         assert_eq!(z8_luts[0].stem, "LJY");
         assert_eq!(z8_luts[1].stem, "Standard");
         assert_eq!(
             z8_luts[1].path,
-            root_hi.join("Nikon").join("Z 8").join("Standard.cube")
+            root_hi
+                .join("luts")
+                .join("Nikon")
+                .join("Z 8")
+                .join("Standard.cube")
         );
 
         // 3. Nikon Z 9 gets NOTHING (Z8 LUTs must NEVER leak to Z9!)
@@ -1516,7 +1631,13 @@ mod tests {
         );
         assert_eq!(
             auto_fallback,
-            Some(root_hi.join("Nikon").join("Z 8").join("Standard.cube"))
+            Some(
+                root_hi
+                    .join("luts")
+                    .join("Nikon")
+                    .join("Z 8")
+                    .join("Standard.cube")
+            )
         );
 
         // Never returns global sRGB LUT even if look name matches "Film"
@@ -1539,8 +1660,96 @@ mod tests {
         );
         assert_eq!(
             auto_sony,
-            Some(root_hi.join("Sony").join("ILCE-7RM5").join("Vivid.cube"))
+            Some(
+                root_hi
+                    .join("luts")
+                    .join("Sony")
+                    .join("ILCE-7RM5")
+                    .join("Vivid.cube")
+            )
         );
+
+        let _ = fs::remove_dir_all(&root_hi);
+        let _ = fs::remove_dir_all(&root_lo);
+    }
+
+    #[test]
+    fn canonical_luts_subdir_priority_legacy_fallback_and_global_isolation() {
+        let root_hi = temp_test_dir("lut_sep_hi");
+        let root_lo = temp_test_dir("lut_sep_lo");
+
+        // Canonical without index.tsv, including case-insensitive vendor + Z8 <-> Z 8 normalization.
+        let canonical_z8_dir = root_lo.join("luts").join("nikon").join("Z8");
+        fs::create_dir_all(&canonical_z8_dir).unwrap();
+        let canonical_same = canonical_z8_dir.join("Same.cube");
+        fs::write(
+            &canonical_same,
+            sample_cube_2x2x2("# wb_applied_cam_rgb\n").replace("Test Look", "Canonical Same"),
+        )
+        .unwrap();
+        // Stray sRGB LUT nested inside luts/<Vendor>/<Model>/ must NOT leak into global sRGB list.
+        fs::write(
+            canonical_z8_dir.join("StraySrgb.cube"),
+            sample_cube_2x2x2("").replace("Test Look", "Stray Srgb"),
+        )
+        .unwrap();
+        // Valid direct child global sRGB LUT.
+        let global_ok = root_hi.join("luts").join("GlobalLook.cube");
+        fs::create_dir_all(root_hi.join("luts")).unwrap();
+        fs::write(&global_ok, sample_cube_2x2x2("")).unwrap();
+
+        // Legacy camera-dir fallback in higher-priority root:
+        // - `Same.cube` must lose to canonical Pass 1 (even from root_lo).
+        // - `Legacy.cube` must still load via Pass 2 when absent from luts/.
+        let legacy_z8_dir = root_hi.join("Nikon").join("Z 8");
+        fs::create_dir_all(&legacy_z8_dir).unwrap();
+        fs::write(
+            legacy_z8_dir.join("Same.cube"),
+            sample_cube_2x2x2("# wb_applied_cam_rgb\n").replace("Test Look", "Legacy CamDir Same"),
+        )
+        .unwrap();
+        let legacy_only = legacy_z8_dir.join("Legacy.cube");
+        fs::write(
+            &legacy_only,
+            sample_cube_2x2x2("# wb_applied_cam_rgb\n").replace("Test Look", "Legacy Only"),
+        )
+        .unwrap();
+
+        // Legacy flat fallback in root_hi:
+        // - `Same.cube` must lose to Pass 1.
+        // - `FlatOnly.cube` still loads via Pass 3.
+        fs::write(
+            root_hi.join("Same.cube"),
+            sample_cube_2x2x2("# wb_applied_cam_rgb\n# camera_model=Nikon Z 8\n")
+                .replace("Test Look", "Legacy Flat Same"),
+        )
+        .unwrap();
+        let flat_only = root_hi.join("FlatOnly.cube");
+        fs::write(
+            &flat_only,
+            sample_cube_2x2x2("# wb_applied_cam_rgb\n# camera_model=Nikon Z 8\n")
+                .replace("Test Look", "Flat Only"),
+        )
+        .unwrap();
+
+        let roots = vec![root_hi.clone(), root_lo.clone()];
+
+        // 1. CameraRaw discovery: canonical Z8 <-> Z 8 without index.tsv, priority order, legacy fallbacks.
+        let z8_luts = list_camera_raw_luts_from_roots(&roots, "NIKON CORPORATION", "NIKON Z 8");
+        assert_eq!(z8_luts.len(), 3);
+        assert_eq!(z8_luts[0].stem, "FlatOnly");
+        assert_eq!(z8_luts[0].path, flat_only);
+        assert_eq!(z8_luts[1].stem, "Legacy");
+        assert_eq!(z8_luts[1].path, legacy_only);
+        assert_eq!(z8_luts[2].stem, "Same");
+        assert_eq!(z8_luts[2].path, canonical_same);
+        assert_eq!(z8_luts[2].title, "Canonical Same");
+
+        // 2. Global sRGB isolation: neither CameraRaw nor stray Srgb under luts/<Vendor>/<Model>/ leaks.
+        let globals = list_global_srgb_luts_from_roots(&roots);
+        assert_eq!(globals.len(), 1);
+        assert_eq!(globals[0].stem, "GlobalLook");
+        assert_eq!(globals[0].path, global_ok);
 
         let _ = fs::remove_dir_all(&root_hi);
         let _ = fs::remove_dir_all(&root_lo);
@@ -1588,7 +1797,7 @@ mod tests {
             .unwrap()
             .contains("Test Look"));
 
-        // 2. CameraRaw LUT with # camera_model -> <root>/Nikon/Z 8/MyPC.cube (even with no active photo)
+        // 2. CameraRaw LUT with # camera_model -> <root>/luts/Nikon/Z 8/MyPC.cube (even with no active photo)
         let src_raw_hdr = src_dir.join("MyPC.cube");
         fs::write(
             &src_raw_hdr,
@@ -1598,7 +1807,7 @@ mod tests {
         let imp_raw_hdr = import_cube_lut_to_root(&root, &src_raw_hdr, None).unwrap();
         assert_eq!(
             imp_raw_hdr.path,
-            root.join("Nikon").join("Z 8").join("MyPC.cube")
+            root.join("luts").join("Nikon").join("Z 8").join("MyPC.cube")
         );
         assert_eq!(imp_raw_hdr.model_key.as_deref(), Some("nikon:z8"));
 
@@ -1617,7 +1826,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             imp_vendorless.path,
-            root.join("Nikon").join("Z 8").join("Vendorless.cube")
+            root.join("luts")
+                .join("Nikon")
+                .join("Z 8")
+                .join("Vendorless.cube")
         );
         assert_eq!(imp_vendorless.model_key.as_deref(), Some("nikon:z8"));
 
@@ -1633,7 +1845,10 @@ mod tests {
             import_cube_lut_to_root(&root, &src_title_z8, Some(("SONY", "ILCE-7RM5"))).unwrap();
         assert_eq!(
             imp_cross.path,
-            root.join("Nikon").join("Z 8").join("Z8Look.cube")
+            root.join("luts")
+                .join("Nikon")
+                .join("Z 8")
+                .join("Z8Look.cube")
         );
         assert_eq!(imp_cross.model_key.as_deref(), Some("nikon:z8"));
 
@@ -1652,7 +1867,10 @@ mod tests {
             import_cube_lut_to_root(&root, &src_raw_active, Some(("SONY", "ILCE-7RM5"))).unwrap();
         assert_eq!(
             imp_raw_active.path,
-            root.join("Sony").join("ILCE-7RM5").join("DiveBlue.cube")
+            root.join("luts")
+                .join("Sony")
+                .join("ILCE-7RM5")
+                .join("DiveBlue.cube")
         );
         assert_eq!(imp_raw_active.model_key.as_deref(), Some("sony:ilce-7rm5"));
 

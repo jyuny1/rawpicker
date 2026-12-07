@@ -249,7 +249,7 @@
    ```bash
    cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. **`LUT` → `Import .cube LUT...`** から取り込むと`<profiles>/<Vendor>/<Model>/<name>.cube`へ保存され、`LUT`メニューから`<name> [RAW]`を選択して適用できます（再起動後も記憶され、別カメラ機種の写真では自動的にバイパスされます）。
+4. **`LUT` → `Import .cube LUT...`** から取り込むと`<profiles>/luts/<Vendor>/<Model>/<name>.cube`へ保存され、`LUT`メニューから`<name> [RAW]`を選択して適用できます（再起動後も記憶され、別カメラ機種の写真では自動的にバイパスされます）。
 
 </details>
 

@@ -693,6 +693,9 @@ pub fn build_index_tsv_from_library(library_root: &Path) -> Result<(String, usiz
             let Some(v_name) = v_dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if v_name.eq_ignore_ascii_case("luts") {
+                continue;
+            }
             let Ok(model_entries) = fs::read_dir(&v_dir) else {
                 continue;
             };
@@ -811,6 +814,9 @@ fn collect_existing_library_models(
         let Some(v_name) = v_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if v_name.eq_ignore_ascii_case("luts") {
+            continue;
+        }
         if let Ok(m_entries) = fs::read_dir(&v_path) {
             for m_entry in m_entries.filter_map(Result::ok) {
                 let m_path = m_entry.path();
@@ -1795,5 +1801,45 @@ Sony ILCE-7M4\tSony/ILCE-7M4
         assert_eq!(corrupt_summary.vendors, 0);
         assert_eq!(corrupt_summary.models, 0);
         assert!(!lib.join(INDEX_FILENAME).exists());
+    }
+
+    #[test]
+    fn test_build_index_and_existing_models_ignore_luts_directory() {
+        let guard = make_temp_dir("rawpicker_dcp_ignore_luts");
+        let lib = guard.0.join("lib");
+
+        let nikon_dir = lib.join("Nikon").join("Z 8");
+        fs::create_dir_all(&nikon_dir).unwrap();
+        fs::write(
+            nikon_dir.join("z8_std.dcp"),
+            build_dcp_with_ucm(Some("NIKON Z 8"), 0),
+        )
+        .unwrap();
+
+        // Populate `<lib>/luts/...` including a stray `.dcp` at depth 2 (`luts/Nikon/stray.dcp`)
+        // to ensure `luts/` is never treated as a camera vendor directory.
+        let luts_vendor_dir = lib.join("luts").join("Nikon");
+        let luts_model_dir = luts_vendor_dir.join("Z 8");
+        fs::create_dir_all(&luts_model_dir).unwrap();
+        fs::write(luts_model_dir.join("NX_Studio.cube"), b"LUT_3D_SIZE 2\n").unwrap();
+        fs::write(
+            luts_vendor_dir.join("stray.dcp"),
+            build_dcp_with_ucm(Some("Fake LUT Camera"), 0),
+        )
+        .unwrap();
+
+        let (tsv, vendors, models) = build_index_tsv_from_library(&lib).unwrap();
+        assert_eq!((vendors, models), (1, 1));
+        assert!(tsv.contains("NIKON Z 8\tNikon/Z 8"));
+        assert!(!tsv.contains("luts/"));
+        assert!(!tsv.contains("Fake LUT Camera"));
+
+        let mut dry_vendors = BTreeSet::new();
+        let mut dry_models = BTreeSet::new();
+        collect_existing_library_models(&lib, &mut dry_vendors, &mut dry_models);
+        assert_eq!(dry_vendors.len(), 1);
+        assert!(dry_vendors.contains("Nikon"));
+        assert!(!dry_vendors.contains("luts"));
+        assert_eq!(dry_models.len(), 1);
     }
 }

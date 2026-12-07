@@ -249,7 +249,7 @@ See [`docs/dcp-library.md`](docs/dcp-library.md) for library layout and `RAWPICK
    ```bash
    cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. Import via **`LUT` → `Import .cube LUT...`** (stored under `<profiles>/<Vendor>/<Model>/<name>.cube`), then pick `<name> [RAW]` from the `LUT` menu. Your selection persists across restarts and is automatically bypassed when viewing photos from a different camera model.
+4. Import via **`LUT` → `Import .cube LUT...`** (stored under `<profiles>/luts/<Vendor>/<Model>/<name>.cube`), then pick `<name> [RAW]` from the `LUT` menu. Your selection persists across restarts and is automatically bypassed when viewing photos from a different camera model.
 
 </details>
 

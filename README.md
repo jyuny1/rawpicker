@@ -249,7 +249,7 @@
    ```bash
    cargo run --release --bin clut_tool -- extract --tiff <exported.tif> --out <PictureControlName>.cube [--title <name>] [--camera-model "Nikon Z 8"]
    ```
-4. 透過 **`LUT` → `Import .cube LUT...`** 匯入（自動歸檔至 `<profiles>/<Vendor>/<Model>/<name>.cube`），從 `LUT` 下拉選單選取 `<name> [RAW]` 即可套用並跨重啟記住；瀏覽其他機身照片時會自動安全略過（不誤套）。
+4. 透過 **`LUT` → `Import .cube LUT...`** 匯入（自動歸檔至 `<profiles>/luts/<Vendor>/<Model>/<name>.cube`），從 `LUT` 下拉選單選取 `<name> [RAW]` 即可套用並跨重啟記住；瀏覽其他機身照片時會自動安全略過（不誤套）。
 
 </details>
 
