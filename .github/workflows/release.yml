@@ -29,6 +29,17 @@ jobs:
       - name: Build rawpicker (Windows x86_64)
         run: cargo build --locked --release --bin rawpicker
 
+      - name: Resolve release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
       - name: Package Windows ZIP
         shell: pwsh
         run: |
@@ -36,13 +47,13 @@ jobs:
           Copy-Item target/release/rawpicker.exe dist/stage/rawpicker.exe
           Copy-Item LICENSE dist/stage/LICENSE
           Copy-Item THIRD_PARTY_LICENSES.md dist/stage/THIRD_PARTY_LICENSES.md
-          Compress-Archive -Path dist/stage/* -DestinationPath dist/rawpicker-windows-x86_64.zip -Force
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/rawpicker-win-x86_64-v$env:VERSION.zip" -Force
 
       - name: Upload Windows ZIP
         uses: actions/upload-artifact@v7
         with:
-          name: rawpicker-windows-x86_64
-          path: dist/rawpicker-windows-x86_64.zip
+          name: rawpicker-win-x86_64
+          path: dist/rawpicker-win-x86_64-v${{ env.VERSION }}.zip
           if-no-files-found: error
 
   macos:
@@ -77,6 +88,7 @@ jobs:
           else
             VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
 
           ARM64_BIN="target/aarch64-apple-darwin/release/rawpicker"
           X64_BIN="target/x86_64-apple-darwin/release/rawpicker"
@@ -116,7 +128,7 @@ jobs:
             local stage_dir="dist/stage-${arch}"
             local app_dir="${stage_dir}/rawpicker.app"
             local dmg_root="dist/dmg-${arch}"
-            local dmg_out="dist/rawpicker-macos-${arch}.dmg"
+            local dmg_out="dist/rawpicker-macos-${arch}-v${VERSION}.dmg"
 
             rm -rf "$stage_dir" "$dmg_root" "$dmg_out"
             mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
@@ -178,14 +190,14 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: rawpicker-macos-apple-silicon
-          path: dist/rawpicker-macos-apple-silicon.dmg
+          path: dist/rawpicker-macos-apple-silicon-v${{ env.VERSION }}.dmg
           if-no-files-found: error
 
       - name: Upload macOS Universal DMG
         uses: actions/upload-artifact@v7
         with:
           name: rawpicker-macos-universal
-          path: dist/rawpicker-macos-universal.dmg
+          path: dist/rawpicker-macos-universal-v${{ env.VERSION }}.dmg
           if-no-files-found: error
 
   release:
@@ -205,10 +217,14 @@ jobs:
       - name: Verify artifacts and generate SHA256SUMS.txt
         run: |
           set -euo pipefail
-          test -f release-artifacts/rawpicker-windows-x86_64.zip
-          test -f release-artifacts/rawpicker-macos-apple-silicon.dmg
-          test -f release-artifacts/rawpicker-macos-universal.dmg
-          (cd release-artifacts && sha256sum rawpicker-windows-x86_64.zip rawpicker-macos-apple-silicon.dmg rawpicker-macos-universal.dmg > SHA256SUMS.txt)
+          TAG="${GITHUB_REF_NAME}"
+          test -f "release-artifacts/rawpicker-win-x86_64-${TAG}.zip"
+          test -f "release-artifacts/rawpicker-macos-apple-silicon-${TAG}.dmg"
+          test -f "release-artifacts/rawpicker-macos-universal-${TAG}.dmg"
+          (cd release-artifacts && sha256sum \
+            "rawpicker-win-x86_64-${TAG}.zip" \
+            "rawpicker-macos-apple-silicon-${TAG}.dmg" \
+            "rawpicker-macos-universal-${TAG}.dmg" > SHA256SUMS.txt)
           cat release-artifacts/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -218,9 +234,9 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           FILES=(
-            release-artifacts/rawpicker-windows-x86_64.zip
-            release-artifacts/rawpicker-macos-apple-silicon.dmg
-            release-artifacts/rawpicker-macos-universal.dmg
+            "release-artifacts/rawpicker-win-x86_64-${TAG}.zip"
+            "release-artifacts/rawpicker-macos-apple-silicon-${TAG}.dmg"
+            "release-artifacts/rawpicker-macos-universal-${TAG}.dmg"
             release-artifacts/SHA256SUMS.txt
           )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

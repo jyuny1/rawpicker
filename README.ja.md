@@ -231,8 +231,8 @@
 
 **[GitHub Releases 最新版ページ](https://github.com/jyuny1/rawpicker/releases/latest)** から、お使いのOS向けのビルド済みファイルをダウンロードすれば、すぐに使い始められます。
 
-- **Windows（64-bit）**：最新リリースのWindows用`.zip`（`rawpicker-windows-x86_64.zip`）を展開して、そのまま起動できます。VulkanまたはDirectX 12対応のGPUドライバーが必要です。
-- **macOS**：Apple Silicon（M1–M4 / arm64）ではダウンロードサイズの小さい`rawpicker-macos-apple-silicon.dmg`を推奨します。Intel MacまたはUniversalバイナリが必要な場合は`rawpicker-macos-universal.dmg`（Apple Silicon & Intel Universal）をダウンロードし、`rawpicker.app`をアプリケーションフォルダへドラッグしてください。
+- **Windows（64-bit）**：最新リリースのWindows用`.zip`（`rawpicker-win-x86_64-vX.Y.Z.zip`）を展開して、そのまま起動できます。VulkanまたはDirectX 12対応のGPUドライバーが必要です。
+- **macOS**：Apple Silicon（M1–M4 / arm64）ではダウンロードサイズの小さい`rawpicker-macos-apple-silicon-vX.Y.Z.dmg`を推奨します。Intel MacまたはUniversalバイナリが必要な場合は`rawpicker-macos-universal-vX.Y.Z.dmg`（Apple Silicon & Intel Universal）をダウンロードし、`rawpicker.app`をアプリケーションフォルダへドラッグしてください。
   - **初回起動時の注意**：初回起動時にGatekeeperでブロックされた場合は、**システム設定 → プライバシーとセキュリティ → このまま開く** を選択するか、ターミナルで `xattr -cr /Applications/rawpicker.app` を実行してください。署名破損を防ぐため、`rawpicker.app`内部のファイルは変更しないでください。
 - **Linux**：下記の開発者向け情報を参考に、ソースコードからビルドしてください。
 
