@@ -1468,6 +1468,101 @@ fn fit_mismatch_wls(
     })
 }
 
+/// Robust G1/G2 gain mismatch fit that avoids extrapolating a multiplicative slope from
+/// dark-only flat tiles (e.g., black-background underwater macro shots) and gates
+/// equalization with a bit-depth-independent noise-relative magnitude test.
+fn fit_mismatch_robust(
+    primary_tiles: &[&TileStat],
+    all_unclipped: &[TileStat],
+    a: f64,
+    b: f64,
+    tile_cells: usize,
+    force_equalize: bool,
+) -> Result<MismatchResult, String> {
+    let stats_of = |tiles: &[&TileStat]| -> (f64, f64, usize) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut bins = BTreeSet::new();
+        for t in tiles {
+            if t.mu < lo {
+                lo = t.mu;
+            }
+            if t.mu > hi {
+                hi = t.mu;
+            }
+            bins.insert(t.bin);
+        }
+        if lo.is_finite() && hi.is_finite() {
+            (lo, hi, bins.len())
+        } else {
+            (0.0, 0.0, 0)
+        }
+    };
+
+    let mut all_mus: Vec<f64> = all_unclipped.iter().map(|t| t.mu.max(0.0)).collect();
+    all_mus.sort_unstable_by(f64::total_cmp);
+    let max_all_mu = all_mus.last().copied().unwrap_or(0.0);
+    let mu_p90 = if all_mus.is_empty() {
+        0.0
+    } else {
+        quantile_sorted(&all_mus, 0.90)
+    };
+
+    let (p_lo, p_hi, p_bins) = stats_of(primary_tiles);
+    let primary_span_ok = p_bins >= 2
+        && p_hi / p_lo.max(1.0) >= 8.0
+        && p_hi >= 0.25 * max_all_mu;
+
+    let (mut mismatch, used_lo, used_hi, used_bins) = if primary_span_ok {
+        (
+            fit_mismatch_wls(primary_tiles, a, b, tile_cells)?,
+            p_lo,
+            p_hi,
+            p_bins,
+        )
+    } else {
+        // Fall back to low-variance tiles sampled across all unclipped brightness bins.
+        let mut bins: BTreeMap<i32, Vec<&TileStat>> = BTreeMap::new();
+        for t in all_unclipped {
+            bins.entry(t.bin).or_default().push(t);
+        }
+        let mut pooled: Vec<&TileStat> = Vec::new();
+        for (_bin, mut group) in bins {
+            if group.len() < 8 {
+                continue;
+            }
+            group.sort_unstable_by(|x, y| x.v.total_cmp(&y.v));
+            let keep = ((group.len() as f64) * 0.25).ceil().max(2.0) as usize;
+            pooled.extend_from_slice(&group[..keep.min(group.len())]);
+        }
+        let (u_lo, u_hi, u_bins) = stats_of(&pooled);
+        if pooled.len() >= 4 && u_bins >= 2 && u_hi / u_lo.max(1.0) >= 8.0 {
+            (
+                fit_mismatch_wls(&pooled, a, b, tile_cells)?,
+                u_lo,
+                u_hi,
+                u_bins,
+            )
+        } else {
+            (
+                fit_mismatch_wls(primary_tiles, a, b, tile_cells)?,
+                p_lo,
+                p_hi,
+                p_bins,
+            )
+        }
+    };
+
+    let span_ok = used_bins >= 2 && used_hi / used_lo.max(1.0) >= 8.0;
+    let sigma_p90 = (a * mu_p90 + b).max(1e-6).sqrt();
+    let practical_magnitude_ok = mismatch.eps.abs() * mu_p90 > 0.5 * sigma_p90;
+    mismatch.equalized = force_equalize
+        || (span_ok
+            && mismatch.eps.abs() > MISMATCH_EQUALIZE_SE_MULT * mismatch.se_eps
+            && practical_magnitude_ok);
+    Ok(mismatch)
+}
+
 /// Step 2 + Step 3 + Step 4: Clip check, noise fit (`v = a*mu + b`), and G1/G2 mismatch fit.
 fn fit_noise_and_mismatch<T: BayerSample>(
     data: &[T],
@@ -1684,9 +1779,14 @@ fn fit_noise_and_mismatch<T: BayerSample>(
     if flat_tiles.len() >= 8 && flat_bins.len() >= 2 {
         let pts: Vec<(f64, f64)> = flat_tiles.iter().map(|t| (t.mu, t.v)).collect();
         if let Ok(wls) = fit_wls_huber(&pts, default_s2) {
-            let mut mismatch = fit_mismatch_wls(&flat_tiles, wls.a, wls.b, tile_cells)?;
-            mismatch.equalized = mismatch.eps.abs() > MISMATCH_EQUALIZE_SE_MULT * mismatch.se_eps
-                || params.force_equalize;
+            let mismatch = fit_mismatch_robust(
+                &flat_tiles,
+                &unclipped_tiles,
+                wls.a,
+                wls.b,
+                tile_cells,
+                params.force_equalize,
+            )?;
             let fit = NoiseFitResult {
                 kind: NoiseFitKind::Flat,
                 a: wls.a,
@@ -1730,9 +1830,14 @@ fn fit_noise_and_mismatch<T: BayerSample>(
     }
 
     let wls = fit_wls_huber(&env_pts, default_s2)?;
-    let mut mismatch = fit_mismatch_wls(&env_tiles, wls.a, wls.b, tile_cells)?;
-    mismatch.equalized =
-        mismatch.eps.abs() > MISMATCH_EQUALIZE_SE_MULT * mismatch.se_eps || params.force_equalize;
+    let mismatch = fit_mismatch_robust(
+        &env_tiles,
+        &unclipped_tiles,
+        wls.a,
+        wls.b,
+        tile_cells,
+        params.force_equalize,
+    )?;
     let fit = NoiseFitResult {
         kind: NoiseFitKind::Envelope,
         a: wls.a,
@@ -2587,12 +2692,14 @@ fn compute_af_summary(
 }
 
 /// Step 11: Frame map and in-focus area for one derivative order.
+#[allow(clippy::too_many_arguments)]
 fn compute_frame_map(
     cells: &[CellData],
     grid_w: usize,
     grid_h: usize,
     width: usize,
     height: usize,
+    crop_area: Option<(usize, usize, usize, usize)>,
     af_sensor_rect: Option<(f64, f64, f64, f64)>,
     params: &FocusParams,
     order: Order,
@@ -2600,11 +2707,69 @@ fn compute_frame_map(
     let o = order.idx();
     let n_cells = cells.len();
 
-    let valid_count = |k: usize| -> usize {
-        cells.iter().filter(|c| c.ratios[o][k].valid).count()
+    let cell_in_crop = |c: &CellData| -> bool {
+        let Some((cx0, cy0, cw, ch)) = crop_area else {
+            return true;
+        };
+        let cx1 = cx0.saturating_add(cw);
+        let cy1 = cy0.saturating_add(ch);
+        let mid_x = c.x0 + c.w_hr;
+        let mid_y = c.y0 + c.h_hr;
+        mid_x >= cx0 && mid_x < cx1 && mid_y >= cy0 && mid_y < cy1
     };
 
-    let frame_pair = if valid_count(0) >= params.frame_min_valid_cells {
+    let valid_count = |k: usize| -> usize {
+        cells
+            .iter()
+            .filter(|c| cell_in_crop(c) && c.ratios[o][k].valid)
+            .count()
+    };
+
+    // Data-driven diffraction/OLPF detector: inspect the cells pair 1 rates sharpest
+    // (top 10% lnR1 with n_r >= 256). Switch to pair 1 if B0 has lost resolution on the
+    // sharpest content (median lnR0 < -0.40 or pair-0 coverage < 0.30).
+    let pair0_diffraction_attenuated = {
+        let mut p1_sharp: Vec<(f64, Option<f64>)> = cells
+            .iter()
+            .filter_map(|c| {
+                if !cell_in_crop(c) || c.n_r < 256 {
+                    return None;
+                }
+                let r1 = c.ratios[o][1];
+                if r1.detected && r1.se_lnr_cov.or(r1.se).is_some_and(|s| s <= FRAME_IN_FOCUS_SE_FALLBACK) {
+                    let lr1 = r1.ln_r?;
+                    let r0 = c.ratios[o][0];
+                    let lr0 = if r0.detected && r0.se_lnr_cov.or(r0.se).is_some_and(|s| s <= 0.30) {
+                        r0.ln_r
+                    } else {
+                        None
+                    };
+                    Some((lr1, lr0))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if p1_sharp.len() >= 20 {
+            p1_sharp.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let top_k = (p1_sharp.len() / 10).max(10).min(p1_sharp.len());
+            let top = &p1_sharp[..top_k];
+            let mut r0s: Vec<f64> = top.iter().filter_map(|&(_, lr0)| lr0).collect();
+            let cov = r0s.len() as f64 / top.len() as f64;
+            if cov < 0.30 {
+                true
+            } else {
+                r0s.sort_unstable_by(f64::total_cmp);
+                quantile_sorted(&r0s, 0.50) < -0.40
+            }
+        } else {
+            false
+        }
+    };
+
+    let frame_pair = if valid_count(0) >= params.frame_min_valid_cells
+        && !(pair0_diffraction_attenuated && valid_count(1) >= params.frame_min_valid_cells)
+    {
         Some(0)
     } else if valid_count(1) >= params.frame_min_valid_cells {
         Some(1)
@@ -2633,10 +2798,46 @@ fn compute_frame_map(
         };
     };
 
+    // Compute reference coarse-band edge energy (p98) over in-crop cells so smooth/blurry
+    // cells and impulse-speck cells (low n_r) do not hijack peak_ln_r or paint sharp.
+    let mut coarse_ps: Vec<f64> = cells
+        .iter()
+        .filter_map(|c| {
+            if !cell_in_crop(c) {
+                return None;
+            }
+            let r = &c.ratios[o][kf];
+            let p_coarse = c.bands[o][kf + 1].p;
+            if r.valid
+                && r.se_lnr_cov.or(r.se).is_some_and(|s| s <= 0.30)
+                && p_coarse.is_finite()
+                && p_coarse > 0.0
+            {
+                Some(p_coarse)
+            } else {
+                None
+            }
+        })
+        .collect();
+    coarse_ps.sort_unstable_by(f64::total_cmp);
+    let p_coarse_ref = if coarse_ps.len() >= 10 {
+        quantile_sorted(&coarse_ps, 0.98)
+    } else {
+        0.0
+    };
+    let min_coarse_p = 0.015 * p_coarse_ref;
+
     let mut det_items: Vec<(usize, f64, f64)> = Vec::new();
     for (idx, c) in cells.iter().enumerate() {
+        if !cell_in_crop(c) {
+            cell_frame_state[idx] = RegionState::NoTexture;
+            continue;
+        }
         let r = &c.ratios[o][kf];
-        if !r.valid {
+        let b_coarse = c.bands[o][kf + 1];
+        let low_nr_speck = p_coarse_ref > 0.0 && c.w_hr * c.h_hr >= 512 && c.n_r < 256;
+        let weak_smooth_cell = p_coarse_ref > 0.0 && b_coarse.p < min_coarse_p && b_coarse.z < 30.0;
+        if !r.valid || low_nr_speck || weak_smooth_cell {
             cell_frame_state[idx] = RegionState::NoTexture;
         } else if let (Some(ln_r), Some(se_cov)) = (r.ln_r, r.se_lnr_cov.or(r.se)) {
             cell_frame_state[idx] = RegionState::Detected;
@@ -2707,7 +2908,11 @@ fn compute_frame_map(
     let se_peak = quantile_sorted(&se_above_p90, 0.50);
 
     let mut init_in_focus = vec![false; n_cells];
-    let in_focus_thresh = peak_ln_r - 2.0 * se_peak;
+    // For pair 1 (b1/b2 under heavy diffraction), allow a calibrated tolerance (delta = 0.45)
+    // to accommodate texture-spectrum differences between fine substrate and periodic macro
+    // structures (e.g., nudibranch rhinophores) while still excluding blurry OOF regions.
+    let delta_floor = if kf == 1 { 0.45 } else { 0.0 };
+    let in_focus_thresh = peak_ln_r - (2.0 * se_peak).max(delta_floor);
     for &(idx, ln_r, _) in &eligible {
         if ln_r >= in_focus_thresh {
             init_in_focus[idx] = true;
@@ -3129,6 +3334,7 @@ pub fn analyze_image<T: BayerSample>(
         grid_h,
         width,
         height,
+        crop_area,
         af_sensor_rect,
         params,
         Order::L,
@@ -3139,6 +3345,7 @@ pub fn analyze_image<T: BayerSample>(
         grid_h,
         width,
         height,
+        crop_area,
         af_sensor_rect,
         params,
         Order::G,
@@ -3357,6 +3564,7 @@ pub fn finalize_gpu_order_g_analysis(
         grid_h,
         width,
         height,
+        crop_rect,
         af_sensor_rect,
         params,
         Order::L,
@@ -3367,6 +3575,7 @@ pub fn finalize_gpu_order_g_analysis(
         grid_h,
         width,
         height,
+        crop_rect,
         af_sensor_rect,
         params,
         Order::G,
@@ -4043,6 +4252,19 @@ pub fn sharpness_percent_from_ln_r(af_ln_r: f32) -> u8 {
         return 0;
     }
     ((1.0 + af_ln_r) * 100.0).clamp(0.0, 100.0).round() as u8
+}
+
+/// Maps a frame-heatmap `ln(r)` value to a sharpness percentage in `0..=100` according to
+/// the active `frame_pair`: pair 0 (`b0/b1`) maps `[-1.0, 0.0] -> [0, 100]`, whereas pair 1
+/// (`b1/b2`, calibrated via synthetic blur ladder) maps `[0.15, 0.85] -> [0, 100]`.
+pub fn sharpness_percent_for_pair(ln_r: f32, frame_pair: Option<usize>) -> u8 {
+    if !ln_r.is_finite() {
+        return 0;
+    }
+    match frame_pair {
+        Some(1) => (((ln_r - 0.15) / 0.70) * 100.0).clamp(0.0, 100.0).round() as u8,
+        _ => sharpness_percent_from_ln_r(ln_r),
+    }
 }
 
 /// Maps a sharpness percentage to a grade: `>= 80` Sharp, `>= 55` Soft, else Oof.
@@ -4918,7 +5140,7 @@ nd.NEF\t5.6\t1
             }
         }
 
-        let fr = compute_frame_map(&cells, 4, 4, 256, 256, None, &params, Order::L);
+        let fr = compute_frame_map(&cells, 4, 4, 256, 256, None, None, &params, Order::L);
         assert_eq!(fr.frame_pair, Some(0));
         // peak_ln_r must come only from eligible cells (max 1.00, not 1.50 from noisy (3,1)).
         assert!(fr.peak_ln_r.unwrap() <= 1.00 + 1e-12);
@@ -4936,7 +5158,7 @@ nd.NEF\t5.6\t1
                 all_noisy.push(make_frame_cell(cx, cy, Some(1.0), Some(0.20), true));
             }
         }
-        let fr_noisy = compute_frame_map(&all_noisy, 4, 4, 256, 256, None, &params, Order::L);
+        let fr_noisy = compute_frame_map(&all_noisy, 4, 4, 256, 256, None, None, &params, Order::L);
         assert_eq!(fr_noisy.in_focus_cells, 0);
         assert!(fr_noisy.peak_ln_r.is_none());
     }

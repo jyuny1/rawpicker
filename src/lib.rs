@@ -11,6 +11,7 @@ pub mod decode;
 pub mod export_jpg;
 pub mod focus;
 pub mod focus_gpu;
+pub mod focus_overlay;
 pub mod gdrive;
 pub mod gpu_raw;
 pub mod meta;

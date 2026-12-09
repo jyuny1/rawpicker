@@ -33,6 +33,7 @@ use rawpicker::decode::{self, DecodeOutcome, DecodePool, DecodePriority};
 use rawpicker::export_jpg::{self, ExportJpgOptions, ResizeLongEdge};
 use rawpicker::focus::{self, FocusParams, Order, ReferenceStats};
 use rawpicker::focus_gpu::{DevelopColorMode, FocusGpuEngine, ToneAdjustments};
+use rawpicker::focus_overlay;
 use rawpicker::gdrive::{
     execute_backup_plan, import_client_secret_file, load_client_config, load_saved_account_status,
     open_browser, run_installed_app_oauth, run_preflight, AccountStatus, BackupPlan,
@@ -65,6 +66,8 @@ const BOTTOM_PANEL_HEIGHT: f32 = ui::theme::FILMSTRIP_HEIGHT;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
 const HEATMAP_SE_GATED: f64 = 0.08;
 const HEATMAP_SE_KEEP: f64 = 0.15;
+/// Long edge (px) of the 3B-A focus overlay texture.
+const FOCUS_OVERLAY_LONG_EDGE: usize = 1600;
 
 const THUMB_MAX_W: usize = 240;
 const THUMB_MAX_H: usize = 180;
@@ -271,7 +274,7 @@ struct HeatmapCell {
     w_px: usize,
     h_px: usize,
     in_focus: bool,
-    ln_r: f64,
+    pct: u8,
     se_cov: f64,
 }
 
@@ -293,6 +296,8 @@ struct AnalysisMetrics {
     focus_computed: bool,
     focus_attempted: bool,
     cells: Vec<HeatmapCell>,
+    /// 3B-A focus overlay texture (unoriented sensor crop orientation, premultiplied RGBA).
+    focus_overlay_tex: Option<egui::TextureHandle>,
 }
 
 struct PyramidLevelData {
@@ -492,6 +497,7 @@ enum WorkerEvent {
         af_clipped_warn: bool,
         low_snr: bool,
         cells: Vec<HeatmapCell>,
+        overlay: Option<focus_overlay::FocusOverlayImage>,
     },
     FocusHeatmapError {
         job_id: u64,
@@ -2352,6 +2358,7 @@ impl RawPickerApp {
                         a.focus_computed = false;
                         a.focus_attempted = false;
                         a.cells.clear();
+                        a.focus_overlay_tex = None;
                         bl_changed = true;
                         let new_thresh = effective_bl_thresholds_from_opt(
                             a.black_level_fix.as_ref(),
@@ -2825,6 +2832,7 @@ impl RawPickerApp {
                 a.focus_computed = false;
                 a.focus_attempted = false;
                 a.cells.clear();
+                a.focus_overlay_tex = None;
                 let new_thresh = effective_bl_thresholds_from_opt(
                     a.black_level_fix.as_ref(),
                     self.black_level_fix_enabled,
@@ -3406,6 +3414,7 @@ impl RawPickerApp {
                     af_clipped_warn,
                     low_snr,
                     cells,
+                    overlay,
                 } => {
                     if self.heatmap_in_flight.as_ref().is_some_and(|(jid, p, bl)| {
                         *jid == job_id && p == &path && *bl == black_level_fix_enabled
@@ -3421,6 +3430,17 @@ impl RawPickerApp {
                             m.af_clipped_warn = af_clipped_warn;
                             m.low_snr = low_snr;
                             m.cells = cells;
+                            m.focus_overlay_tex = overlay.map(|ov| {
+                                let img = egui::ColorImage::from_rgba_premultiplied(
+                                    [ov.width, ov.height],
+                                    &ov.rgba,
+                                );
+                                ctx.load_texture(
+                                    format!("focus_overlay_{job_id}"),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            });
                             m.focus_computed = true;
                             m.focus_attempted = true;
                         }
@@ -11000,10 +11020,21 @@ impl RawPickerApp {
             );
         }
 
-        // Focus heatmap overlay
+        // Focus heatmap overlay (3B-A: peaking + OOF dim + focal-plane contour)
         if self.show_heatmap {
             if let Some(ref metrics) = photo.analysis {
-                draw_heatmap_overlay(&painter, photo, metrics, img_rect, self.heatmap_opacity);
+                if let Some(ref tex) = metrics.focus_overlay_tex {
+                    draw_focus_overlay_texture(
+                        &painter,
+                        photo,
+                        metrics,
+                        tex,
+                        img_rect,
+                        self.heatmap_opacity,
+                    );
+                } else {
+                    draw_heatmap_overlay(&painter, photo, metrics, img_rect, self.heatmap_opacity);
+                }
             }
         }
 
@@ -12040,6 +12071,58 @@ fn draw_af_overlays(
     }
 }
 
+/// Draws the 3B-A overlay texture (sensor crop orientation) over the oriented photo rect.
+fn draw_focus_overlay_texture(
+    painter: &egui::Painter,
+    photo: &CachedPhoto,
+    metrics: &AnalysisMetrics,
+    tex: &egui::TextureHandle,
+    img_rect: egui::Rect,
+    opacity: f32,
+) {
+    let a = (opacity.clamp(0.0, 1.0) / DEFAULT_HEATMAP_OPACITY).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let _ = metrics;
+    // The overlay covers the full crop area, which maps to the full unoriented photo.
+    // Map each oriented corner back to unoriented UV to build a rotated textured quad.
+    let corners_oriented = [
+        img_rect.left_top(),
+        img_rect.right_top(),
+        img_rect.right_bottom(),
+        img_rect.left_bottom(),
+    ];
+    // Oriented normalized corner positions (0..1) -> unoriented UV.
+    let oriented_uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let tint = egui::Color32::from_white_alpha((a * 255.0).round() as u8);
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    for (pos, (u, v)) in corners_oriented.iter().zip(oriented_uv) {
+        let (su, sv) = oriented_norm_to_unoriented(photo.exif.orientation, u, v);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: *pos,
+            uv: egui::pos2(su, sv),
+            color: tint,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Maps a normalized oriented display position to the normalized unoriented (sensor) UV.
+fn oriented_norm_to_unoriented(orientation: u16, u: f32, v: f32) -> (f32, f32) {
+    match orientation {
+        2 => (1.0 - u, v),
+        3 => (1.0 - u, 1.0 - v),
+        4 => (u, 1.0 - v),
+        5 => (v, u),
+        6 => (v, 1.0 - u),
+        7 => (1.0 - v, 1.0 - u),
+        8 => (1.0 - v, u),
+        _ => (u, v),
+    }
+}
+
 fn draw_heatmap_overlay(
     painter: &egui::Painter,
     photo: &CachedPhoto,
@@ -12064,8 +12147,7 @@ fn draw_heatmap_overlay(
         if cell.se_cov > HEATMAP_SE_GATED {
             continue;
         }
-        let pct = focus::sharpness_percent_from_ln_r(cell.ln_r as f32);
-        let base = ui::theme::sharpness_tier_color(pct);
+        let base = ui::theme::sharpness_tier_color(cell.pct);
         let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
 
         let rx0 = ((cell.x0 as f32 - crop_x as f32) * sx).clamp(0.0, orig_w);
@@ -13657,7 +13739,7 @@ fn focus_results_from_analysis(
                     w_px: c.w_hr * 2,
                     h_px: c.h_hr * 2,
                     in_focus: fr.cell_in_focus[idx],
-                    ln_r,
+                    pct: focus::sharpness_percent_for_pair(ln_r as f32, fr.frame_pair),
                     se_cov,
                 });
             }
@@ -13787,6 +13869,7 @@ fn gpu_upload_loop(
                                     focus_computed: false,
                                     focus_attempted: false,
                                     cells: Vec::new(),
+                                    focus_overlay_tex: None,
                                 };
                                 let _ = evt_tx.send(WorkerEvent::GpuRawReady(Box::new(
                                     GpuRawReadyPayload {
@@ -13940,6 +14023,7 @@ fn gpu_upload_loop(
                                     focus_computed: false,
                                     focus_attempted: false,
                                     cells: Vec::new(),
+                                    focus_overlay_tex: None,
                                 };
                                 let _ = evt_tx.send(WorkerEvent::GpuRawPrefetchReady(Box::new(
                                     GpuRawReadyPayload {
@@ -14191,6 +14275,36 @@ fn worker_loop(
                         Ok(an) => {
                             let (af_ln_r, af_clipped_warn, low_snr, cells) =
                                 focus_results_from_analysis(&an);
+                            let overlay = decode_pool.get_or_decode_sync(&path).ok().and_then(
+                                |dec| {
+                                    let ov_cells: Vec<focus_overlay::OverlayCell> = cells
+                                        .iter()
+                                        .filter(|c| c.se_cov <= HEATMAP_SE_GATED)
+                                        .map(|c| focus_overlay::OverlayCell {
+                                            x0: c.x0,
+                                            y0: c.y0,
+                                            pct: c.pct,
+                                            in_focus: c.in_focus,
+                                        })
+                                        .collect();
+                                    let cell_px = cells.first().map(|c| c.w_px).unwrap_or(64);
+                                    focus_overlay::build_focus_overlay(
+                                        &dec.pixels,
+                                        dec.width,
+                                        dec.height,
+                                        dec.dev_params.layout,
+                                        dec.dev_params.black_bayer,
+                                        dec.crop_rect,
+                                        &ov_cells,
+                                        cell_px.max(1),
+                                        FOCUS_OVERLAY_LONG_EDGE,
+                                        focus_overlay::OOF_DIM_BRIGHTNESS,
+                                    )
+                                },
+                            );
+                            if latest_job_id.load(Ordering::Relaxed) != job_id {
+                                continue;
+                            }
                             let _ = evt_tx.send(WorkerEvent::FocusHeatmapReady {
                                 job_id,
                                 path,
@@ -14199,6 +14313,7 @@ fn worker_loop(
                                 af_clipped_warn,
                                 low_snr,
                                 cells,
+                                overlay,
                             });
                             egui_ctx.request_repaint();
                         }
