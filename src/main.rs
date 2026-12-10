@@ -15029,6 +15029,43 @@ fn format_optics_aperture_tooltip(opt: &optics::OpticsReport) -> String {
     tip_lines.join("\n")
 }
 
+const NIKON_EFFECTIVE_MAX_APERTURE_TIP: &str =
+    "Derived from Nikon LensData effective max aperture ratio and lens pupil magnification";
+
+/// Returns an explanatory note for magnification sources that are derived (not estimated).
+fn nikon_effective_max_aperture_note(source: optics::MagnificationSource) -> Option<&'static str> {
+    match source {
+        optics::MagnificationSource::NikonEffectiveMaxAperture => {
+            Some(NIKON_EFFECTIVE_MAX_APERTURE_TIP)
+        }
+        optics::MagnificationSource::SonyFocusPosition2
+        | optics::MagnificationSource::EstimatedFromFocusDistance => None,
+    }
+}
+
+/// Adaptive focus-distance precision (matches ExifTool 13.68 `FocusDistance` printing).
+fn format_focus_distance_value(d: f32, wet_active: bool) -> String {
+    let prefix = if wet_active { "~" } else { "" };
+    if d < 0.35 {
+        format!("{prefix}{d:.4} m")
+    } else if d < 1.0 {
+        format!("{prefix}{d:.3} m")
+    } else {
+        format!("{prefix}{d:.2} m")
+    }
+}
+
+fn format_nikon_focus_dist_tooltip(opt: &optics::OpticsReport) -> Option<String> {
+    match (opt.lens_position_abs, opt.focus_distance_range_width) {
+        (Some(pos), Some(w)) => Some(format!(
+            "Nikon Z LensPositionAbsolute: {pos} (range width: {w})"
+        )),
+        (Some(pos), None) => Some(format!("Nikon Z LensPositionAbsolute: {pos}")),
+        (None, Some(w)) => Some(format!("Nikon Z FocusDistanceRangeWidth: {w}")),
+        (None, None) => None,
+    }
+}
+
 fn format_optics_dof_tooltip(opt: &optics::OpticsReport, is_est_mag: bool) -> Option<String> {
     if opt.shot_balanced_dof_mm.is_some() {
         let mut lines = vec![format!(
@@ -15040,6 +15077,9 @@ fn format_optics_dof_tooltip(opt: &optics::OpticsReport, is_est_mag: bool) -> Op
                 "Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)"
                     .to_owned(),
             );
+        }
+        if let Some(note) = opt.magnification_source.and_then(nikon_effective_max_aperture_note) {
+            lines.push(note.to_owned());
         }
         Some(lines.join("\n"))
     } else if opt.standard_dof.is_some() {
@@ -15336,14 +15376,9 @@ fn build_optics_metric_tiles(
     };
     let dist_str = opt
         .focus_distance_m
-        .map(|d| {
-            if wet_active {
-                format!("~{d:.2} m")
-            } else {
-                format!("{d:.2} m")
-            }
-        })
+        .map(|d| format_focus_distance_value(d, wet_active))
         .unwrap_or_else(|| "\u{2014}".to_owned());
+    let dist_tip = format_nikon_focus_dist_tooltip(opt);
     let mag_opt = opt.effective_magnification.filter(|&m| m > 1e-4);
     let mag_col = if mag_opt.is_some() {
         if is_est_mag {
@@ -15385,6 +15420,10 @@ fn build_optics_metric_tiles(
         Some("Effective magnification combines native magnification with (focal_length / 1000) \u{00D7} diopter".to_owned())
     } else if is_est_mag && mag_opt.is_some() {
         Some("Estimated from FocusDistance using lens MOD/max-mag focus-breathing model (\u{00B1}10\u{2013}15% uncertainty)".to_owned())
+    } else if mag_opt.is_some() {
+        opt.magnification_source
+            .and_then(nikon_effective_max_aperture_note)
+            .map(str::to_owned)
     } else {
         None
     };
@@ -15393,7 +15432,7 @@ fn build_optics_metric_tiles(
             label: "Focus Dist.",
             value: dist_str,
             color: dist_col,
-            tooltip: None,
+            tooltip: dist_tip,
         },
         OpticsMetricTile {
             label: "Magnification",
@@ -15762,6 +15801,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: optics::Medium::Underwater,
             wet_lens: optics::WetLensDiopter::None,
             port: None,
@@ -15803,6 +15846,162 @@ mod tests {
             format_optics_dof_tooltip(&macro_opt, true).expect("macro est dof tooltip");
         assert!(macro_dof_est_tip.contains("Flat-port UW (n=1.333)"));
         assert!(macro_dof_est_tip.contains("uncertainty"));
+    }
+
+    #[test]
+    fn focus_distance_value_uses_adaptive_precision() {
+        assert_eq!(format_focus_distance_value(0.1944, false), "0.1944 m");
+        assert_eq!(format_focus_distance_value(0.1944, true), "~0.1944 m");
+        assert_eq!(format_focus_distance_value(0.3499, false), "0.3499 m");
+        assert_eq!(format_focus_distance_value(0.35, false), "0.350 m");
+        assert_eq!(format_focus_distance_value(0.5, false), "0.500 m");
+        assert_eq!(format_focus_distance_value(0.9994, false), "0.999 m");
+        assert_eq!(format_focus_distance_value(0.5, true), "~0.500 m");
+        assert_eq!(format_focus_distance_value(1.0, false), "1.00 m");
+        assert_eq!(format_focus_distance_value(7.37, false), "7.37 m");
+        assert_eq!(format_focus_distance_value(7.37, true), "~7.37 m");
+    }
+
+    fn z8_mc50_test_input() -> optics::OpticsInput<'static> {
+        optics::OpticsInput {
+            vendor: rawpicker::meta::quirks::Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            lens_model: Some("NIKKOR Z MC 50mm f/2.8"),
+            f_number: Some(14.0),
+            sony_f_number_2: None,
+            focal_length_mm: Some(50.0),
+            focal_length_35mm: Some(50.0),
+            sony_focus_position2: None,
+            focus_distance_m: Some(0.1944),
+            is_infinity: false,
+            image_width_px: 8256,
+            image_height_px: Some(5504),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
+            medium: optics::Medium::Underwater,
+            wet_lens: optics::WetLensDiopter::None,
+            port: Some(optics::OpticalPort::Auto),
+        }
+    }
+
+    #[test]
+    fn nikon_focus_dist_tooltip_formats_lens_position_and_range_width() {
+        let input = z8_mc50_test_input();
+        let none_rep = optics::analyze_optics(&input).expect("none");
+        assert_eq!(format_nikon_focus_dist_tooltip(&none_rep), None);
+        let tiles = build_optics_metric_tiles(&none_rep, optics::WetLensDiopter::None);
+        assert_eq!(tiles[0].tooltip, None);
+
+        let both = optics::analyze_optics(&optics::OpticsInput {
+            nikon_lens_position_abs: Some(5235),
+            nikon_focus_distance_range_width: Some(2),
+            ..input
+        })
+        .expect("both");
+        assert_eq!(
+            format_nikon_focus_dist_tooltip(&both).as_deref(),
+            Some("Nikon Z LensPositionAbsolute: 5235 (range width: 2)")
+        );
+
+        let pos_only = optics::analyze_optics(&optics::OpticsInput {
+            nikon_lens_position_abs: Some(-12),
+            ..input
+        })
+        .expect("pos only");
+        assert_eq!(
+            format_nikon_focus_dist_tooltip(&pos_only).as_deref(),
+            Some("Nikon Z LensPositionAbsolute: -12")
+        );
+
+        let width_only = optics::analyze_optics(&optics::OpticsInput {
+            nikon_focus_distance_range_width: Some(3),
+            ..input
+        })
+        .expect("width only");
+        assert_eq!(
+            format_nikon_focus_dist_tooltip(&width_only).as_deref(),
+            Some("Nikon Z FocusDistanceRangeWidth: 3")
+        );
+    }
+
+    #[test]
+    fn z8_mc50_effective_max_aperture_tiles_show_precise_distance_and_derived_magnification() {
+        let input = optics::OpticsInput {
+            nikon_effective_max_aperture: Some(4.6886),
+            nikon_nominal_max_aperture: Some(2.8),
+            nikon_lens_position_abs: Some(5235),
+            nikon_focus_distance_range_width: Some(2),
+            ..z8_mc50_test_input()
+        };
+        let rep = optics::analyze_optics(&input).expect("z8 mc50");
+        assert_eq!(
+            rep.magnification_source,
+            Some(optics::MagnificationSource::NikonEffectiveMaxAperture)
+        );
+        let tiles = build_optics_metric_tiles(&rep, optics::WetLensDiopter::None);
+
+        assert_eq!(tiles[0].label, "Focus Dist.");
+        assert_eq!(tiles[0].value, "0.1944 m");
+        assert_eq!(
+            tiles[0].tooltip.as_deref(),
+            Some("Nikon Z LensPositionAbsolute: 5235 (range width: 2)")
+        );
+
+        // m ~ 0.6745 => 1:1.5 without the amber "~" estimate prefix.
+        assert_eq!(tiles[1].label, "Magnification");
+        assert_eq!(tiles[1].value, "1:1.5");
+        assert_eq!(tiles[1].color, ui::theme::ON_SURFACE);
+        assert_eq!(
+            tiles[1].tooltip.as_deref(),
+            Some("Derived from Nikon LensData effective max aperture ratio and lens pupil magnification")
+        );
+
+        assert_eq!(tiles[2].label, "Depth of Field");
+        assert!(!tiles[2].value.starts_with('~'), "dof={}", tiles[2].value);
+        assert!(tiles[2].value.ends_with(" mm"));
+        let dof_tip = tiles[2].tooltip.as_deref().expect("dof tip");
+        assert!(dof_tip.contains("Flat-port UW"), "dof_tip={dof_tip}");
+        assert!(
+            dof_tip.contains("Derived from Nikon LensData effective max aperture ratio"),
+            "dof_tip={dof_tip}"
+        );
+        assert!(!dof_tip.contains("uncertainty"), "dof_tip={dof_tip}");
+
+        // Wet lens keeps its own magnification tooltip and "~" distance prefix.
+        let wet_tiles = build_optics_metric_tiles(&rep, optics::WetLensDiopter::Plus10);
+        assert!(wet_tiles[0].value.starts_with("~0.1944"));
+        assert!(wet_tiles[1]
+            .tooltip
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Effective magnification combines"));
+
+        // Without LensData apertures the legacy estimate path stays amber with "~".
+        let est = optics::analyze_optics(&optics::OpticsInput {
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            ..input
+        })
+        .expect("estimated");
+        assert_eq!(
+            est.magnification_source,
+            Some(optics::MagnificationSource::EstimatedFromFocusDistance)
+        );
+        let est_tiles = build_optics_metric_tiles(&est, optics::WetLensDiopter::None);
+        assert!(est_tiles[1].value.starts_with("~1:"), "{}", est_tiles[1].value);
+        assert_eq!(est_tiles[1].color, ui::theme::AMBER);
+        assert!(est_tiles[1]
+            .tooltip
+            .as_deref()
+            .unwrap_or_default()
+            .contains("uncertainty"));
+        assert_eq!(est_tiles[0].value, "0.1944 m");
     }
 
     #[test]
@@ -15854,6 +16053,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: optics::Medium::Underwater,
             wet_lens: optics::WetLensDiopter::None,
             port: Some(optics::OpticalPort::Auto),

@@ -169,63 +169,141 @@ fn format_nikon_lens_spec_tag(vals: &[(u32, u32)]) -> Option<String> {
     Some(format!("{fl_str} {f_str}"))
 }
 
+/// Decoded subset of the Nikon `LensData` (0x0098) MakerNote block.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct NikonLensData {
+    focus_distance_m: Option<f32>,
+    is_infinity: bool,
+    f_mount_lens: Option<&'static str>,
+    /// Effective maximum aperture (f-number) at the current focus position (Z-mount 0x36).
+    effective_max_aperture: Option<f32>,
+    /// `LensPositionAbsolute` (Z-mount 0x5A, i32 LE).
+    lens_position_abs: Option<i32>,
+    /// `FocusStepsFromInfinity` (Z-mount 0x58).
+    focus_steps_from_inf: Option<u8>,
+    /// `FocusDistanceRangeWidth` (Z-mount 0x4C).
+    focus_distance_range_width: Option<u8>,
+    /// `LensDriveEnd` (Z-mount 0x56).
+    lens_drive_end: Option<u8>,
+}
+
+impl NikonLensData {
+    fn with_lens(
+        focus_distance_m: Option<f32>,
+        is_infinity: bool,
+        f_mount_lens: Option<&'static str>,
+    ) -> Self {
+        Self {
+            focus_distance_m,
+            is_infinity,
+            f_mount_lens,
+            ..Self::default()
+        }
+    }
+}
+
+/// Decodes the Z-mount effective max aperture (`LensData0800` 0x36, u16 LE):
+/// `2^(raw / 384 - 1)`.
+fn decode_nikon_effective_max_aperture(raw: u16) -> Option<f32> {
+    if raw == 0 || raw == 0xFFFF {
+        return None;
+    }
+    let f = 2.0_f64.powf(f64::from(raw) / 384.0 - 1.0);
+    (f.is_finite() && (0.5..=64.0).contains(&f)).then_some(f as f32)
+}
+
+/// Computes the nominal maximum aperture at `focal_length_mm` from the MakerNote `Lens`
+/// (0x0084) rationals `[min_fl, max_fl, min_f, max_f]`.
+fn nominal_max_aperture_from_lens_spec(
+    vals: &[(u32, u32)],
+    focal_length_mm: Option<f64>,
+) -> Option<f32> {
+    if vals.len() < 4 || vals.iter().take(4).any(|&(_, d)| d == 0) {
+        return None;
+    }
+    let min_fl = f64::from(vals[0].0) / f64::from(vals[0].1);
+    let max_fl = f64::from(vals[1].0) / f64::from(vals[1].1);
+    let min_f = f64::from(vals[2].0) / f64::from(vals[2].1);
+    let max_f = f64::from(vals[3].0) / f64::from(vals[3].1);
+    if ![min_fl, max_fl, min_f, max_f]
+        .into_iter()
+        .all(|v| v.is_finite() && v > 0.0)
+    {
+        return None;
+    }
+    let is_prime = (max_fl - min_fl).abs() < 1e-9 || (max_f - min_f).abs() < 1e-9;
+    let nominal = if is_prime {
+        min_f
+    } else {
+        match focal_length_mm {
+            Some(fl) if fl.is_finite() && max_fl > min_fl => {
+                let t = ((fl - min_fl) / (max_fl - min_fl)).clamp(0.0, 1.0);
+                min_f + t * (max_f - min_f)
+            }
+            _ => min_f,
+        }
+    };
+    (nominal.is_finite() && (0.5..=64.0).contains(&nominal)).then_some(nominal as f32)
+}
+
 fn parse_nikon_lens_data(
     ld: &[u8],
     serial: Option<u32>,
     count: Option<u32>,
     is_manual_focus: bool,
-) -> (Option<f32>, bool, Option<&'static str>) {
+) -> NikonLensData {
+    let none = NikonLensData::default();
     let Some(ver) = ld.get(0..4) else {
-        return (None, false, None);
+        return none;
     };
     match ver {
         b"0100" | b"0101" => {
             let f_lens = lookup_f_mount_lens_at(ld, 0x0B);
             let Some(&raw_u8) = ld.get(0x09) else {
-                return (None, false, f_lens);
+                return NikonLensData::with_lens(None, false, f_lens);
             };
             if raw_u8 == 0 {
-                (None, true, f_lens)
+                NikonLensData::with_lens(None, true, f_lens)
             } else {
-                (decode_nikon_distance_u8(raw_u8), false, f_lens)
+                NikonLensData::with_lens(decode_nikon_distance_u8(raw_u8), false, f_lens)
             }
         }
         b"0201" | b"0202" | b"0203" => {
             let (Some(serial), Some(count)) = (serial, count) else {
-                return (None, false, None);
+                return none;
             };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
             let f_lens = lookup_f_mount_lens_at(&dec, 0x0B);
             let Some(&raw_u8) = dec.get(0x09) else {
-                return (None, false, f_lens);
+                return NikonLensData::with_lens(None, false, f_lens);
             };
             if raw_u8 == 0 {
-                (None, true, f_lens)
+                NikonLensData::with_lens(None, true, f_lens)
             } else {
-                (decode_nikon_distance_u8(raw_u8), false, f_lens)
+                NikonLensData::with_lens(decode_nikon_distance_u8(raw_u8), false, f_lens)
             }
         }
         b"0204" => {
             let (Some(serial), Some(count)) = (serial, count) else {
-                return (None, false, None);
+                return none;
             };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
             let f_lens = lookup_f_mount_lens_at(&dec, 0x0C);
             let Some(&raw_u8) = dec.get(0x0A) else {
-                return (None, false, f_lens);
+                return NikonLensData::with_lens(None, false, f_lens);
             };
             if raw_u8 == 0 {
-                (None, true, f_lens)
+                NikonLensData::with_lens(None, true, f_lens)
             } else {
-                (decode_nikon_distance_u8(raw_u8), false, f_lens)
+                NikonLensData::with_lens(decode_nikon_distance_u8(raw_u8), false, f_lens)
             }
         }
         b"0800" | b"0801" | b"0802" | b"0803" => {
             if ld.len() < 0x15 {
-                return (None, false, None);
+                return none;
             }
             let (Some(serial), Some(count)) = (serial, count) else {
-                return (None, false, None);
+                return none;
             };
             let dec = decrypt_nikon_data(ld, 4, serial, count);
             let lens_id = dec
@@ -238,22 +316,37 @@ fn parse_nikon_lens_data(
             let mount_is_z = dec.get(0x5F).is_none_or(|&b| (b & 0x01) == 0);
 
             if dec.len() >= 0x50 && lens_id != 0 && old_all_zero && mount_is_z {
+                let mut out = NikonLensData {
+                    effective_max_aperture: dec.get(0x36..0x38).and_then(|b| {
+                        decode_nikon_effective_max_aperture(u16::from_le_bytes([b[0], b[1]]))
+                    }),
+                    lens_position_abs: dec
+                        .get(0x5A..0x5E)
+                        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                    focus_steps_from_inf: dec.get(0x58).copied(),
+                    ..NikonLensData::default()
+                };
+                if !is_manual_focus {
+                    out.focus_distance_range_width = dec.get(0x4C).copied();
+                    out.lens_drive_end = dec.get(0x56).copied();
+                }
                 // Align with ExifTool LensData0800 (0x4e): FocusStepsFromInfinity (0x58 == 0)
                 // marks infinity; FocusDistanceRangeWidth (0x4C) can be 0 at finite far
                 // distances (e.g. NIKKOR Z 24-50mm at 7.37 m with 0x58 == 2).
                 if dec.get(0x58) == Some(&0) || (!is_manual_focus && dec.get(0x56) == Some(&2)) {
-                    return (None, true, None);
+                    out.is_infinity = true;
+                    return out;
                 }
                 let raw_u16 = u16::from_le_bytes([dec[0x4E], dec[0x4F]]);
                 if raw_u16 == 0 || raw_u16 == 0xFFFF {
-                    return (None, false, None);
+                    return out;
                 }
                 let val = f64::from(raw_u16) / 256.0;
                 let meters = 2.0_f64.powf((val - 80.0) / 12.0);
                 if meters.is_finite() && meters > 0.0 && meters < 1000.0 {
-                    return (Some(meters as f32), false, None);
+                    out.focus_distance_m = Some(meters as f32);
                 }
-                return (None, false, None);
+                return out;
             }
 
             // FTZ-adapted F-mount lenses populate 0x04..0x15 (and auxiliary F-mount data in
@@ -266,13 +359,13 @@ fn parse_nikon_lens_data(
                 let f_lens = lookup_f_mount_lens_at(&dec, 0x0D);
                 let raw_u8 = dec[0x0B];
                 if raw_u8 == 0 {
-                    return (None, true, f_lens);
+                    return NikonLensData::with_lens(None, true, f_lens);
                 }
-                return (decode_nikon_distance_u8(raw_u8), false, f_lens);
+                return NikonLensData::with_lens(decode_nikon_distance_u8(raw_u8), false, f_lens);
             }
-            (None, false, None)
+            none
         }
-        _ => (None, false, None),
+        _ => none,
     }
 }
 
@@ -283,8 +376,8 @@ fn parse_nikon_lens_data_focus_distance(
     count: Option<u32>,
     is_manual_focus: bool,
 ) -> (Option<f32>, bool) {
-    let (dist, inf, _) = parse_nikon_lens_data(ld, serial, count, is_manual_focus);
-    (dist, inf)
+    let data = parse_nikon_lens_data(ld, serial, count, is_manual_focus);
+    (data.focus_distance_m, data.is_infinity)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +439,12 @@ pub struct NikonExifSummary {
     pub focal_plane_x_res_ppmm: Option<f64>,
     pub sensor_pixel_pitch_um: Option<f64>,
     pub olympus_effective_aperture_ratio: Option<f64>,
+    pub nikon_effective_max_aperture: Option<f32>,
+    pub nikon_nominal_max_aperture: Option<f32>,
+    pub nikon_lens_position_abs: Option<i32>,
+    pub nikon_focus_steps_from_inf: Option<u8>,
+    pub nikon_focus_distance_range_width: Option<u8>,
+    pub nikon_lens_drive_end: Option<u8>,
     pub image_dims_exif: Option<(u32, u32)>,
     pub capture_date: Option<String>,
     pub capture_datetime_raw: Option<String>,
@@ -385,6 +484,12 @@ impl Default for NikonExifSummary {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_steps_from_inf: None,
+            nikon_focus_distance_range_width: None,
+            nikon_lens_drive_end: None,
             image_dims_exif: None,
             capture_date: None,
             capture_datetime_raw: None,
@@ -449,6 +554,7 @@ pub(crate) fn parse_nikon_makernote(
     let mut shutter_count: Option<u32> = None;
     let mut lens_data_bytes: Option<&[u8]> = None;
     let mut lens_spec_fallback: Option<String> = None;
+    let mut lens_spec_vals: Option<Vec<(u32, u32)>> = None;
 
     for entry in &entries {
         match entry.tag {
@@ -496,6 +602,7 @@ pub(crate) fn parse_nikon_makernote(
             TAG_MN_LENS => {
                 if let Some(vals) = mn_reader.entry_rational_list(entry, 4) {
                     lens_spec_fallback = format_nikon_lens_spec_tag(&vals);
+                    lens_spec_vals = Some(vals);
                 }
             }
             TAG_MN_SHUTTER_COUNT => {
@@ -585,13 +692,21 @@ pub(crate) fn parse_nikon_makernote(
     let mut f_mount_lens: Option<&'static str> = None;
     if let Some(ld) = lens_data_bytes {
         let is_manual = summary.focus_mode == FocusMode::Manual;
-        let (dist_m, is_inf, lens_name) =
-            parse_nikon_lens_data(ld, serial_key, shutter_count, is_manual);
-        summary.is_infinity = is_inf;
-        if let Some(d) = dist_m {
+        let data = parse_nikon_lens_data(ld, serial_key, shutter_count, is_manual);
+        summary.is_infinity = data.is_infinity;
+        if let Some(d) = data.focus_distance_m {
             summary.focus_distance_m = Some(d);
         }
-        f_mount_lens = lens_name;
+        summary.nikon_effective_max_aperture = data.effective_max_aperture;
+        summary.nikon_lens_position_abs = data.lens_position_abs;
+        summary.nikon_focus_steps_from_inf = data.focus_steps_from_inf;
+        summary.nikon_focus_distance_range_width = data.focus_distance_range_width;
+        summary.nikon_lens_drive_end = data.lens_drive_end;
+        f_mount_lens = data.f_mount_lens;
+    }
+    if let Some(vals) = lens_spec_vals.as_deref() {
+        summary.nikon_nominal_max_aperture =
+            nominal_max_aperture_from_lens_spec(vals, summary.focal_length_mm);
     }
     if summary.lens_model.is_none() {
         if let Some(name) = f_mount_lens {
@@ -994,6 +1109,233 @@ mod tests {
         assert!((dist - 0.1944).abs() < 0.002, "dist={dist}");
     }
 
+    fn z8_mc50_lens_data_plain() -> Vec<u8> {
+        // Real Z8 + NIKKOR Z MC 50mm f/2.8 sample (LensData 0802).
+        let mut plain = vec![0u8; 0x6C];
+        plain[0..4].copy_from_slice(b"0802");
+        plain[0x30..0x32].copy_from_slice(&27u16.to_le_bytes());
+        plain[0x35] = 1;
+        plain[0x36..0x38].copy_from_slice(&0x04d8u16.to_le_bytes());
+        plain[0x4C] = 0x02;
+        plain[0x4E..0x50].copy_from_slice(&0x33a6u16.to_le_bytes());
+        plain[0x56] = 0x00;
+        plain[0x58] = 0x25;
+        plain[0x5A..0x5E].copy_from_slice(&5235i32.to_le_bytes());
+        plain
+    }
+
+    #[test]
+    fn nikon_lens_data_0802_real_z8_mc50_extended_fields() {
+        let serial = 2001234u32;
+        let count = 15432u32;
+        let plain = z8_mc50_lens_data_plain();
+        let enc = decrypt_nikon_data(&plain, 4, serial, count);
+
+        let ld = parse_nikon_lens_data(&enc, Some(serial), Some(count), false);
+        assert!(!ld.is_infinity);
+        assert!((ld.focus_distance_m.expect("dist") - 0.1944).abs() < 0.001);
+        assert!((ld.effective_max_aperture.expect("eff") - 4.6886).abs() < 0.001);
+        assert_eq!(ld.lens_position_abs, Some(5235));
+        assert_eq!(ld.focus_steps_from_inf, Some(0x25));
+        assert_eq!(ld.focus_distance_range_width, Some(2));
+        assert_eq!(ld.lens_drive_end, Some(0));
+        assert_eq!(ld.f_mount_lens, None);
+
+        // Manual focus: range width and drive end are not reported.
+        let ld_mf = parse_nikon_lens_data(&enc, Some(serial), Some(count), true);
+        assert!((ld_mf.focus_distance_m.expect("mf dist") - 0.1944).abs() < 0.001);
+        assert!((ld_mf.effective_max_aperture.expect("mf eff") - 4.6886).abs() < 0.001);
+        assert_eq!(ld_mf.lens_position_abs, Some(5235));
+        assert_eq!(ld_mf.focus_steps_from_inf, Some(0x25));
+        assert_eq!(ld_mf.focus_distance_range_width, None);
+        assert_eq!(ld_mf.lens_drive_end, None);
+    }
+
+    #[test]
+    fn nikon_lens_data_0802_infinity_still_extracts_extended_fields() {
+        let serial = 2001234u32;
+        let count = 15432u32;
+        let mut plain = z8_mc50_lens_data_plain();
+        plain[0x58] = 0; // FocusStepsFromInfinity == 0 => infinity
+        plain[0x36..0x38].copy_from_slice(&0x0180u16.to_le_bytes()); // 2^(1-1) = 1.0
+        plain[0x5A..0x5E].copy_from_slice(&(-7i32).to_le_bytes());
+        let enc = decrypt_nikon_data(&plain, 4, serial, count);
+
+        let ld = parse_nikon_lens_data(&enc, Some(serial), Some(count), false);
+        assert!(ld.is_infinity);
+        assert_eq!(ld.focus_distance_m, None);
+        assert!((ld.effective_max_aperture.expect("eff") - 1.0).abs() < 1e-4);
+        assert_eq!(ld.lens_position_abs, Some(-7));
+        assert_eq!(ld.focus_steps_from_inf, Some(0));
+        assert_eq!(ld.focus_distance_range_width, Some(2));
+        assert_eq!(ld.lens_drive_end, Some(0));
+
+        // LensDriveEnd == 2 also marks infinity in AF mode and is still reported.
+        let mut drive_end = z8_mc50_lens_data_plain();
+        drive_end[0x56] = 2;
+        let enc_de = decrypt_nikon_data(&drive_end, 4, serial, count);
+        let ld_de = parse_nikon_lens_data(&enc_de, Some(serial), Some(count), false);
+        assert!(ld_de.is_infinity);
+        assert_eq!(ld_de.lens_drive_end, Some(2));
+        assert_eq!(ld_de.lens_position_abs, Some(5235));
+    }
+
+    #[test]
+    fn nikon_effective_max_aperture_decoding_bounds() {
+        assert_eq!(decode_nikon_effective_max_aperture(0), None);
+        assert_eq!(decode_nikon_effective_max_aperture(0xFFFF), None);
+        // 2^(0x04d8 / 384 - 1) ≈ 4.6886
+        let v = decode_nikon_effective_max_aperture(0x04d8).expect("4.69");
+        assert!((v - 4.6886).abs() < 0.001, "v={v}");
+        // 2^(1344 / 384 - 1) = 2^2.5 ≈ 5.657
+        let v = decode_nikon_effective_max_aperture(1344).expect("5.66");
+        assert!((v - 5.657).abs() < 0.01, "v={v}");
+        // Out-of-range results are rejected: 2^(60000/384 - 1) is not finite-in-range.
+        assert_eq!(decode_nikon_effective_max_aperture(60000), None);
+        // 2^(1/384 - 1) ≈ 0.5018 stays in range; 0 < raw tiny gives ~0.5.
+        assert!(decode_nikon_effective_max_aperture(1).is_some());
+    }
+
+    #[test]
+    fn nikon_lens_data_0802_short_buffer_skips_position_abs() {
+        let serial = 2001234u32;
+        let count = 15432u32;
+        let mut plain = z8_mc50_lens_data_plain();
+        plain.truncate(0x5A);
+        let enc = decrypt_nikon_data(&plain, 4, serial, count);
+        let ld = parse_nikon_lens_data(&enc, Some(serial), Some(count), false);
+        assert_eq!(ld.lens_position_abs, None);
+        assert_eq!(ld.focus_steps_from_inf, Some(0x25));
+        assert!(ld.effective_max_aperture.is_some());
+    }
+
+    #[test]
+    fn nikon_nominal_max_aperture_from_lens_spec() {
+        // Prime: 50mm f/2.8
+        let prime = [(50, 1), (50, 1), (28, 10), (28, 10)];
+        let v = nominal_max_aperture_from_lens_spec(&prime, Some(50.0)).expect("prime");
+        assert!((v - 2.8).abs() < 1e-4);
+        assert!(nominal_max_aperture_from_lens_spec(&prime, None).is_some());
+
+        // Zoom 24-70 f/2.8-4 style interpolation: 24-50mm f/4-6.3
+        let zoom = [(24, 1), (50, 1), (4, 1), (63, 10)];
+        let wide = nominal_max_aperture_from_lens_spec(&zoom, Some(24.0)).expect("wide");
+        assert!((wide - 4.0).abs() < 1e-4);
+        let tele = nominal_max_aperture_from_lens_spec(&zoom, Some(50.0)).expect("tele");
+        assert!((tele - 6.3).abs() < 1e-4);
+        let mid = nominal_max_aperture_from_lens_spec(&zoom, Some(37.0)).expect("mid");
+        assert!((mid - 5.15).abs() < 1e-3, "mid={mid}");
+        // Clamped outside the focal range.
+        let below = nominal_max_aperture_from_lens_spec(&zoom, Some(10.0)).expect("below");
+        assert!((below - 4.0).abs() < 1e-4);
+        let above = nominal_max_aperture_from_lens_spec(&zoom, Some(200.0)).expect("above");
+        assert!((above - 6.3).abs() < 1e-4);
+        // Missing focal length falls back to min_f.
+        let none_fl = nominal_max_aperture_from_lens_spec(&zoom, None).expect("none fl");
+        assert!((none_fl - 4.0).abs() < 1e-4);
+        // Constant aperture zoom (min_f == max_f) is treated as prime aperture.
+        let const_zoom = [(24, 1), (70, 1), (28, 10), (28, 10)];
+        let c = nominal_max_aperture_from_lens_spec(&const_zoom, Some(50.0)).expect("const");
+        assert!((c - 2.8).abs() < 1e-4);
+
+        // Invalid inputs.
+        assert_eq!(
+            nominal_max_aperture_from_lens_spec(&[(50, 1), (50, 0), (28, 10), (28, 10)], Some(50.0)),
+            None
+        );
+        assert_eq!(nominal_max_aperture_from_lens_spec(&[(50, 1)], Some(50.0)), None);
+        assert_eq!(
+            nominal_max_aperture_from_lens_spec(&[(50, 1), (50, 1), (0, 1), (0, 1)], Some(50.0)),
+            None
+        );
+        assert_eq!(
+            nominal_max_aperture_from_lens_spec(&[(50, 1), (50, 1), (100, 1), (100, 1)], Some(50.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn nikon_makernote_populates_z8_optics_fields() {
+        let serial = 2001234u32;
+        let count = 15432u32;
+        let plain = z8_mc50_lens_data_plain();
+        let enc_ld = decrypt_nikon_data(&plain, 4, serial, count);
+
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"Nikon\0");
+        mn.extend_from_slice(&[0x02, 0x10, 0x00, 0x00]);
+        let offset_base = mn.len();
+        mn.extend_from_slice(b"II");
+        mn.extend_from_slice(&u16_bytes(0x002A, true));
+        mn.extend_from_slice(&u32_bytes(8, true));
+
+        let mut lens_bytes = Vec::new();
+        for (n, d) in [(50u32, 1u32), (50, 1), (28, 10), (28, 10)] {
+            lens_bytes.extend_from_slice(&u32_bytes(n, true));
+            lens_bytes.extend_from_slice(&u32_bytes(d, true));
+        }
+        let mut serial_bytes = serial.to_string().into_bytes();
+        serial_bytes.push(0);
+
+        build_ifd(
+            &mut mn,
+            &[
+                RawIfdEntry {
+                    tag: TAG_MN_SERIAL_NUMBER,
+                    field_type: 2,
+                    count: serial_bytes.len() as u32,
+                    inline_or_data: serial_bytes,
+                },
+                RawIfdEntry {
+                    tag: TAG_MN_LENS,
+                    field_type: 5,
+                    count: 4,
+                    inline_or_data: lens_bytes,
+                },
+                RawIfdEntry {
+                    tag: TAG_MN_SHUTTER_COUNT,
+                    field_type: 4,
+                    count: 1,
+                    inline_or_data: u32_bytes(count, true),
+                },
+                RawIfdEntry {
+                    tag: TAG_MN_LENS_DATA,
+                    field_type: 7,
+                    count: enc_ld.len() as u32,
+                    inline_or_data: enc_ld,
+                },
+            ],
+            0,
+            true,
+            offset_base,
+        );
+
+        let mut summary = NikonExifSummary {
+            focal_length_mm: Some(50.0),
+            ..NikonExifSummary::default()
+        };
+        parse_nikon_makernote(&mn, &mut summary);
+        assert!((summary.focus_distance_m.expect("dist") - 0.1944).abs() < 0.001);
+        assert!(!summary.is_infinity);
+        assert!((summary.nikon_effective_max_aperture.expect("eff") - 4.6886).abs() < 0.001);
+        assert!((summary.nikon_nominal_max_aperture.expect("nom") - 2.8).abs() < 1e-4);
+        assert_eq!(summary.nikon_lens_position_abs, Some(5235));
+        assert_eq!(summary.nikon_focus_steps_from_inf, Some(0x25));
+        assert_eq!(summary.nikon_focus_distance_range_width, Some(2));
+        assert_eq!(summary.nikon_lens_drive_end, Some(0));
+    }
+
+    #[test]
+    fn nikon_summary_default_has_no_z8_optics_fields() {
+        let s = NikonExifSummary::default();
+        assert_eq!(s.nikon_effective_max_aperture, None);
+        assert_eq!(s.nikon_nominal_max_aperture, None);
+        assert_eq!(s.nikon_lens_position_abs, None);
+        assert_eq!(s.nikon_focus_steps_from_inf, None);
+        assert_eq!(s.nikon_focus_distance_range_width, None);
+        assert_eq!(s.nikon_lens_drive_end, None);
+    }
+
     #[test]
     fn nikon_lens_data_0802_0803_firmware2_infinity_garbage_and_ftz() {
         let serial = 2001234u32;
@@ -1301,11 +1643,15 @@ mod tests {
         plain_105[0x0A] = 82; // 1.122 m
         plain_105[0x0C..0x13].copy_from_slice(&[0x8A, 0x54, 0x6A, 0x6A, 0x24, 0x24, 0x8C]);
         let enc_105 = decrypt_nikon_data(&plain_105, 4, serial, count);
-        let (d_105, inf_105, lens_105) =
-            parse_nikon_lens_data(&enc_105, Some(serial), Some(count), false);
-        assert!(!inf_105);
-        assert!((d_105.expect("105 dist") - 1.122).abs() < 0.01);
-        assert_eq!(lens_105, Some("AF-S VR Micro-Nikkor 105mm f/2.8G IF-ED"));
+        let ld_105 = parse_nikon_lens_data(&enc_105, Some(serial), Some(count), false);
+        assert!(!ld_105.is_infinity);
+        assert!((ld_105.focus_distance_m.expect("105 dist") - 1.122).abs() < 0.01);
+        assert_eq!(
+            ld_105.f_mount_lens,
+            Some("AF-S VR Micro-Nikkor 105mm f/2.8G IF-ED")
+        );
+        assert_eq!(ld_105.effective_max_aperture, None);
+        assert_eq!(ld_105.lens_position_abs, None);
 
         // AF-S Micro Nikkor 60mm f/2.8G ED (D300S LensData0204)
         let mut plain_60 = vec![0u8; 33];
@@ -1313,7 +1659,7 @@ mod tests {
         plain_60[0x0A] = 57; // ~0.266 m
         plain_60[0x0C..0x13].copy_from_slice(&[0x9C, 0x54, 0x56, 0x56, 0x24, 0x24, 0x9E]);
         let enc_60 = decrypt_nikon_data(&plain_60, 4, serial, count);
-        let (_, _, lens_60) = parse_nikon_lens_data(&enc_60, Some(serial), Some(count), false);
+        let lens_60 = parse_nikon_lens_data(&enc_60, Some(serial), Some(count), false).f_mount_lens;
         assert_eq!(lens_60, Some("AF-S Micro Nikkor 60mm f/2.8G ED"));
 
         // TAG_MN_LENS fallback formatting

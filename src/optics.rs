@@ -144,6 +144,7 @@ pub struct BodySharpnessThresholds {
 pub enum MagnificationSource {
     SonyFocusPosition2,
     EstimatedFromFocusDistance,
+    NikonEffectiveMaxAperture,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +370,10 @@ pub struct OpticsInput<'a> {
     pub focal_plane_x_res_ppmm: Option<f64>,
     pub sensor_pixel_pitch_um: Option<f64>,
     pub olympus_effective_aperture_ratio: Option<f64>,
+    pub nikon_effective_max_aperture: Option<f32>,
+    pub nikon_nominal_max_aperture: Option<f32>,
+    pub nikon_lens_position_abs: Option<i32>,
+    pub nikon_focus_distance_range_width: Option<u8>,
     pub medium: Medium,
     pub wet_lens: WetLensDiopter,
     pub port: Option<OpticalPort>,
@@ -397,6 +402,8 @@ pub struct OpticsReport {
     pub lens_category: LensCategory,
     pub equiv_35mm_focal_length_mm: Option<f64>,
     pub wide_dof: Option<WideDofReport>,
+    pub lens_position_abs: Option<i32>,
+    pub focus_distance_range_width: Option<u8>,
 }
 
 fn is_apsc_model(model: Option<&str>) -> bool {
@@ -758,6 +765,9 @@ struct MacroLensSpec {
     focal_mm: Option<f64>,
     mod_mm: f64,
     max_mag: f64,
+    /// Pupil magnification used to convert bellows extension (effective max aperture ratio)
+    /// into optical magnification: `m = pupil_mag * (eff_max_f / nom_max_f - 1)`.
+    pupil_mag: Option<f64>,
 }
 
 const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
@@ -767,6 +777,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(50.0),
         mod_mm: 160.0,
         max_mag: 1.0,
+        pupil_mag: Some(1.0),
     },
     MacroLensSpec {
         vendor: Some(Vendor::Nikon),
@@ -774,6 +785,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(105.0),
         mod_mm: 290.0,
         max_mag: 1.0,
+        pupil_mag: Some(1.70),
     },
     MacroLensSpec {
         vendor: Some(Vendor::Nikon),
@@ -787,6 +799,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(105.0),
         mod_mm: 314.0,
         max_mag: 1.0,
+        pupil_mag: Some(1.43),
     },
     MacroLensSpec {
         vendor: Some(Vendor::Nikon),
@@ -794,6 +807,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(60.0),
         mod_mm: 185.0,
         max_mag: 1.0,
+        pupil_mag: Some(1.43),
     },
     MacroLensSpec {
         vendor: Some(Vendor::Olympus),
@@ -801,6 +815,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(90.0),
         mod_mm: 224.0,
         max_mag: 2.0,
+        pupil_mag: None,
     },
     MacroLensSpec {
         vendor: Some(Vendor::Olympus),
@@ -808,6 +823,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(60.0),
         mod_mm: 190.0,
         max_mag: 1.0,
+        pupil_mag: None,
     },
     MacroLensSpec {
         vendor: Some(Vendor::Olympus),
@@ -815,6 +831,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(30.0),
         mod_mm: 95.0,
         max_mag: 1.25,
+        pupil_mag: None,
     },
     MacroLensSpec {
         vendor: Some(Vendor::Canon),
@@ -822,6 +839,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(100.0),
         mod_mm: 260.0,
         max_mag: 1.4,
+        pupil_mag: None,
     },
     MacroLensSpec {
         vendor: Some(Vendor::Canon),
@@ -829,6 +847,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(100.0),
         mod_mm: 300.0,
         max_mag: 1.0,
+        pupil_mag: None,
     },
     MacroLensSpec {
         vendor: Some(Vendor::Sony),
@@ -836,6 +855,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(90.0),
         mod_mm: 280.0,
         max_mag: 1.0,
+        pupil_mag: None,
     },
     MacroLensSpec {
         vendor: Some(Vendor::Sony),
@@ -843,6 +863,7 @@ const MACRO_LENS_SPECS: &[MacroLensSpec] = &[
         focal_mm: Some(50.0),
         mod_mm: 160.0,
         max_mag: 1.0,
+        pupil_mag: None,
     },
 ];
 
@@ -870,6 +891,30 @@ fn lookup_macro_lens_spec(
             .is_none_or(|(sf, ef)| (sf - ef).abs() <= 5.0);
         vendor_match && kw_match && fl_match
     })
+}
+
+/// Derives Nikon magnification from the LensData effective max aperture (bellows extension).
+///
+/// `eff_max_f / nom_max_f - 1` is proportional to the extra extension of a unit-focusing macro
+/// lens; multiplying by the lens `pupil_mag` yields `m`. Only trusted when the ratio exceeds
+/// `1.03`, because at far distances the extension is tiny and `FocusDistance` is more accurate.
+pub fn nikon_magnification_from_effective_max_aperture(
+    eff_max_f: f32,
+    nom_max_f: f32,
+    focal_length_mm: Option<f64>,
+    lens_model: Option<&str>,
+) -> Option<f64> {
+    if !eff_max_f.is_finite() || !nom_max_f.is_finite() || eff_max_f <= 0.0 || nom_max_f <= 0.0 {
+        return None;
+    }
+    let spec = lookup_macro_lens_spec(Vendor::Nikon, lens_model, focal_length_mm)?;
+    let p = spec.pupil_mag?;
+    let ratio = f64::from(eff_max_f) / f64::from(nom_max_f);
+    if !ratio.is_finite() || ratio <= 1.03 {
+        return None;
+    }
+    let m = (p * (ratio - 1.0)).min(spec.max_mag * 1.05);
+    (m.is_finite() && m > 0.0).then_some(m)
 }
 
 /// Estimates optical magnification `m` from `FocusDistance` using a linear focus-breathing
@@ -1535,6 +1580,23 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
     let is_infinity = input.is_infinity || sony_is_inf;
     let mut magnification_source = magnification.map(|_| MagnificationSource::SonyFocusPosition2);
 
+    if !is_infinity && magnification.is_none() && input.vendor == Vendor::Nikon {
+        if let (Some(eff), Some(nom)) = (
+            input.nikon_effective_max_aperture,
+            input.nikon_nominal_max_aperture,
+        ) {
+            if let Some(m) = nikon_magnification_from_effective_max_aperture(
+                eff,
+                nom,
+                input.focal_length_mm,
+                input.lens_model,
+            ) {
+                magnification = Some(m);
+                magnification_source = Some(MagnificationSource::NikonEffectiveMaxAperture);
+            }
+        }
+    }
+
     if !is_infinity && magnification.is_none() {
         if let (Some(dist_m), Some(fl_mm)) = (input.focus_distance_m, input.focal_length_mm) {
             if let Some(est_m) = estimate_magnification_from_focus_distance_for_vendor(
@@ -1703,6 +1765,8 @@ pub fn analyze_optics(input: &OpticsInput<'_>) -> Option<OpticsReport> {
         lens_category,
         equiv_35mm_focal_length_mm,
         wide_dof,
+        lens_position_abs: input.nikon_lens_position_abs,
+        focus_distance_range_width: input.nikon_focus_distance_range_width,
     })
 }
 
@@ -1740,6 +1804,10 @@ fn build_exif_optics_input<'a>(
         focal_plane_x_res_ppmm: exif.focal_plane_x_res_ppmm,
         sensor_pixel_pitch_um: exif.sensor_pixel_pitch_um,
         olympus_effective_aperture_ratio: exif.olympus_effective_aperture_ratio,
+        nikon_effective_max_aperture: exif.nikon_effective_max_aperture,
+        nikon_nominal_max_aperture: exif.nikon_nominal_max_aperture,
+        nikon_lens_position_abs: exif.nikon_lens_position_abs,
+        nikon_focus_distance_range_width: exif.nikon_focus_distance_range_width,
         medium,
         wet_lens,
         port,
@@ -1809,6 +1877,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -1836,6 +1908,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -1865,6 +1941,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -1900,6 +1980,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -1930,6 +2014,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -1953,6 +2041,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -1986,6 +2078,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Air,
@@ -2014,6 +2110,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -2047,6 +2147,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -2072,6 +2176,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             lens_model: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             is_infinity: false,
             sensor_pixel_pitch_um: None,
             medium: Medium::Underwater,
@@ -2196,6 +2304,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: Some(4.35),
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
             port: None,
@@ -2240,6 +2352,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: Some(4.35),
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
             port: None,
@@ -2486,6 +2602,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
             port: None,
@@ -2566,6 +2686,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: Medium::Air,
             wet_lens: WetLensDiopter::None,
             port: Some(OpticalPort::Air),
@@ -2609,6 +2733,10 @@ mod tests {
                 focal_plane_x_res_ppmm: None,
                 sensor_pixel_pitch_um: None,
                 olympus_effective_aperture_ratio: None,
+                nikon_effective_max_aperture: None,
+                nikon_nominal_max_aperture: None,
+                nikon_lens_position_abs: None,
+                nikon_focus_distance_range_width: None,
                 medium: Medium::Underwater,
                 wet_lens: WetLensDiopter::None,
                 port: Some(port),
@@ -2701,6 +2829,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
             port: Some(OpticalPort::Dome110mm),
@@ -2731,6 +2863,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
             port: Some(OpticalPort::Dome230mm),
@@ -2793,6 +2929,10 @@ mod tests {
             focal_plane_x_res_ppmm: None,
             sensor_pixel_pitch_um: None,
             olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
             medium: Medium::Underwater,
             wet_lens: WetLensDiopter::None,
             port: Some(OpticalPort::Dome100mm),
@@ -2868,5 +3008,334 @@ mod tests {
         let w = rep.wide_dof.expect("wide_dof");
         assert_eq!(w.port, ResolvedPort::FlatUnderwater);
     }
-}
 
+    fn z8_macro_input<'a>(
+        lens_model: &'a str,
+        focal_length_mm: f64,
+        f_number: f64,
+        focus_distance_m: f32,
+    ) -> OpticsInput<'a> {
+        OpticsInput {
+            vendor: Vendor::Nikon,
+            model: Some("NIKON Z 8"),
+            lens_model: Some(lens_model),
+            f_number: Some(f_number),
+            sony_f_number_2: None,
+            focal_length_mm: Some(focal_length_mm),
+            focal_length_35mm: Some(focal_length_mm as f32),
+            sony_focus_position2: None,
+            focus_distance_m: Some(focus_distance_m),
+            is_infinity: false,
+            image_width_px: 8256,
+            image_height_px: Some(5504),
+            focal_plane_diagonal_mm: None,
+            focal_plane_x_res_ppmm: None,
+            sensor_pixel_pitch_um: None,
+            olympus_effective_aperture_ratio: None,
+            nikon_effective_max_aperture: None,
+            nikon_nominal_max_aperture: None,
+            nikon_lens_position_abs: None,
+            nikon_focus_distance_range_width: None,
+            medium: Medium::Air,
+            wet_lens: WetLensDiopter::None,
+            port: None,
+        }
+    }
+
+    #[test]
+    fn nikon_effective_max_aperture_z_mc50_beats_distance_estimate() {
+        let lens = "NIKKOR Z MC 50mm f/2.8";
+        let legacy = analyze_optics(&z8_macro_input(lens, 50.0, 14.0, 0.1944)).expect("legacy");
+        assert_eq!(
+            legacy.magnification_source,
+            Some(MagnificationSource::EstimatedFromFocusDistance)
+        );
+        let legacy_m = legacy.magnification.expect("legacy m");
+        assert!((0.5..0.6).contains(&legacy_m), "legacy_m={legacy_m}");
+
+        let rep = analyze_optics(&OpticsInput {
+            nikon_effective_max_aperture: Some(4.6886),
+            nikon_nominal_max_aperture: Some(2.8),
+            nikon_lens_position_abs: Some(5235),
+            nikon_focus_distance_range_width: Some(2),
+            ..z8_macro_input(lens, 50.0, 14.0, 0.1944)
+        })
+        .expect("z8 mc50");
+        assert_eq!(
+            rep.magnification_source,
+            Some(MagnificationSource::NikonEffectiveMaxAperture)
+        );
+        let m = rep.magnification.expect("m");
+        assert!((m - 0.6745).abs() < 0.001, "m={m}");
+        assert_eq!(rep.effective_magnification, rep.magnification);
+        assert!(m > legacy_m);
+        assert_eq!(rep.lens_category, LensCategory::Macro);
+        assert_eq!(rep.effective_source, EffectiveApertureSource::NikonExif);
+        assert_eq!(rep.effective_f_number, 14.0);
+        assert_eq!(rep.lens_position_abs, Some(5235));
+        assert_eq!(rep.focus_distance_range_width, Some(2));
+        assert_eq!(rep.focus_distance_m, Some(0.1944));
+
+        // Larger magnification => tighter diffraction-balanced DoF.
+        let dof_new = rep.shot_balanced_dof_mm.expect("new dof");
+        let dof_old = legacy.shot_balanced_dof_mm.expect("old dof");
+        assert!(dof_new < dof_old, "new={dof_new} old={dof_old}");
+        let expected = balanced_dof_mm(14.0, m, Medium::Air);
+        assert!((dof_new - expected).abs() < 1e-9);
+        assert!(rep.standard_dof.is_none());
+    }
+
+    #[test]
+    fn nikon_effective_max_aperture_z_mc105_reaches_one_to_one() {
+        let rep = analyze_optics(&OpticsInput {
+            nikon_effective_max_aperture: Some(4.49),
+            nikon_nominal_max_aperture: Some(2.828),
+            ..z8_macro_input("NIKKOR Z MC 105mm f/2.8 VR S", 105.0, 16.0, 0.29)
+        })
+        .expect("z8 mc105");
+        assert_eq!(
+            rep.magnification_source,
+            Some(MagnificationSource::NikonEffectiveMaxAperture)
+        );
+        let m = rep.magnification.expect("m");
+        assert!((m - 1.0).abs() < 0.01, "m={m}");
+    }
+
+    #[test]
+    fn nikon_effective_max_aperture_far_distance_falls_back_to_distance_estimate() {
+        // ratio = 2.85 / 2.8 ≈ 1.018 <= 1.03 => bellows extension untrusted
+        let rep = analyze_optics(&OpticsInput {
+            nikon_effective_max_aperture: Some(2.85),
+            nikon_nominal_max_aperture: Some(2.8),
+            ..z8_macro_input("NIKKOR Z MC 50mm f/2.8", 50.0, 8.0, 0.3)
+        })
+        .expect("far");
+        assert_eq!(
+            rep.magnification_source,
+            Some(MagnificationSource::EstimatedFromFocusDistance)
+        );
+        assert!(rep.magnification.is_some());
+    }
+
+    #[test]
+    fn nikon_effective_max_aperture_ignored_at_infinity() {
+        let rep = analyze_optics(&OpticsInput {
+            nikon_effective_max_aperture: Some(4.6886),
+            nikon_nominal_max_aperture: Some(2.8),
+            is_infinity: true,
+            focus_distance_m: None,
+            ..z8_macro_input("NIKKOR Z MC 50mm f/2.8", 50.0, 8.0, 1.0)
+        })
+        .expect("infinity");
+        assert!(rep.is_infinity);
+        assert_eq!(rep.magnification, None);
+        assert_eq!(rep.magnification_source, None);
+        assert_eq!(rep.effective_magnification, None);
+        assert_eq!(rep.shot_balanced_dof_mm, None);
+    }
+
+    #[test]
+    fn nikon_effective_max_aperture_requires_nikon_vendor_and_both_apertures() {
+        let lens = "NIKKOR Z MC 50mm f/2.8";
+        let only_eff = analyze_optics(&OpticsInput {
+            nikon_effective_max_aperture: Some(4.6886),
+            ..z8_macro_input(lens, 50.0, 14.0, 0.1944)
+        })
+        .expect("only eff");
+        assert_eq!(
+            only_eff.magnification_source,
+            Some(MagnificationSource::EstimatedFromFocusDistance)
+        );
+        let only_nom = analyze_optics(&OpticsInput {
+            nikon_nominal_max_aperture: Some(2.8),
+            ..z8_macro_input(lens, 50.0, 14.0, 0.1944)
+        })
+        .expect("only nom");
+        assert_eq!(
+            only_nom.magnification_source,
+            Some(MagnificationSource::EstimatedFromFocusDistance)
+        );
+        let canon = analyze_optics(&OpticsInput {
+            vendor: Vendor::Canon,
+            nikon_effective_max_aperture: Some(4.6886),
+            nikon_nominal_max_aperture: Some(2.8),
+            ..z8_macro_input(lens, 50.0, 14.0, 0.1944)
+        })
+        .expect("canon");
+        assert_ne!(
+            canon.magnification_source,
+            Some(MagnificationSource::NikonEffectiveMaxAperture)
+        );
+    }
+
+    #[test]
+    fn nikon_magnification_helper_validates_inputs_and_clamps() {
+        let mc50 = Some("NIKKOR Z MC 50mm f/2.8");
+        let m = nikon_magnification_from_effective_max_aperture(4.6886, 2.8, Some(50.0), mc50)
+            .expect("mc50");
+        assert!((m - 0.6745).abs() < 0.001, "m={m}");
+
+        // Invalid apertures
+        for (eff, nom) in [
+            (f32::NAN, 2.8),
+            (4.0, f32::NAN),
+            (f32::INFINITY, 2.8),
+            (4.0, f32::INFINITY),
+            (0.0, 2.8),
+            (4.0, 0.0),
+            (-1.0, 2.8),
+            (4.0, -2.8),
+        ] {
+            assert_eq!(
+                nikon_magnification_from_effective_max_aperture(eff, nom, Some(50.0), mc50),
+                None,
+                "eff={eff} nom={nom}"
+            );
+        }
+
+        // Threshold: ratio must exceed 1.03
+        assert_eq!(
+            nikon_magnification_from_effective_max_aperture(2.8, 2.8, Some(50.0), mc50),
+            None
+        );
+        assert_eq!(
+            nikon_magnification_from_effective_max_aperture(2.85, 2.8, Some(50.0), mc50),
+            None
+        );
+        assert!(nikon_magnification_from_effective_max_aperture(2.95, 2.8, Some(50.0), mc50)
+            .is_some());
+        // Eff smaller than nominal never yields magnification
+        assert_eq!(
+            nikon_magnification_from_effective_max_aperture(2.0, 2.8, Some(50.0), mc50),
+            None
+        );
+
+        // Clamp to max_mag * 1.05
+        let clamped =
+            nikon_magnification_from_effective_max_aperture(20.0, 2.8, Some(50.0), mc50)
+                .expect("clamped");
+        assert!((clamped - 1.05).abs() < 1e-9, "clamped={clamped}");
+
+        // Unknown lens, missing lens model, wrong focal length, non-Nikon lens
+        assert_eq!(
+            nikon_magnification_from_effective_max_aperture(4.6886, 2.8, Some(50.0), None),
+            None
+        );
+        assert_eq!(
+            nikon_magnification_from_effective_max_aperture(
+                4.6886,
+                2.8,
+                Some(50.0),
+                Some("NIKKOR Z 24-50mm f/4-6.3")
+            ),
+            None
+        );
+        assert_eq!(
+            nikon_magnification_from_effective_max_aperture(4.6886, 2.8, Some(105.0), mc50),
+            None
+        );
+        // Sony macro has no pupil_mag
+        assert_eq!(
+            nikon_magnification_from_effective_max_aperture(
+                4.6886,
+                2.8,
+                Some(90.0),
+                Some("FE 90mm F2.8 Macro G OSS")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn nikon_magnification_helper_uses_per_lens_pupil_magnification() {
+        // Z MC 105: p = 1.70
+        let m105 = nikon_magnification_from_effective_max_aperture(
+            4.49,
+            2.828,
+            Some(105.0),
+            Some("NIKKOR Z MC 105mm f/2.8 VR S"),
+        )
+        .expect("z mc105");
+        assert!((m105 - 1.70 * (4.49 / 2.828 - 1.0)).abs() < 1e-4);
+
+        // AF-S VR Micro-Nikkor 105mm f/2.8G and AF-S Micro-Nikkor 60mm f/2.8G: p = 1.43
+        let m_f105 = nikon_magnification_from_effective_max_aperture(
+            4.0,
+            2.8,
+            Some(105.0),
+            Some("AF-S VR Micro-Nikkor 105mm f/2.8G IF-ED"),
+        )
+        .expect("f105");
+        assert!((m_f105 - 1.43 * (4.0 / 2.8 - 1.0)).abs() < 1e-4, "m={m_f105}");
+        let m_f60 = nikon_magnification_from_effective_max_aperture(
+            4.0,
+            2.8,
+            Some(60.0),
+            Some("AF-S Micro Nikkor 60mm f/2.8G ED"),
+        )
+        .expect("f60");
+        assert!((m_f60 - 1.43 * (4.0 / 2.8 - 1.0)).abs() < 1e-4, "m={m_f60}");
+    }
+
+    #[test]
+    fn nikon_macro_specs_pupil_magnification_table() {
+        let pupil = |name: &str, fl: f64| {
+            lookup_macro_lens_spec(Vendor::Nikon, Some(name), Some(fl)).map(|s| s.pupil_mag)
+        };
+        assert_eq!(pupil("NIKKOR Z MC 50mm f/2.8", 50.0), Some(Some(1.0)));
+        assert_eq!(pupil("NIKKOR Z MC 105mm f/2.8 VR S", 105.0), Some(Some(1.70)));
+        assert_eq!(
+            pupil("AF-S VR Micro-Nikkor 105mm f/2.8G IF-ED", 105.0),
+            Some(Some(1.43))
+        );
+        assert_eq!(
+            pupil("AF-S Micro Nikkor 60mm f/2.8G ED", 60.0),
+            Some(Some(1.43))
+        );
+        for spec in MACRO_LENS_SPECS
+            .iter()
+            .filter(|s| s.vendor != Some(Vendor::Nikon))
+        {
+            assert_eq!(spec.pupil_mag, None);
+        }
+    }
+
+    #[test]
+    fn exif_wrapper_wires_nikon_z8_fields_into_optics_report() {
+        let exif = NikonExifSummary {
+            vendor: Vendor::Nikon,
+            camera_model: Some("NIKON Z 8".to_owned()),
+            lens_model: Some("NIKKOR Z MC 50mm f/2.8".to_owned()),
+            f_number: Some(14.0),
+            focal_length_mm: Some(50.0),
+            focal_length_35mm: Some(50.0),
+            focus_distance_m: Some(0.1944),
+            nikon_effective_max_aperture: Some(4.6886),
+            nikon_nominal_max_aperture: Some(2.8),
+            nikon_lens_position_abs: Some(5235),
+            nikon_focus_distance_range_width: Some(2),
+            image_dims_exif: Some((8256, 5504)),
+            ..Default::default()
+        };
+        for rep in [
+            analyze_optics_from_exif(&exif, 8256, Medium::Air).expect("plain"),
+            analyze_optics_from_exif_with_wet_lens(&exif, 8256, Medium::Air, WetLensDiopter::None)
+                .expect("wet"),
+            analyze_optics_from_exif_with_port(
+                &exif,
+                8256,
+                WetLensDiopter::None,
+                OpticalPort::Air,
+            )
+            .expect("port"),
+        ] {
+            assert_eq!(
+                rep.magnification_source,
+                Some(MagnificationSource::NikonEffectiveMaxAperture)
+            );
+            assert!((rep.magnification.expect("m") - 0.6745).abs() < 0.001);
+            assert_eq!(rep.lens_position_abs, Some(5235));
+            assert_eq!(rep.focus_distance_range_width, Some(2));
+        }
+    }
+}
