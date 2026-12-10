@@ -2482,11 +2482,13 @@ mod tests {
                     let dist = report.focus_distance_m.unwrap();
                     assert!((dist - 0.1944).abs() < 0.005, "Z8 dist={dist}");
                     let m = report.magnification.expect("Z8 mag");
-                    assert!((0.45..=0.65).contains(&m), "Z8 m={m}");
+                    assert!((0.65..=0.70).contains(&m), "Z8 m={m}");
                     assert_eq!(
                         report.magnification_source,
-                        Some(MagnificationSource::EstimatedFromFocusDistance)
+                        Some(MagnificationSource::NikonEffectiveMaxAperture)
                     );
+                    assert_eq!(report.lens_position_abs, Some(5235));
+                    assert_eq!(report.focus_distance_range_width, Some(2));
                 }
                 "_UMA1196.NEF" => {
                     assert_eq!(exif.vendor, Vendor::Nikon);
