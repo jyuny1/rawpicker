@@ -22,6 +22,13 @@ This repository and its binary distributions include or statically link third-pa
 
 ---
 
+### Nikon High Efficiency (`HE` / `HE*`) Decoder (`src/decode/nikon_he/`)
+- **Copyright**: Copyright (C) 2026 Dmitri Sotnikov (LibRaw PR #826, `yogthos/LibRaw`, commit `499bfd4c`), with PIH tone-curve LUT reconstruction adapted from `z8-qemu` (`nikon-he-runtime.cpp`).
+- **License**: Dual-licensed under GNU Lesser General Public License v2.1 (`LGPL-2.1`) or Common Development and Distribution License 1.0 (`CDDL-1.0`); `z8-qemu` runtime bridge under `GPL-2.0-or-later`.
+- **Note**: Ported to pure safe Rust in `src/decode/nikon_he/` and compatible with distribution under `GPL-3.0-or-later` as part of `rawpicker`.
+
+---
+
 ## Key Rust Crate Dependencies
 
 ### `rawler` (0.8.0)

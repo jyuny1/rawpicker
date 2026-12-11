@@ -24,7 +24,9 @@ use rawler::rawsource::RawSource;
 
 use crate::black_level_fix::{self, BlackLevelFixResult};
 use crate::decode::detect_bayer_layout;
+use crate::decode::nikon_he::{self, NikonHeError};
 use crate::meta::quirks;
+use crate::meta::tiff::TiffReader;
 use crate::nef_writer::{self, NefFastMode, NIKON_TREE};
 
 /// Number of top bits indexed by the fused Huffman + extra-bits lookup table.
@@ -927,6 +929,267 @@ fn is_possibly_uncompressed_or_snef(
 /// Returns:
 /// - `Ok(Some(FastNefOutput))` when the file qualified and decoded cleanly.
 /// - `Ok(None)` when the file is not an eligible Nikon Compressed NEF (zero `dummy` overhead on
+struct NikonHeMeta {
+    make: String,
+    model: String,
+    width: usize,
+    height: usize,
+    bps: usize,
+    strip_offset: usize,
+    strip_bytes: usize,
+    wb_coeffs: [f32; 4],
+    blacklevel: Option<[u16; 4]>,
+    crop_area: Option<(usize, usize, usize, usize)>,
+    orientation: u16,
+}
+
+/// Parses TIFF/SubIFD/MakerNote metadata for Nikon High Efficiency (13) / High Efficiency* (14) NEFs.
+/// Returns `None` if the file is not a Nikon HE / HE* NEF.
+fn parse_nikon_he_meta(buf: &[u8]) -> Option<NikonHeMeta> {
+    let reader = TiffReader::parse(buf).ok()?;
+    let (ifd0, _) = reader.read_ifd(reader.ifd0_offset).ok()?;
+
+    let mut make: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut exif_ifd_off: Option<u32> = None;
+    let mut sub_ifd_offs: Vec<u32> = Vec::new();
+    let mut orientation: u16 = 1;
+
+    for e in &ifd0 {
+        match e.tag {
+            0x010F => make = reader.entry_ascii(e),
+            0x0110 => model = reader.entry_ascii(e),
+            0x0112 => orientation = reader.entry_u16(e).unwrap_or(1),
+            0x014A => {
+                if let Some(list) = reader.entry_u32_list(e, 16) {
+                    sub_ifd_offs = list;
+                }
+            }
+            0x8769 => exif_ifd_off = reader.entry_u32(e),
+            _ => {}
+        }
+    }
+
+    let make = make?.trim().to_owned();
+    let model = model?.trim().to_owned();
+    if !make.to_ascii_uppercase().contains("NIKON") {
+        return None;
+    }
+
+    let (exif_entries, _) = reader.read_ifd(exif_ifd_off?).ok()?;
+    let mn_entry = exif_entries.iter().find(|e| e.tag == 0x927C)?;
+    let mn_bytes = reader.entry_bytes(mn_entry)?;
+    if mn_bytes.len() < 18 || &mn_bytes[0..6] != b"Nikon\0" {
+        return None;
+    }
+    let mn_reader = TiffReader::parse(&mn_bytes[10..]).ok()?;
+    let (mn_entries, _) = mn_reader.read_ifd(mn_reader.ifd0_offset).ok()?;
+
+    let mut nef_compression: Option<u16> = None;
+    let mut wb_coeffs = [1.0f32, 1.0, 1.0, f32::NAN];
+    let mut blacklevel: Option<[u16; 4]> = None;
+    let mut crop_area: Option<(usize, usize, usize, usize)> = None;
+
+    for e in &mn_entries {
+        match e.tag {
+            0x0051 => {
+                if let Some(b) = mn_reader.entry_bytes(e) {
+                    if let Some(s) = b.get(10..12) {
+                        nef_compression = Some(u16::from_le_bytes([s[0], s[1]]));
+                    }
+                }
+            }
+            0x0093 if nef_compression.is_none() => {
+                nef_compression = mn_reader.entry_u16(e);
+            }
+            0x000C => {
+                if let Some(rats) = mn_reader.entry_rational_list(e, 4) {
+                    if rats.len() >= 2 && rats[0].1 > 0 && rats[1].1 > 0 {
+                        let r = rats[0].0 as f32 / rats[0].1 as f32;
+                        let b = rats[1].0 as f32 / rats[1].1 as f32;
+                        wb_coeffs = [r, 1.0, b, f32::NAN];
+                    }
+                }
+            }
+            0x003D => {
+                if let Some(vals) = mn_reader.entry_u16_list(e, 4) {
+                    if vals.len() == 4 {
+                        blacklevel = Some([vals[0], vals[1], vals[2], vals[3]]);
+                    }
+                }
+            }
+            0x0045 => {
+                if let Some(vals) = mn_reader.entry_u16_list(e, 4) {
+                    if vals.len() == 4 && vals[2] > 0 && vals[3] > 0 {
+                        crop_area = Some((
+                            usize::from(vals[0]),
+                            usize::from(vals[1]),
+                            usize::from(vals[2]),
+                            usize::from(vals[3]),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !matches!(nef_compression, Some(13 | 14)) {
+        return None;
+    }
+
+    // Locate the full-resolution compressed RAW SubIFD (Compression == 34713, non-zero strip).
+    for sub_off in sub_ifd_offs {
+        let Ok((entries, _)) = reader.read_ifd(sub_off) else {
+            continue;
+        };
+        let mut width = 0usize;
+        let mut height = 0usize;
+        let mut bps = 0usize;
+        let mut compression = 0u16;
+        let mut strip_offset = 0usize;
+        let mut strip_bytes = 0usize;
+        let mut has_cfa = false;
+        let mut subfile_type: Option<u32> = None;
+
+        for e in &entries {
+            match e.tag {
+                0x00FE => subfile_type = reader.entry_u32(e),
+                0x0100 => width = reader.entry_u32(e).unwrap_or(0) as usize,
+                0x0101 => height = reader.entry_u32(e).unwrap_or(0) as usize,
+                0x0102 => bps = reader.entry_u16(e).unwrap_or(0) as usize,
+                0x0103 => compression = reader.entry_u16(e).unwrap_or(0),
+                0x0111 => strip_offset = reader.entry_u32(e).unwrap_or(0) as usize,
+                0x0117 => strip_bytes = reader.entry_u32(e).unwrap_or(0) as usize,
+                0x828E => has_cfa = true,
+                _ => {}
+            }
+        }
+
+        if compression == 34_713
+            && (has_cfa || subfile_type == Some(0))
+            && width >= 64
+            && height >= 8
+            && bps == 14
+            && strip_offset > 0
+            && strip_bytes >= 256
+        {
+            return Some(NikonHeMeta {
+                make,
+                model,
+                width,
+                height,
+                bps,
+                strip_offset,
+                strip_bytes,
+                wb_coeffs,
+                blacklevel,
+                crop_area,
+                orientation,
+            });
+        }
+    }
+
+    None
+}
+
+fn try_decode_nikon_he(
+    rawfile: &RawSource,
+    detect_bl_fix: bool,
+    cancel: Option<DecodeCancel<'_>>,
+) -> Result<Option<FastNefOutput>, FastNefError> {
+    let Some(meta) = parse_nikon_he_meta(rawfile.buf()) else {
+        return Ok(None);
+    };
+
+    if cancel.is_some_and(DecodeCancel::is_cancelled) {
+        return Err(FastNefError::Cancelled);
+    }
+
+    let strip_end = meta
+        .strip_offset
+        .checked_add(meta.strip_bytes)
+        .ok_or_else(|| FastNefError::Fallback("Nikon HE strip offset overflow".into()))?;
+    let strip = rawfile
+        .buf()
+        .get(meta.strip_offset..strip_end)
+        .ok_or_else(|| FastNefError::Fallback("Nikon HE strip out of bounds".into()))?;
+
+    let pixels =
+        nikon_he::decode_nikon_he_strip(strip, meta.width, meta.height, cancel).map_err(
+            |e| match e {
+                NikonHeError::Cancelled => FastNefError::Cancelled,
+                NikonHeError::Invalid(msg) => FastNefError::Fallback(msg),
+            },
+        )?;
+
+    static RAW_LOADER: OnceLock<rawler::RawLoader> = OnceLock::new();
+    let loader = RAW_LOADER.get_or_init(rawler::RawLoader::new);
+    let cameras = loader.get_cameras();
+    let mode_key = format!("{}bit", meta.bps);
+    let camera = cameras
+        .get(&(meta.make.clone(), meta.model.clone(), mode_key))
+        .or_else(|| cameras.get(&(meta.make.clone(), meta.model.clone(), String::new())))
+        .cloned()
+        .ok_or_else(|| {
+            FastNefError::Fallback(format!(
+                "Nikon HE camera not in rawler DB: {} {}",
+                meta.make, meta.model
+            ))
+        })?;
+
+    let blacklevel = meta.blacklevel.map(|bl| {
+        rawler::rawimage::BlackLevel::new(&bl, camera.cfa.width, camera.cfa.height, 1)
+    });
+    let photometric = rawler::rawimage::RawPhotometricInterpretation::Cfa(
+        rawler::rawimage::CFAConfig::new_from_camera(&camera),
+    );
+    let dummy_pix = rawler::pixarray::PixU16::new_uninit(meta.width, meta.height);
+    let mut raw_image = rawler::RawImage::new(
+        camera,
+        dummy_pix,
+        1,
+        meta.wb_coeffs,
+        photometric,
+        blacklevel,
+        None,
+        true,
+    );
+    raw_image.orientation = rawler::Orientation::from_u16(meta.orientation);
+    if let Some((x, y, w, h)) = meta.crop_area {
+        raw_image.crop_area = Some(rawler::imgop::Rect::new(
+            rawler::imgop::Point::new(x, y),
+            rawler::imgop::Dim2::new(w, h),
+        ));
+    }
+
+    crate::decode::recompute_black_level_from_areas(&mut raw_image, &pixels);
+
+    let bl_fix = if detect_bl_fix
+        && quirks::quirks_for(&raw_image.camera.clean_make, &raw_image.camera.clean_model)
+            .black_level_notch_fix
+    {
+        let layout = detect_bayer_layout(&raw_image.camera.cfa).map_err(FastNefError::Fallback)?;
+        let black_opt = (!raw_image.blacklevel.levels.is_empty())
+            .then(|| raw_image.blacklevel.as_bayer_array());
+        let bl = black_level_fix::green_black_level_or_default(black_opt, layout.g1, layout.g2);
+        Some(black_level_fix::detect_black_level_4bin(
+            &pixels,
+            meta.width,
+            meta.height,
+            bl,
+        ))
+    } else {
+        None
+    };
+
+    Ok(Some(FastNefOutput {
+        raw_image,
+        pixels,
+        bl_fix,
+    }))
+}
+
 ///   non-Nikon, HE/HE*, encrypted, uncompressed, or non-contiguous multi-strip files); caller
 ///   should use `rawler`.
 /// - `Err(FastNefError::Fallback(_))` on unexpected error; caller should fall back to `rawler`.
@@ -944,7 +1207,7 @@ pub fn try_decode_nikon_lossless(
     // Fast read-only TIFF / SubIFD / MakerNote gate (~10 µs). Non-Nikon and ineligible files
     // bail out here without invoking `decoder.raw_image(..., true)` at all.
     let Some(info) = nef_writer::parse_nef_fast_decode_info(rawfile.buf()) else {
-        return Ok(None);
+        return try_decode_nikon_he(rawfile, detect_bl_fix, cancel);
     };
 
     if is_possibly_uncompressed_or_snef(

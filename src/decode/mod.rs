@@ -14,6 +14,7 @@ pub mod fast_cr2;
 pub mod fast_cr3;
 pub mod fast_ljpeg;
 pub mod fast_nef;
+pub mod nikon_he;
 pub mod fast_orf;
 
 pub use fast_nef::DecodeCancel;
