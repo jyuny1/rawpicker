@@ -1,4 +1,4 @@
-//! Pure-Rust Nikon Lossless NEF reader/re-encoder for the Nikon Z8 / Z9
+//! Pure-Rust Nikon NEF reader/re-encoder for the Nikon Z8 / Z9
 //! black-level `-1` LSB notch fix.
 //!
 //! Ported from `pimlu/nef-compactor` (MIT license):
@@ -6,10 +6,18 @@
 //!   `BitWriter`, `decode`, `encode`)
 //! - NEF TIFF / SubIFD / MakerNote (`NefMeta1` / `NefMeta2`) parser
 //!
-//! Only uncompressed-layout single-strip Nikon Lossless Compressed (`34713`)
-//! frames whose raw strip resides at EOF (`split_row == 0`, Huffman tables `2`
-//! or `5`, non-JPEG-XS/HE) are supported, and every re-encoded strip is
-//! bit-exact verified in memory before writing.
+//! Supported single-strip EOF raw layouts:
+//! - Nikon Lossless Compressed (`34713`, `split_row == 0`, Huffman tables `2`
+//!   or `5`, non-JPEG-XS/HE) — re-encoded as Nikon Lossless Compressed.
+//! - Nikon High Efficiency / High Efficiency* (`34713`, JPEG-XS/TicoRAW,
+//!   14-bit, `NEFCompression` `13`/`14`) — decoded via `crate::decode::nikon_he`
+//!   and exported as uncompressed 14-bit NEF (`Compression = 1`,
+//!   `NEFCompression = 2`, 16-bit unpacked words).
+//! - Uncompressed 14-bit unpacked NEF (`Compression = 1`, `bps == 14`,
+//!   `StripByteCounts == width * height * 2`, non-packed) — re-exported as
+//!   uncompressed 14-bit NEF.
+//!
+//! Every re-encoded strip is bit-exact verified in memory before writing.
 
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
@@ -481,14 +489,22 @@ const TAG_SUB_IFDS: u16 = 0x014A;
 const TAG_EXIF_IFD: u16 = 0x8769;
 const TAG_MAKERNOTE: u16 = 0x927C;
 
+const COMPRESSION_UNCOMPRESSED: u32 = 1;
 const COMPRESSION_NIKON_LOSSLESS: u32 = 34713;
 const JPEG_XS_SOC_CAP: [u8; 4] = [0xFF, 0x10, 0xFF, 0x50];
 
 const MAKERNOTE_HEADER: &[u8; 6] = b"Nikon\0";
 const MAKERNOTE_HEADER_SIZE: usize = 10;
 
+const TAG_MAKERNOTE_0X51: u16 = 0x0051;
+const TAG_NEF_COMPRESSION: u16 = 0x0093;
 const TAG_NEFMETA2: u16 = 0x0096;
 const TAG_NEFMETA1: u16 = 0x008C;
+
+const NEF_COMPRESSION_UNCOMPRESSED: u16 = 2;
+const NEF_COMPRESSION_PACKED_14BIT: u16 = 10;
+const NEF_COMPRESSION_HE: u16 = 13;
+const NEF_COMPRESSION_HE_STAR: u16 = 14;
 
 const NEFMETA_VER_LOSSLESS: u8 = 0x46;
 const NEFMETA_VER_LOSSY_CURVE: u8 = 0x44;
@@ -688,6 +704,27 @@ impl TiffView {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompressionPatch {
+    pos: usize,
+    field_type: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NefRawFormat {
+    NikonLossless {
+        huff_select: usize,
+        initial_predictors: [[i32; 2]; 2],
+        split_row: usize,
+    },
+    NikonHe {
+        compression_patch: CompressionPatch,
+        mn_0x51_comp_pos: Option<usize>,
+        mn_0x93_comp: Option<(usize, bool)>,
+    },
+    Uncompressed14,
+}
+
 #[derive(Debug, Clone)]
 struct ParsedNefInfo {
     raw_strip_offset: usize,
@@ -697,11 +734,7 @@ struct ParsedNefInfo {
     width: usize,
     height: usize,
     bps: u32,
-    compression: u32,
-    is_jpeg_xs: bool,
-    huff_select: usize,
-    initial_predictors: [[i32; 2]; 2],
-    split_row: usize,
+    format: NefRawFormat,
 }
 
 struct RawCandidate {
@@ -710,6 +743,7 @@ struct RawCandidate {
     height: usize,
     bps: u32,
     compression: u32,
+    compression_patch: Option<CompressionPatch>,
     raw_strip_offset: usize,
     raw_strip_length: usize,
     strip_byte_counts_pos: Option<usize>,
@@ -825,12 +859,22 @@ fn parse_nef_lossless_info(orig_nef_bytes: &[u8]) -> Result<ParsedNefInfo, Strin
             continue;
         };
 
-        let compression = main
-            .find_entry(&entries, TAG_COMPRESSION)
+        let compression_entry = main.find_entry(&entries, TAG_COMPRESSION);
+        let compression = compression_entry
             .and_then(|e| main.entry_scalar(e))
             .unwrap_or(1);
+        let compression_patch = compression_entry.and_then(|e| {
+            if e.count == 1 && (e.field_type == TYPE_SHORT || e.field_type == TYPE_LONG) {
+                Some(CompressionPatch {
+                    pos: e.value_offset,
+                    field_type: e.field_type,
+                })
+            } else {
+                None
+            }
+        });
 
-        if compression != COMPRESSION_NIKON_LOSSLESS && compression != 1 {
+        if compression != COMPRESSION_NIKON_LOSSLESS && compression != COMPRESSION_UNCOMPRESSED {
             continue;
         }
 
@@ -898,6 +942,7 @@ fn parse_nef_lossless_info(orig_nef_bytes: &[u8]) -> Result<ParsedNefInfo, Strin
             height,
             bps,
             compression,
+            compression_patch,
             raw_strip_offset: strip_offset,
             raw_strip_length: strip_length,
             strip_byte_counts_pos,
@@ -917,40 +962,142 @@ fn parse_nef_lossless_info(orig_nef_bytes: &[u8]) -> Result<ParsedNefInfo, Strin
         );
     };
 
-    // Parse MakerNote -> NefMeta2 / NefMeta1
-    let exif_entry = main
+    // Parse MakerNote (required for Nikon Lossless / HE; optional for Uncompressed 14-bit).
+    let makernote = main
         .find_entry(&ifd0, TAG_EXIF_IFD)
-        .ok_or_else(|| "NEF: no ExifIFD".to_string())?;
-    let exif_offset = main
-        .entry_scalar(exif_entry)
-        .ok_or_else(|| "NEF: ExifIFD pointer not scalar".to_string())?;
-    let exif_ifd = main.read_ifd(orig_nef_bytes, exif_offset)?;
+        .and_then(|e| main.entry_scalar(e))
+        .and_then(|off| main.read_ifd(orig_nef_bytes, off).ok())
+        .and_then(|exif_ifd| {
+            main.find_entry(&exif_ifd, TAG_MAKERNOTE)
+                .and_then(|mn| open_nikon_makernote(&main, orig_nef_bytes, mn).ok())
+        });
 
-    let makernote_entry = main
-        .find_entry(&exif_ifd, TAG_MAKERNOTE)
-        .ok_or_else(|| "NEF: no MakerNote".to_string())?;
-    let (embedded, nikon_ifd) = open_nikon_makernote(&main, orig_nef_bytes, makernote_entry)?;
-
-    let meta_entry = embedded
-        .find_entry(&nikon_ifd, TAG_NEFMETA2)
-        .or_else(|| embedded.find_entry(&nikon_ifd, TAG_NEFMETA1))
-        .ok_or_else(|| "NEF: no NefMeta tag".to_string())?;
-
-    let meta_byte_size = meta_entry.byte_size()?;
-    if meta_byte_size <= 4 {
-        return Err("NEF: NefMeta too small".into());
+    let mut mn_0x51_comp: Option<(usize, u16)> = None;
+    let mut mn_0x93_comp: Option<(usize, u16, bool)> = None;
+    if let Some((ref embedded, ref nikon_ifd)) = makernote {
+        if let Some(e51) = embedded.find_entry(nikon_ifd, TAG_MAKERNOTE_0X51) {
+            if let Ok(sz) = e51.byte_size() {
+                if sz >= 12 {
+                    if let Ok(abs_off) =
+                        embedded.abs_from_ifd_offset(embedded.decode_u32(e51.value_bytes))
+                    {
+                        if let Some(comp_pos) = abs_off.checked_add(10) {
+                            if let Some(comp_end) = comp_pos.checked_add(2) {
+                                if let Some(b) = orig_nef_bytes.get(comp_pos..comp_end) {
+                                    mn_0x51_comp =
+                                        Some((comp_pos, u16::from_le_bytes([b[0], b[1]])));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e93) = embedded.find_entry(nikon_ifd, TAG_NEF_COMPRESSION) {
+            if e93.count == 1 && e93.field_type == TYPE_SHORT {
+                let val = embedded.decode_u16([e93.value_bytes[0], e93.value_bytes[1]]);
+                mn_0x93_comp = Some((e93.value_offset, val, embedded.little_endian));
+            }
+        }
     }
-    let meta_offset =
-        embedded.abs_from_ifd_offset(embedded.decode_u32(meta_entry.value_bytes))?;
-    let meta_end = meta_offset
-        .checked_add(meta_byte_size)
-        .ok_or_else(|| "NEF: NefMeta end overflow".to_string())?;
-    let meta_bytes = orig_nef_bytes
-        .get(meta_offset..meta_end)
-        .ok_or_else(|| "NEF: NefMeta data truncated".to_string())?;
 
-    let (huff_select, initial_predictors, split_row) =
-        parse_nikon_meta(meta_bytes, &embedded, raw.bps)?;
+    let nef_compression = mn_0x51_comp
+        .map(|(_, v)| v)
+        .or_else(|| mn_0x93_comp.map(|(_, v, _)| v));
+
+    let format = if raw.compression == COMPRESSION_UNCOMPRESSED {
+        if raw.bps != 14 {
+            return Err(format!(
+                "Unsupported NEF compression 1 BitsPerSample {} (expected 14)",
+                raw.bps
+            ));
+        }
+        if nef_compression == Some(NEF_COMPRESSION_PACKED_14BIT) {
+            return Err(
+                "Unsupported NEF compression 1 format: 14-bit packed uncompressed NEF is not supported"
+                    .into(),
+            );
+        }
+        let expected_bytes = raw
+            .width
+            .checked_mul(raw.height)
+            .and_then(|px| px.checked_mul(2))
+            .ok_or_else(|| "NEF: uncompressed strip size overflow".to_string())?;
+        if raw.raw_strip_length != expected_bytes {
+            return Err(format!(
+                "Unsupported NEF compression 1 strip length {} (expected {} for {}x{} 14-bit unpacked)",
+                raw.raw_strip_length, expected_bytes, raw.width, raw.height
+            ));
+        }
+        NefRawFormat::Uncompressed14
+    } else if raw.compression != COMPRESSION_NIKON_LOSSLESS {
+        return Err(format!(
+            "Unsupported NEF compression {} (expected Nikon Lossless 34713 or Uncompressed 1)",
+            raw.compression
+        ));
+    } else if raw.is_jpeg_xs
+        || matches!(
+            nef_compression,
+            Some(NEF_COMPRESSION_HE | NEF_COMPRESSION_HE_STAR)
+        )
+    {
+        if !raw.is_jpeg_xs {
+            return Err(
+                "Unsupported NEF format: Nikon HE/HE* metadata without JPEG-XS bitstream".into(),
+            );
+        }
+        if raw.bps != 14 {
+            return Err(format!(
+                "Unsupported Nikon HE/HE* BitsPerSample {} (expected 14)",
+                raw.bps
+            ));
+        }
+        let compression_patch = raw.compression_patch.ok_or_else(|| {
+            "Unsafe NEF layout: SubIFD Compression tag cannot be patched in place".to_string()
+        })?;
+        let mn_0x51_comp_pos = mn_0x51_comp.map(|(pos, _)| pos);
+        let mn_0x93_patch = mn_0x93_comp.map(|(pos, _, le)| (pos, le));
+        if mn_0x51_comp_pos.is_none() && mn_0x93_patch.is_none() {
+            return Err(
+                "Unsafe NEF layout: Nikon HE/HE* MakerNote compression tag (0x0051/0x0093) not found"
+                    .into(),
+            );
+        }
+        NefRawFormat::NikonHe {
+            compression_patch,
+            mn_0x51_comp_pos,
+            mn_0x93_comp: mn_0x93_patch,
+        }
+    } else {
+        // Standard Nikon Lossless Compressed: require MakerNote -> NefMeta2 / NefMeta1.
+        let (embedded, nikon_ifd) = makernote.ok_or_else(|| "NEF: no Nikon MakerNote".to_string())?;
+        let meta_entry = embedded
+            .find_entry(&nikon_ifd, TAG_NEFMETA2)
+            .or_else(|| embedded.find_entry(&nikon_ifd, TAG_NEFMETA1))
+            .ok_or_else(|| "NEF: no NefMeta tag".to_string())?;
+
+        let meta_byte_size = meta_entry.byte_size()?;
+        if meta_byte_size <= 4 {
+            return Err("NEF: NefMeta too small".into());
+        }
+        let meta_offset =
+            embedded.abs_from_ifd_offset(embedded.decode_u32(meta_entry.value_bytes))?;
+        let meta_end = meta_offset
+            .checked_add(meta_byte_size)
+            .ok_or_else(|| "NEF: NefMeta end overflow".to_string())?;
+        let meta_bytes = orig_nef_bytes
+            .get(meta_offset..meta_end)
+            .ok_or_else(|| "NEF: NefMeta data truncated".to_string())?;
+
+        let (huff_select, initial_predictors, split_row) =
+            parse_nikon_meta(meta_bytes, &embedded, raw.bps)?;
+
+        NefRawFormat::NikonLossless {
+            huff_select,
+            initial_predictors,
+            split_row,
+        }
+    };
 
     Ok(ParsedNefInfo {
         raw_strip_offset: raw.raw_strip_offset,
@@ -960,11 +1107,7 @@ fn parse_nef_lossless_info(orig_nef_bytes: &[u8]) -> Result<ParsedNefInfo, Strin
         width: raw.width,
         height: raw.height,
         bps: raw.bps,
-        compression: raw.compression,
-        is_jpeg_xs: raw.is_jpeg_xs,
-        huff_select,
-        initial_predictors,
-        split_row,
+        format,
     })
 }
 
@@ -1323,33 +1466,66 @@ pub struct NefRawSpec {
 fn validate_nef_lossless_info(nef_bytes: &[u8]) -> Result<(ParsedNefInfo, usize), String> {
     let info = parse_nef_lossless_info(nef_bytes)?;
 
-    // Safety check 1: Nikon Lossless Compressed only, never JPEG-XS / HE.
-    if info.compression != COMPRESSION_NIKON_LOSSLESS {
-        return Err(format!(
-            "Unsupported NEF compression {} (expected Nikon Lossless 34713)",
-            info.compression
-        ));
-    }
-    if info.is_jpeg_xs {
-        return Err("Unsupported NEF format: Nikon HE/HE* (JPEG-XS) is not supported".into());
+    // Safety check 1: Format-specific validation.
+    match &info.format {
+        NefRawFormat::NikonLossless {
+            huff_select,
+            split_row,
+            ..
+        } => {
+            if info.bps != 12 && info.bps != 14 {
+                return Err(format!(
+                    "unsupported BitsPerSample {}; expected 12 or 14",
+                    info.bps
+                ));
+            }
+            let expected_huff_select = if info.bps == 14 { 5 } else { 2 };
+            if *split_row != 0 || *huff_select != expected_huff_select {
+                return Err(format!(
+                    "Unsupported NEF Huffman configuration (huff_select={}, bps={}, split_row={}; lossless 12/14-bit only)",
+                    huff_select, info.bps, split_row
+                ));
+            }
+        }
+        NefRawFormat::NikonHe {
+            compression_patch,
+            mn_0x51_comp_pos,
+            mn_0x93_comp,
+        } => {
+            let comp_end = compression_patch
+                .pos
+                .checked_add(4)
+                .ok_or_else(|| "NEF: Compression patch offset overflow".to_string())?;
+            if comp_end > info.raw_strip_offset {
+                return Err(
+                    "Unsafe NEF layout: SubIFD Compression lies inside or after raw strip".into(),
+                );
+            }
+            if let Some(pos) = mn_0x51_comp_pos {
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| "NEF: MakerNote 0x0051 offset overflow".to_string())?;
+                if end > info.raw_strip_offset {
+                    return Err(
+                        "Unsafe NEF layout: MakerNote 0x0051 lies inside or after raw strip".into(),
+                    );
+                }
+            }
+            if let Some((pos, _)) = mn_0x93_comp {
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| "NEF: MakerNote 0x0093 offset overflow".to_string())?;
+                if end > info.raw_strip_offset {
+                    return Err(
+                        "Unsafe NEF layout: MakerNote 0x0093 lies inside or after raw strip".into(),
+                    );
+                }
+            }
+        }
+        NefRawFormat::Uncompressed14 => {}
     }
 
-    // Safety check 2: Lossless 12-bit or 14-bit with matching Huffman table and no split row.
-    if info.bps != 12 && info.bps != 14 {
-        return Err(format!(
-            "unsupported BitsPerSample {}; expected 12 or 14",
-            info.bps
-        ));
-    }
-    let expected_huff_select = if info.bps == 14 { 5 } else { 2 };
-    if info.split_row != 0 || info.huff_select != expected_huff_select {
-        return Err(format!(
-            "Unsupported NEF Huffman configuration (huff_select={}, bps={}, split_row={}; lossless 12/14-bit only)",
-            info.huff_select, info.bps, info.split_row
-        ));
-    }
-
-    // Safety check 3: Raw strip must terminate exactly at EOF so patching StripByteCounts
+    // Safety check 2: Raw strip must terminate exactly at EOF so patching StripByteCounts
     // cannot shift or invalidate any downstream TIFF/EXIF/MakerNote/JPEG offset.
     if info.raw_strip_offset.checked_add(info.raw_strip_length) != Some(nef_bytes.len()) {
         return Err(format!(
@@ -1371,6 +1547,59 @@ fn validate_nef_lossless_info(nef_bytes: &[u8]) -> Result<(ParsedNefInfo, usize)
     Ok((info, sbc_end))
 }
 
+fn encode_uncompressed_14(pixels: &[u16], little_endian: bool) -> Result<Vec<u8>, String> {
+    let out_len = pixels
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| "NEF: uncompressed strip byte length overflow".to_string())?;
+    let mut out = Vec::with_capacity(out_len);
+    for &px in pixels {
+        if px > 0x3FFF {
+            return Err(format!(
+                "Uncompressed 14-bit NEF pixel value {px} exceeds 14-bit range (0..=16383)"
+            ));
+        }
+        let bytes = if little_endian {
+            px.to_le_bytes()
+        } else {
+            px.to_be_bytes()
+        };
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+fn decode_uncompressed_14(
+    strip: &[u8],
+    width: usize,
+    height: usize,
+    little_endian: bool,
+) -> Result<Vec<u16>, String> {
+    let expected_pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| format!("NEF dimensions overflow: {width}x{height}"))?;
+    let expected_bytes = expected_pixels
+        .checked_mul(2)
+        .ok_or_else(|| "NEF: uncompressed strip byte length overflow".to_string())?;
+    if strip.len() != expected_bytes {
+        return Err(format!(
+            "Uncompressed 14-bit NEF strip length mismatch: {} vs {}",
+            strip.len(),
+            expected_bytes
+        ));
+    }
+    let mut pixels = Vec::with_capacity(expected_pixels);
+    for chunk in strip.as_chunks::<2>().0 {
+        let raw = if little_endian {
+            u16::from_le_bytes(*chunk)
+        } else {
+            u16::from_be_bytes(*chunk)
+        };
+        pixels.push(raw & 0x3FFF);
+    }
+    Ok(pixels)
+}
+
 fn encode_and_patch_nef(
     template_nef_bytes: &[u8],
     info: &ParsedNefInfo,
@@ -1390,32 +1619,50 @@ fn encode_and_patch_nef(
         ));
     }
 
-    let new_strip = nikon_lossless::encode(
-        new_pixels,
-        info.width,
-        info.height,
-        info.bps,
-        info.huff_select,
-        info.initial_predictors,
-        info.split_row,
-    )?;
+    let new_strip = match &info.format {
+        NefRawFormat::NikonLossless {
+            huff_select,
+            initial_predictors,
+            split_row,
+        } => {
+            let strip = nikon_lossless::encode(
+                new_pixels,
+                info.width,
+                info.height,
+                info.bps,
+                *huff_select,
+                *initial_predictors,
+                *split_row,
+            )?;
+            // Mandatory in-memory bit-exact verification.
+            let verify = nikon_lossless::decode(
+                &strip,
+                info.width,
+                info.height,
+                info.bps,
+                *huff_select,
+                *initial_predictors,
+                *split_row,
+            )?;
+            if verify.pixels != new_pixels {
+                return Err("re-encoded NEF failed bit-exact verification".into());
+            }
+            strip
+        }
+        NefRawFormat::NikonHe { .. } | NefRawFormat::Uncompressed14 => {
+            let strip = encode_uncompressed_14(new_pixels, info.little_endian)?;
+            // Mandatory in-memory bit-exact verification.
+            let verify =
+                decode_uncompressed_14(&strip, info.width, info.height, info.little_endian)?;
+            if verify != new_pixels {
+                return Err("re-encoded uncompressed NEF failed bit-exact verification".into());
+            }
+            strip
+        }
+    };
 
     let new_strip_len_u32 = u32::try_from(new_strip.len())
         .map_err(|_| "Re-encoded NEF raw strip exceeds 4 GiB u32 StripByteCounts limit")?;
-
-    // Mandatory in-memory bit-exact verification.
-    let verify = nikon_lossless::decode(
-        &new_strip,
-        info.width,
-        info.height,
-        info.bps,
-        info.huff_select,
-        info.initial_predictors,
-        info.split_row,
-    )?;
-    if verify.pixels != new_pixels {
-        return Err("re-encoded NEF failed bit-exact verification".into());
-    }
 
     let prefix = template_nef_bytes
         .get(..info.raw_strip_offset)
@@ -1439,12 +1686,62 @@ fn encode_and_patch_nef(
         .ok_or_else(|| "NEF: StripByteCounts patch slice out of bounds".to_string())?;
     sbc_slot.copy_from_slice(&count_bytes);
 
+    if let NefRawFormat::NikonHe {
+        compression_patch,
+        mn_0x51_comp_pos,
+        mn_0x93_comp,
+    } = &info.format
+    {
+        let comp_slot = out
+            .get_mut(compression_patch.pos..compression_patch.pos + 4)
+            .ok_or_else(|| "NEF: SubIFD Compression patch slice out of bounds".to_string())?;
+        if compression_patch.field_type == TYPE_SHORT {
+            let v = if info.little_endian {
+                (COMPRESSION_UNCOMPRESSED as u16).to_le_bytes()
+            } else {
+                (COMPRESSION_UNCOMPRESSED as u16).to_be_bytes()
+            };
+            comp_slot[0] = v[0];
+            comp_slot[1] = v[1];
+            comp_slot[2] = 0;
+            comp_slot[3] = 0;
+        } else {
+            let v = if info.little_endian {
+                COMPRESSION_UNCOMPRESSED.to_le_bytes()
+            } else {
+                COMPRESSION_UNCOMPRESSED.to_be_bytes()
+            };
+            comp_slot.copy_from_slice(&v);
+        }
+
+        if let Some(pos) = mn_0x51_comp_pos {
+            let slot = out
+                .get_mut(*pos..*pos + 2)
+                .ok_or_else(|| "NEF: MakerNote 0x0051 patch slice out of bounds".to_string())?;
+            slot.copy_from_slice(&NEF_COMPRESSION_UNCOMPRESSED.to_le_bytes());
+        }
+        if let Some((pos, mn_le)) = mn_0x93_comp {
+            let slot = out
+                .get_mut(*pos..*pos + 4)
+                .ok_or_else(|| "NEF: MakerNote 0x0093 patch slice out of bounds".to_string())?;
+            let v = if *mn_le {
+                NEF_COMPRESSION_UNCOMPRESSED.to_le_bytes()
+            } else {
+                NEF_COMPRESSION_UNCOMPRESSED.to_be_bytes()
+            };
+            slot[0] = v[0];
+            slot[1] = v[1];
+            slot[2] = 0;
+            slot[3] = 0;
+        }
+    }
+
     Ok((out, new_strip.len()))
 }
 
-/// Inspect a Nikon Lossless NEF and return its raw dimensions and bit depth,
-/// enforcing all safety checks (compression 34713, non-JPEG-XS, 12/14-bit,
-/// `split_row == 0`, EOF raw strip).
+/// Inspect a supported NEF (Nikon Lossless, Nikon HE/HE*, or Uncompressed 14-bit)
+/// and return its raw dimensions and bit depth, enforcing all safety checks
+/// (single-strip EOF raw layout and patchable header metadata).
 pub fn inspect_nef_raw_spec(nef_bytes: &[u8]) -> Result<NefRawSpec, String> {
     let (info, _) = validate_nef_lossless_info(nef_bytes)?;
     Ok(NefRawSpec {
@@ -1454,9 +1751,10 @@ pub fn inspect_nef_raw_spec(nef_bytes: &[u8]) -> Result<NefRawSpec, String> {
     })
 }
 
-/// Replace the raw Bayer pixels of a Nikon Lossless template NEF, encode with
-/// `nikon_lossless::encode`, bit-exact verify via re-decode, and patch
-/// `SubIFD1:StripByteCounts` in file endianness.
+/// Replace the raw Bayer pixels of a supported template NEF, encode (Nikon
+/// Lossless for lossless templates; uncompressed 14-bit for HE/HE* and
+/// uncompressed templates), bit-exact verify via re-decode, and patch the
+/// SubIFD/MakerNote header fields in place.
 pub fn replace_nef_raw_pixels(
     template_nef_bytes: &[u8],
     new_pixels: &[u16],
@@ -1466,8 +1764,10 @@ pub fn replace_nef_raw_pixels(
     Ok(out)
 }
 
-/// Decode a Nikon Lossless NEF, run the Z8/Z9 black-level `-1` LSB fix,
-/// re-encode, bit-exact verify in memory, and return the patched NEF bytes.
+/// Decode a supported NEF (Nikon Lossless, Nikon HE/HE*, or Uncompressed 14-bit),
+/// run the Z8/Z9 black-level `-1` LSB fix, re-encode (lossless for lossless
+/// inputs; uncompressed 14-bit for HE/HE* and uncompressed inputs), bit-exact
+/// verify in memory, and return the patched NEF bytes.
 ///
 /// Returns `Ok((None, fix_result, orig_strip_bytes, orig_strip_bytes))` when
 /// `!fix_result.applied && !force_export_if_clean`.
@@ -1482,17 +1782,35 @@ pub fn build_fixed_nef_bytes(
         .get(info.raw_strip_offset..orig_nef_bytes.len())
         .ok_or_else(|| "NEF: raw strip slice out of bounds".to_string())?;
 
-    let decoded = nikon_lossless::decode(
-        orig_strip,
-        info.width,
-        info.height,
-        info.bps,
-        info.huff_select,
-        info.initial_predictors,
-        info.split_row,
-    )?;
+    let mut pixels = match &info.format {
+        NefRawFormat::NikonLossless {
+            huff_select,
+            initial_predictors,
+            split_row,
+        } => {
+            nikon_lossless::decode(
+                orig_strip,
+                info.width,
+                info.height,
+                info.bps,
+                *huff_select,
+                *initial_predictors,
+                *split_row,
+            )?
+            .pixels
+        }
+        NefRawFormat::NikonHe { .. } => crate::decode::nikon_he::decode_nikon_he_strip(
+            orig_strip,
+            info.width,
+            info.height,
+            None,
+        )
+        .map_err(|e| format!("Nikon HE/HE* decode failed: {e:?}"))?,
+        NefRawFormat::Uncompressed14 => {
+            decode_uncompressed_14(orig_strip, info.width, info.height, info.little_endian)?
+        }
+    };
 
-    let mut pixels = decoded.pixels;
     let fix_result =
         black_level_fix::fix_black_level_in_place(&mut pixels, info.width, info.height, black_level);
 
@@ -1922,14 +2240,22 @@ mod tests {
             parsed_out.raw_strip_offset + parsed_out.raw_strip_length,
             out_bytes.len()
         );
+        let NefRawFormat::NikonLossless {
+            huff_select: out_huff,
+            initial_predictors: out_preds,
+            split_row: out_split,
+        } = parsed_out.format
+        else {
+            panic!("expected NikonLossless output, got {:?}", parsed_out.format);
+        };
         let redecoded = nikon_lossless::decode(
             &out_bytes[parsed_out.raw_strip_offset..],
             parsed_out.width,
             parsed_out.height,
             parsed_out.bps,
-            parsed_out.huff_select,
-            parsed_out.initial_predictors,
-            parsed_out.split_row,
+            out_huff,
+            out_preds,
+            out_split,
         )
         .unwrap();
         assert_eq!(redecoded.pixels, expected_fixed_pixels);
@@ -2239,16 +2565,355 @@ mod tests {
         ]) as usize;
         assert_eq!(patched_sbc, parsed.raw_strip_length);
 
+        let NefRawFormat::NikonLossless {
+            huff_select: parsed_huff,
+            initial_predictors: parsed_preds,
+            split_row: parsed_split,
+        } = parsed.format
+        else {
+            panic!("expected NikonLossless output, got {:?}", parsed.format);
+        };
         let decoded = nikon_lossless::decode(
             &out_nef[parsed.raw_strip_offset..],
             parsed.width,
             parsed.height,
             parsed.bps,
-            parsed.huff_select,
-            parsed.initial_predictors,
-            parsed.split_row,
+            parsed_huff,
+            parsed_preds,
+            parsed_split,
         )
         .unwrap();
         assert_eq!(decoded.pixels, replacement);
+    }
+
+    struct SyntheticHeSpec<'a> {
+        width: usize,
+        height: usize,
+        bps: u32,
+        nef_compression: u16,
+        include_mn_0x51: bool,
+        include_mn_0x93: bool,
+        strip: &'a [u8],
+        append_trailing_bytes: usize,
+    }
+
+    fn build_synthetic_he_nef(
+        spec: &SyntheticHeSpec<'_>,
+    ) -> (Vec<u8>, usize, usize, Option<usize>, Option<usize>) {
+        let SyntheticHeSpec {
+            width,
+            height,
+            bps,
+            nef_compression,
+            include_mn_0x51,
+            include_mn_0x93,
+            strip,
+            append_trailing_bytes,
+        } = *spec;
+        let ifd0_offset: u32 = 8;
+        let subifd_offset: u32 = 8 + 2 + 2 * 12 + 4; // 38
+        let exif_ifd_offset: u32 = subifd_offset + 2 + 6 * 12 + 4; // 116
+        let makernote_offset: u32 = exif_ifd_offset + 2 + 12 + 4; // 134
+
+        let mn_entry_count: u16 = u16::from(include_mn_0x51) + u16::from(include_mn_0x93);
+        let nikon_ifd_rel: u32 = 8;
+        let tag51_rel: u32 = 8 + 2 + u32::from(mn_entry_count) * 12 + 4;
+        let tag51_size: u32 = if include_mn_0x51 { 24 } else { 0 };
+        let makernote_size: u32 = 10 + tag51_rel + tag51_size;
+        let raw_strip_offset: u32 = makernote_offset + makernote_size;
+
+        let mut buf =
+            Vec::with_capacity(raw_strip_offset as usize + strip.len() + append_trailing_bytes);
+
+        // Main TIFF header (LE)
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&0x002Au16.to_le_bytes());
+        buf.extend_from_slice(&ifd0_offset.to_le_bytes());
+        assert_eq!(buf.len(), ifd0_offset as usize);
+
+        // IFD0 (2 entries)
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        push_ifd_entry(&mut buf, TAG_SUB_IFDS, TYPE_LONG, 1, subifd_offset);
+        push_ifd_entry(&mut buf, TAG_EXIF_IFD, TYPE_LONG, 1, exif_ifd_offset);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), subifd_offset as usize);
+
+        // SubIFD (6 entries)
+        buf.extend_from_slice(&6u16.to_le_bytes());
+        push_ifd_entry(&mut buf, TAG_IMAGE_WIDTH, TYPE_LONG, 1, width as u32);
+        push_ifd_entry(&mut buf, TAG_IMAGE_LENGTH, TYPE_LONG, 1, height as u32);
+        push_ifd_entry(&mut buf, TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, bps);
+        let comp_pos = buf.len() + 8;
+        push_ifd_entry(
+            &mut buf,
+            TAG_COMPRESSION,
+            TYPE_SHORT,
+            1,
+            COMPRESSION_NIKON_LOSSLESS,
+        );
+        push_ifd_entry(&mut buf, TAG_STRIP_OFFSETS, TYPE_LONG, 1, raw_strip_offset);
+        let sbc_pos = buf.len() + 8;
+        push_ifd_entry(
+            &mut buf,
+            TAG_STRIP_BYTE_COUNTS,
+            TYPE_LONG,
+            1,
+            strip.len() as u32,
+        );
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), exif_ifd_offset as usize);
+
+        // ExifIFD (1 entry)
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        push_ifd_entry(&mut buf, TAG_MAKERNOTE, 7, makernote_size, makernote_offset);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), makernote_offset as usize);
+
+        // Nikon MakerNote header (10 bytes) + embedded TIFF header (8 bytes)
+        buf.extend_from_slice(b"Nikon\0\x02\x11\0\0");
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&0x002Au16.to_le_bytes());
+        buf.extend_from_slice(&nikon_ifd_rel.to_le_bytes());
+
+        // Nikon IFD
+        buf.extend_from_slice(&mn_entry_count.to_le_bytes());
+        let mut mn_0x51_pos = None;
+        let mut mn_0x93_pos = None;
+        if include_mn_0x51 {
+            push_ifd_entry(&mut buf, TAG_MAKERNOTE_0X51, 7, tag51_size, tag51_rel);
+        }
+        if include_mn_0x93 {
+            mn_0x93_pos = Some(buf.len() + 8);
+            push_ifd_entry(
+                &mut buf,
+                TAG_NEF_COMPRESSION,
+                TYPE_SHORT,
+                1,
+                u32::from(nef_compression),
+            );
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        if include_mn_0x51 {
+            let mut tag51 = [0u8; 24];
+            tag51[..8].copy_from_slice(b"01020501");
+            tag51[10..12].copy_from_slice(&nef_compression.to_le_bytes());
+            mn_0x51_pos = Some(buf.len() + 10);
+            buf.extend_from_slice(&tag51);
+        }
+        assert_eq!(buf.len(), raw_strip_offset as usize);
+
+        buf.extend_from_slice(strip);
+        buf.resize(buf.len() + append_trailing_bytes, 0);
+
+        (buf, comp_pos, sbc_pos, mn_0x51_pos, mn_0x93_pos)
+    }
+
+    #[test]
+    fn nikon_he_template_exports_as_uncompressed_14bit_nef_and_roundtrips() {
+        let width = 32usize;
+        let height = 24usize;
+        let mut fake_he_strip = vec![0u8; 64];
+        fake_he_strip[..4].copy_from_slice(&JPEG_XS_SOC_CAP);
+
+        let (he_nef, comp_pos, sbc_pos, mn51_pos, mn93_pos) =
+            build_synthetic_he_nef(&SyntheticHeSpec {
+                width,
+                height,
+                bps: 14,
+                nef_compression: NEF_COMPRESSION_HE_STAR,
+                include_mn_0x51: true,
+                include_mn_0x93: true,
+                strip: &fake_he_strip,
+                append_trailing_bytes: 0,
+            });
+        let mn51_pos = mn51_pos.unwrap();
+        let mn93_pos = mn93_pos.unwrap();
+
+        let spec = inspect_nef_raw_spec(&he_nef).unwrap();
+        assert_eq!(
+            spec,
+            NefRawSpec {
+                width,
+                height,
+                bps: 14
+            }
+        );
+
+        let mut pixels = vec![0u16; width * height];
+        for (i, px) in pixels.iter_mut().enumerate() {
+            *px = (1000 + (i * 73) % 15000) as u16;
+        }
+        let out_nef = replace_nef_raw_pixels(&he_nef, &pixels).unwrap();
+
+        // SubIFD Compression must be patched to 1 (uncompressed).
+        let patched_comp = u16::from_le_bytes([out_nef[comp_pos], out_nef[comp_pos + 1]]);
+        assert_eq!(patched_comp, COMPRESSION_UNCOMPRESSED as u16);
+
+        // SubIFD StripByteCounts must be patched to width * height * 2.
+        let expected_strip_bytes = width * height * 2;
+        let patched_sbc = u32::from_le_bytes([
+            out_nef[sbc_pos],
+            out_nef[sbc_pos + 1],
+            out_nef[sbc_pos + 2],
+            out_nef[sbc_pos + 3],
+        ]) as usize;
+        assert_eq!(patched_sbc, expected_strip_bytes);
+
+        // MakerNote 0x0051[10..12] and 0x0093 must both be patched to 2 (Uncompressed).
+        let patched_51 = u16::from_le_bytes([out_nef[mn51_pos], out_nef[mn51_pos + 1]]);
+        assert_eq!(patched_51, NEF_COMPRESSION_UNCOMPRESSED);
+        let patched_93 = u16::from_le_bytes([out_nef[mn93_pos], out_nef[mn93_pos + 1]]);
+        assert_eq!(patched_93, NEF_COMPRESSION_UNCOMPRESSED);
+
+        // Re-parsing the exported file must recognize it as Uncompressed14 at EOF
+        // and decode back to identical pixels.
+        let parsed = parse_nef_lossless_info(&out_nef).unwrap();
+        assert_eq!(parsed.format, NefRawFormat::Uncompressed14);
+        assert_eq!(
+            parsed.raw_strip_offset + parsed.raw_strip_length,
+            out_nef.len()
+        );
+        let decoded = decode_uncompressed_14(
+            &out_nef[parsed.raw_strip_offset..],
+            parsed.width,
+            parsed.height,
+            parsed.little_endian,
+        )
+        .unwrap();
+        assert_eq!(decoded, pixels);
+
+        // Running build_fixed_nef_bytes on an Uncompressed14 NEF with a BL notch must fix it.
+        let true_vals = [1005u16, 1006, 1007, 1008, 1008, 1009, 1010];
+        let mut notched = vec![0u16; width * height];
+        let mut expected_fixed = vec![0u16; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                let q = ((row & 1) << 1) | (col & 1);
+                let tv = true_vals[(row / 2 * (width / 2) + col / 2) % true_vals.len()];
+                expected_fixed[row * width + col] = tv;
+                notched[row * width + col] = if q == 0 && tv <= 1008 { tv - 1 } else { tv };
+            }
+        }
+        let notched_uncomp = replace_nef_raw_pixels(&out_nef, &notched).unwrap();
+        let (maybe_fixed, fix_res, orig_len, new_len) =
+            build_fixed_nef_bytes(&notched_uncomp, BLACK_LEVEL_DEFAULT, false).unwrap();
+        assert!(fix_res.applied);
+        assert_eq!(orig_len, expected_strip_bytes);
+        assert_eq!(new_len, expected_strip_bytes);
+        let fixed_bytes = maybe_fixed.expect("expected fixed uncompressed NEF");
+        let parsed_fixed = parse_nef_lossless_info(&fixed_bytes).unwrap();
+        let redecoded = decode_uncompressed_14(
+            &fixed_bytes[parsed_fixed.raw_strip_offset..],
+            parsed_fixed.width,
+            parsed_fixed.height,
+            parsed_fixed.little_endian,
+        )
+        .unwrap();
+        assert_eq!(redecoded, expected_fixed);
+    }
+
+    #[test]
+    fn nikon_he_error_paths_are_rejected() {
+        let mut fake_he_strip = vec![0u8; 64];
+        fake_he_strip[..4].copy_from_slice(&JPEG_XS_SOC_CAP);
+
+        // Missing MakerNote 0x0051/0x0093 => rejected.
+        let (no_mn_he, _, _, _, _) = build_synthetic_he_nef(&SyntheticHeSpec {
+            width: 16,
+            height: 16,
+            bps: 14,
+            nef_compression: NEF_COMPRESSION_HE,
+            include_mn_0x51: false,
+            include_mn_0x93: false,
+            strip: &fake_he_strip,
+            append_trailing_bytes: 0,
+        });
+        let err = inspect_nef_raw_spec(&no_mn_he).unwrap_err();
+        assert!(err.contains("0x0051/0x0093"), "unexpected error: {err}");
+
+        // Non-EOF HE file => rejected.
+        let (non_eof_he, _, _, _, _) = build_synthetic_he_nef(&SyntheticHeSpec {
+            width: 16,
+            height: 16,
+            bps: 14,
+            nef_compression: NEF_COMPRESSION_HE_STAR,
+            include_mn_0x51: true,
+            include_mn_0x93: false,
+            strip: &fake_he_strip,
+            append_trailing_bytes: 8,
+        });
+        let err = inspect_nef_raw_spec(&non_eof_he).unwrap_err();
+        assert!(err.contains("EOF"), "unexpected error: {err}");
+
+        // Out-of-range 14-bit pixel (> 16383) => rejected.
+        let (valid_he, _, _, _, _) = build_synthetic_he_nef(&SyntheticHeSpec {
+            width: 16,
+            height: 16,
+            bps: 14,
+            nef_compression: NEF_COMPRESSION_HE_STAR,
+            include_mn_0x51: true,
+            include_mn_0x93: false,
+            strip: &fake_he_strip,
+            append_trailing_bytes: 0,
+        });
+        let bad_pixels = vec![0x4000u16; 16 * 16];
+        let err = replace_nef_raw_pixels(&valid_he, &bad_pixels).unwrap_err();
+        assert!(err.contains("14-bit range"), "unexpected error: {err}");
+    }
+
+    #[test]
+    #[ignore = "requires local Nikon Z8 HE* sample _DSC3494.NEF"]
+    fn real_z8_he_star_nef_exports_uncompressed_and_decodes_via_rawler() {
+        let path = Path::new(
+            "/mnt/e/Lightroom Cloud Originals/Lightroom CC/409aca3478ff4ec7b9e4c113a8da8800/originals/2025/2025-04-03/_DSC3494.NEF",
+        );
+        let orig_bytes = fs::read(path).expect("read _DSC3494.NEF");
+
+        let (maybe_out, fix_res, orig_strip_bytes, new_strip_bytes) =
+            build_fixed_nef_bytes(&orig_bytes, BLACK_LEVEL_DEFAULT, false)
+                .expect("build_fixed_nef_bytes on Z8 HE* NEF");
+        assert!(fix_res.applied, "expected BL fix to apply on _DSC3494.NEF");
+        assert_eq!(fix_res.pixels_fixed, 6351);
+        assert_eq!(fix_res.thresholds, [1007, 1007, 0, 0]);
+        assert_eq!(orig_strip_bytes, 28_565_504);
+        assert_eq!(new_strip_bytes, 8280 * 5520 * 2);
+
+        let out_bytes = maybe_out.expect("expected uncompressed NEF output bytes");
+
+        // Verify rawler decodes the exported uncompressed NEF cleanly and bit-exact!
+        let raw_source = rawler::rawsource::RawSource::new_from_slice(&out_bytes);
+        let loader = rawler::RawLoader::new();
+        let raw_image = loader
+            .decode(&raw_source, &rawler::decoders::RawDecodeParams::default(), false)
+            .expect("rawler must decode exported uncompressed Z8 NEF");
+        assert_eq!(raw_image.width, 8280);
+        assert_eq!(raw_image.height, 5520);
+
+        let rawler::RawImageData::Integer(rawler_pixels) = raw_image.data else {
+            panic!("expected RawImageData::Integer from rawler");
+        };
+
+        // Re-decode the exported strip directly and compare every single pixel with rawler.
+        let parsed = parse_nef_lossless_info(&out_bytes).unwrap();
+        assert_eq!(parsed.format, NefRawFormat::Uncompressed14);
+        let direct_pixels = decode_uncompressed_14(
+            &out_bytes[parsed.raw_strip_offset..],
+            parsed.width,
+            parsed.height,
+            parsed.little_endian,
+        )
+        .unwrap();
+        assert_eq!(rawler_pixels, direct_pixels);
+
+        // Re-running BL fix detection on the exported uncompressed NEF must report clean (0 fixed).
+        let mut check_pixels = rawler_pixels;
+        let recheck = black_level_fix::fix_black_level_in_place(
+            &mut check_pixels,
+            8280,
+            5520,
+            BLACK_LEVEL_DEFAULT,
+        );
+        assert!(!recheck.applied);
+        assert_eq!(recheck.pixels_fixed, 0);
     }
 }
