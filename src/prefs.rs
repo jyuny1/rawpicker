@@ -1,5 +1,6 @@
 //! Lightweight user preferences persisted outside photo folders.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +59,8 @@ pub struct UserPrefs {
     pub lut_selection: Option<PersistedLutSelection>,
     #[serde(default)]
     pub optics_port: crate::optics::OpticalPort,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lens_optics_ports: BTreeMap<String, crate::optics::OpticalPort>,
 }
 
 impl Default for UserPrefs {
@@ -71,6 +74,7 @@ impl Default for UserPrefs {
             raw_use_cube_lut: false,
             lut_selection: None,
             optics_port: crate::optics::OpticalPort::Auto,
+            lens_optics_ports: BTreeMap::new(),
         }
     }
 }
@@ -183,6 +187,10 @@ mod tests {
                 path: PathBuf::from("/profiles/luts/Kodak_2383.cube"),
             }),
             optics_port: crate::optics::OpticalPort::Dome170mm,
+            lens_optics_ports: BTreeMap::from([(
+                "NIKKOR Z 24-50mm f/4-6.3".to_owned(),
+                crate::optics::OpticalPort::WwlC,
+            )]),
         };
         save_prefs_to_path(&path, &expected).unwrap();
         let loaded = load_prefs_from_path(&path);
@@ -251,6 +259,7 @@ mod tests {
         let legacy = load_prefs_from_path(&path);
         assert_eq!(legacy.move_mode, MoveMode::Copy);
         assert_eq!(legacy.optics_port, crate::optics::OpticalPort::Auto);
+        assert!(legacy.lens_optics_ports.is_empty());
 
         for port in crate::optics::OpticalPort::ALL {
             let prefs = UserPrefs {
@@ -337,6 +346,7 @@ mod tests {
                     },
                     optics_port: crate::optics::OpticalPort::ALL
                         [i % crate::optics::OpticalPort::ALL.len()],
+                    lens_optics_ports: BTreeMap::new(),
                 };
                 save_prefs_to_path(&p, &prefs)
             }));

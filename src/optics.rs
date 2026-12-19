@@ -12,6 +12,9 @@ pub const LAMBDA_GREEN_MM: f64 = 0.00055;
 /// Refractive index of seawater / freshwater near 20 C.
 pub const WATER_REFRACTIVE_INDEX: f64 = 1.333;
 
+/// Nauticam WWL-C effective focal length conversion factor in water (24mm -> ~130 deg FOV).
+pub const WWL_C_MAGNIFICATION: f64 = 0.56;
+
 /// Minimum magnification (1:4) for applying the macro balanced DoF formula.
 pub const MACRO_VERDICT_MIN_MAGNIFICATION: f64 = 0.25;
 
@@ -179,6 +182,7 @@ impl LensCategory {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResolvedPort {
     Dome { diameter_mm: f64 },
+    WwlC,
     FlatUnderwater,
     Air,
 }
@@ -203,6 +207,7 @@ impl ResolvedPort {
                     format!("{diameter_mm:.0}mm Dome")
                 }
             }
+            Self::WwlC => "WWL-C".to_owned(),
             Self::FlatUnderwater => "Flat UW".to_owned(),
             Self::Air => "Air".to_owned(),
         }
@@ -228,6 +233,7 @@ impl ResolvedPort {
                     "Dome"
                 }
             }
+            Self::WwlC => "WWL-C",
             Self::FlatUnderwater => "Flat UW",
             Self::Air => "Air",
         }
@@ -245,12 +251,13 @@ pub enum OpticalPort {
     Dome170mm,
     Dome200mm,
     Dome230mm,
+    WwlC,
     FlatUnderwater,
     Air,
 }
 
 impl OpticalPort {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Auto,
         Self::Dome100mm,
         Self::Dome110mm,
@@ -258,6 +265,7 @@ impl OpticalPort {
         Self::Dome170mm,
         Self::Dome200mm,
         Self::Dome230mm,
+        Self::WwlC,
         Self::FlatUnderwater,
         Self::Air,
     ];
@@ -272,6 +280,7 @@ impl OpticalPort {
             Self::Dome170mm => "7\" (170mm)",
             Self::Dome200mm => "8\" (200mm)",
             Self::Dome230mm => "9\" (230mm)",
+            Self::WwlC => "WWL-C",
             Self::FlatUnderwater => "Flat UW",
             Self::Air => "Air",
         }
@@ -287,6 +296,7 @@ impl OpticalPort {
             Self::Dome170mm => "7\" Dome",
             Self::Dome200mm => "8\" Dome",
             Self::Dome230mm => "9\" Dome",
+            Self::WwlC => "WWL-C",
             Self::FlatUnderwater => "Flat UW",
             Self::Air => "Air",
         }
@@ -301,7 +311,7 @@ impl OpticalPort {
             Self::Dome170mm => Some(170.0),
             Self::Dome200mm => Some(200.0),
             Self::Dome230mm => Some(230.0),
-            Self::Auto | Self::FlatUnderwater | Self::Air => None,
+            Self::Auto | Self::WwlC | Self::FlatUnderwater | Self::Air => None,
         }
     }
 
@@ -323,6 +333,7 @@ impl OpticalPort {
             Self::Dome170mm => ResolvedPort::Dome { diameter_mm: 170.0 },
             Self::Dome200mm => ResolvedPort::Dome { diameter_mm: 200.0 },
             Self::Dome230mm => ResolvedPort::Dome { diameter_mm: 230.0 },
+            Self::WwlC => ResolvedPort::WwlC,
             Self::FlatUnderwater => ResolvedPort::FlatUnderwater,
             Self::Air => ResolvedPort::Air,
         }
@@ -1344,6 +1355,42 @@ pub fn compute_wide_dof(
                 is_auto_port,
                 focus_distance,
                 virtual_image_sensor_m: None,
+                virtual_image_dome_m: None,
+                dome_infinity_sensor_m: None,
+                near_m,
+                far_m,
+                hyperfocal_m,
+                hyperfocal_near_m,
+                used_lens_table,
+            })
+        }
+        ResolvedPort::WwlC => {
+            // Afocal water-contact wide converter (M_w = 0.56): longitudinal distance and DoF
+            // scale in water by n * M_w^2 (~0.418x relative to host lens air focus distance).
+            let scale = WATER_REFRACTIVE_INDEX * WWL_C_MAGNIFICATION * WWL_C_MAGNIFICATION;
+            let hyperfocal_m = (h_air_mm / 1000.0) * scale;
+            let hyperfocal_near_m = (h_air_near_mm / 1000.0) * scale;
+            let (focus_distance, near_m, far_m) = if is_infinity {
+                (
+                    Some(WideFocusDistance::Infinity),
+                    Some(hyperfocal_m),
+                    None,
+                )
+            } else if let Some(d_m) = valid_dist_m {
+                let (near, far) = if let Some((dn, df)) = air_near_far_mm(d_m * 1000.0) {
+                    (Some((dn / 1000.0) * scale), df.map(|v| (v / 1000.0) * scale))
+                } else {
+                    (None, None)
+                };
+                (Some(WideFocusDistance::FiniteM(d_m * scale)), near, far)
+            } else {
+                (None, None, None)
+            };
+            Some(WideDofReport {
+                port: resolved,
+                is_auto_port,
+                focus_distance,
+                virtual_image_sensor_m: valid_dist_m,
                 virtual_image_dome_m: None,
                 dome_infinity_sensor_m: None,
                 near_m,
@@ -2810,6 +2857,58 @@ mod tests {
             Some(WideFocusDistance::FiniteM(d)) => assert!((d - 0.266).abs() < 1e-4),
             other => panic!("expected Air FiniteM, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wwl_c_wide_dof_scales_by_n_times_m_squared() {
+        let make = |port: OpticalPort, focus_distance_m: Option<f32>, is_infinity: bool| {
+            analyze_optics(&OpticsInput {
+                vendor: Vendor::Nikon,
+                model: Some("NIKON Z 8"),
+                lens_model: Some("NIKKOR Z 24-50mm f/4-6.3"),
+                f_number: Some(11.0),
+                sony_f_number_2: None,
+                focal_length_mm: Some(24.0),
+                focal_length_35mm: Some(24.0),
+                sony_focus_position2: None,
+                focus_distance_m,
+                is_infinity,
+                image_width_px: 8256,
+                image_height_px: Some(5504),
+                focal_plane_diagonal_mm: None,
+                focal_plane_x_res_ppmm: None,
+                sensor_pixel_pitch_um: None,
+                olympus_effective_aperture_ratio: None,
+                nikon_effective_max_aperture: None,
+                nikon_nominal_max_aperture: None,
+                nikon_lens_position_abs: None,
+                nikon_focus_distance_range_width: None,
+                medium: Medium::Underwater,
+                wet_lens: WetLensDiopter::None,
+                port: Some(port),
+            })
+            .expect("report")
+            .wide_dof
+            .expect("wide_dof")
+        };
+
+        let air = make(OpticalPort::Air, Some(1.0), false);
+        let wwl = make(OpticalPort::WwlC, Some(1.0), false);
+        let scale = WATER_REFRACTIVE_INDEX * WWL_C_MAGNIFICATION * WWL_C_MAGNIFICATION;
+        assert_eq!(wwl.port, ResolvedPort::WwlC);
+        assert_eq!(wwl.virtual_image_sensor_m, Some(1.0));
+        match wwl.focus_distance {
+            Some(WideFocusDistance::FiniteM(d)) => assert!((d - scale).abs() < 1e-5),
+            other => panic!("expected WWL-C FiniteM, got {other:?}"),
+        }
+        assert!((wwl.hyperfocal_m - air.hyperfocal_m * scale).abs() < 1e-5);
+        assert!((wwl.near_m.unwrap() - air.near_m.unwrap() * scale).abs() < 1e-5);
+        assert!((wwl.far_m.unwrap() - air.far_m.unwrap() * scale).abs() < 1e-5);
+
+        let wwl_inf = make(OpticalPort::WwlC, None, true);
+        assert_eq!(wwl_inf.focus_distance, Some(WideFocusDistance::Infinity));
+        assert_eq!(wwl_inf.far_m, None);
+        assert!((wwl_inf.near_m.unwrap() - wwl.hyperfocal_m).abs() < 1e-5);
     }
 
     #[test]

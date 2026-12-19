@@ -33,7 +33,6 @@ use rawpicker::decode::{self, DecodeOutcome, DecodePool, DecodePriority};
 use rawpicker::export_jpg::{self, ExportJpgOptions, ResizeLongEdge};
 use rawpicker::focus::{self, FocusParams, Order, ReferenceStats};
 use rawpicker::focus_gpu::{DevelopColorMode, FocusGpuEngine, ToneAdjustments};
-use rawpicker::focus_overlay;
 use rawpicker::gdrive::{
     execute_backup_plan, import_client_secret_file, load_client_config, load_saved_account_status,
     open_browser, run_installed_app_oauth, run_preflight, AccountStatus, BackupPlan,
@@ -66,8 +65,8 @@ const BOTTOM_PANEL_HEIGHT: f32 = ui::theme::FILMSTRIP_HEIGHT;
 const DEFAULT_HEATMAP_OPACITY: f32 = 0.45;
 const HEATMAP_SE_GATED: f64 = 0.08;
 const HEATMAP_SE_KEEP: f64 = 0.15;
-/// Long edge (px) of the 3B-A focus overlay texture.
-const FOCUS_OVERLAY_LONG_EDGE: usize = 1600;
+/// Focus heatmap grid cell side in half-res pixels (16 => 32x32 sensor px).
+const HEATMAP_CELL_SIZE_HALF_RES: usize = 16;
 
 const THUMB_MAX_W: usize = 240;
 const THUMB_MAX_H: usize = 180;
@@ -296,8 +295,6 @@ struct AnalysisMetrics {
     focus_computed: bool,
     focus_attempted: bool,
     cells: Vec<HeatmapCell>,
-    /// 3B-A focus overlay texture (unoriented sensor crop orientation, premultiplied RGBA).
-    focus_overlay_tex: Option<egui::TextureHandle>,
 }
 
 struct PyramidLevelData {
@@ -497,7 +494,6 @@ enum WorkerEvent {
         af_clipped_warn: bool,
         low_snr: bool,
         cells: Vec<HeatmapCell>,
-        overlay: Option<focus_overlay::FocusOverlayImage>,
     },
     FocusHeatmapError {
         job_id: u64,
@@ -2005,10 +2001,20 @@ impl RawPickerApp {
             .unwrap_or(optics::WetLensDiopter::None)
     }
 
-    fn effective_optics_port_for_path(&self, path: &Path) -> optics::OpticalPort {
+    fn default_optics_port_for_lens(&self, lens_model: Option<&str>) -> optics::OpticalPort {
+        normalized_lens_port_key(lens_model)
+            .and_then(|key| self.prefs.lens_optics_ports.get(&key).copied())
+            .unwrap_or(self.prefs.optics_port)
+    }
+
+    fn effective_optics_port_for_photo(
+        &self,
+        path: &Path,
+        lens_model: Option<&str>,
+    ) -> optics::OpticalPort {
         self.photo_settings_for_path(path)
             .and_then(|s| s.optics_port)
-            .unwrap_or(self.prefs.optics_port)
+            .unwrap_or_else(|| self.default_optics_port_for_lens(lens_model))
     }
 
     fn update_photo_settings_for_path(&mut self, path: &Path, f: impl FnOnce(&mut PhotoSettings)) {
@@ -2358,7 +2364,6 @@ impl RawPickerApp {
                         a.focus_computed = false;
                         a.focus_attempted = false;
                         a.cells.clear();
-                        a.focus_overlay_tex = None;
                         bl_changed = true;
                         let new_thresh = effective_bl_thresholds_from_opt(
                             a.black_level_fix.as_ref(),
@@ -2832,7 +2837,6 @@ impl RawPickerApp {
                 a.focus_computed = false;
                 a.focus_attempted = false;
                 a.cells.clear();
-                a.focus_overlay_tex = None;
                 let new_thresh = effective_bl_thresholds_from_opt(
                     a.black_level_fix.as_ref(),
                     self.black_level_fix_enabled,
@@ -3414,7 +3418,6 @@ impl RawPickerApp {
                     af_clipped_warn,
                     low_snr,
                     cells,
-                    overlay,
                 } => {
                     if self.heatmap_in_flight.as_ref().is_some_and(|(jid, p, bl)| {
                         *jid == job_id && p == &path && *bl == black_level_fix_enabled
@@ -3430,17 +3433,6 @@ impl RawPickerApp {
                             m.af_clipped_warn = af_clipped_warn;
                             m.low_snr = low_snr;
                             m.cells = cells;
-                            m.focus_overlay_tex = overlay.map(|ov| {
-                                let img = egui::ColorImage::from_rgba_premultiplied(
-                                    [ov.width, ov.height],
-                                    &ov.rgba,
-                                );
-                                ctx.load_texture(
-                                    format!("focus_overlay_{job_id}"),
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                )
-                            });
                             m.focus_computed = true;
                             m.focus_attempted = true;
                         }
@@ -9234,7 +9226,7 @@ impl RawPickerApp {
             &photo.exif,
             sensor_image_w,
             self.effective_wet_lens_for_path(&photo.path),
-            self.effective_optics_port_for_path(&photo.path),
+            self.effective_optics_port_for_photo(&photo.path, photo.exif.lens_model.as_deref()),
         )
     }
 
@@ -9259,7 +9251,9 @@ impl RawPickerApp {
             photo.exif.camera_model.as_deref().unwrap_or(""),
         );
         let current_wet_lens = self.effective_wet_lens_for_path(&photo.path);
-        let current_optics_port = self.effective_optics_port_for_path(&photo.path);
+        let current_lens_key = normalized_lens_port_key(photo.exif.lens_model.as_deref());
+        let current_optics_port =
+            self.effective_optics_port_for_photo(&photo.path, photo.exif.lens_model.as_deref());
         let current_exposure_ev = self.effective_exposure_ev_for_path(&photo.path);
         let current_tone = self.effective_tone_for_path(&photo.path);
         let mut wet_lens_edit = current_wet_lens;
@@ -10598,8 +10592,19 @@ impl RawPickerApp {
             }
         }
         if optics_port_edit != current_optics_port {
+            if let Some(ref key) = current_lens_key {
+                if optics_port_edit == self.prefs.optics_port {
+                    self.prefs.lens_optics_ports.remove(key);
+                } else {
+                    self.prefs
+                        .lens_optics_ports
+                        .insert(key.clone(), optics_port_edit);
+                }
+                self.persist_prefs_async();
+            }
             if let Some(ref p) = current_path {
-                let default_port = self.prefs.optics_port;
+                let default_port =
+                    self.default_optics_port_for_lens(current_lens_key.as_deref());
                 self.update_photo_settings_for_path(p, |s| {
                     s.optics_port = (optics_port_edit != default_port).then_some(optics_port_edit);
                 });
@@ -11020,21 +11025,10 @@ impl RawPickerApp {
             );
         }
 
-        // Focus heatmap overlay (3B-A: peaking + OOF dim + focal-plane contour)
+        // Focus heatmap overlay (fine 32x32 sensor-px cell grid)
         if self.show_heatmap {
             if let Some(ref metrics) = photo.analysis {
-                if let Some(ref tex) = metrics.focus_overlay_tex {
-                    draw_focus_overlay_texture(
-                        &painter,
-                        photo,
-                        metrics,
-                        tex,
-                        img_rect,
-                        self.heatmap_opacity,
-                    );
-                } else {
-                    draw_heatmap_overlay(&painter, photo, metrics, img_rect, self.heatmap_opacity);
-                }
+                draw_heatmap_overlay(&painter, photo, metrics, img_rect, self.heatmap_opacity);
             }
         }
 
@@ -11167,7 +11161,7 @@ impl RawPickerApp {
                             );
                         });
                         ui.label(
-                            egui::RichText::new(format!("{heatmap_opacity_edit:.2}"))
+                            egui::RichText::new(format!("{:.0}%", heatmap_opacity_edit * 100.0))
                                 .font(ui::theme::font_mono(11.0))
                                 .color(ui::theme::PRIMARY),
                         );
@@ -12068,58 +12062,6 @@ fn draw_af_overlays(
             color,
             egui::Stroke::new(1.0_f32, color.gamma_multiply(0.55)),
         );
-    }
-}
-
-/// Draws the 3B-A overlay texture (sensor crop orientation) over the oriented photo rect.
-fn draw_focus_overlay_texture(
-    painter: &egui::Painter,
-    photo: &CachedPhoto,
-    metrics: &AnalysisMetrics,
-    tex: &egui::TextureHandle,
-    img_rect: egui::Rect,
-    opacity: f32,
-) {
-    let a = (opacity.clamp(0.0, 1.0) / DEFAULT_HEATMAP_OPACITY).clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return;
-    }
-    let _ = metrics;
-    // The overlay covers the full crop area, which maps to the full unoriented photo.
-    // Map each oriented corner back to unoriented UV to build a rotated textured quad.
-    let corners_oriented = [
-        img_rect.left_top(),
-        img_rect.right_top(),
-        img_rect.right_bottom(),
-        img_rect.left_bottom(),
-    ];
-    // Oriented normalized corner positions (0..1) -> unoriented UV.
-    let oriented_uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
-    let tint = egui::Color32::from_white_alpha((a * 255.0).round() as u8);
-    let mut mesh = egui::Mesh::with_texture(tex.id());
-    for (pos, (u, v)) in corners_oriented.iter().zip(oriented_uv) {
-        let (su, sv) = oriented_norm_to_unoriented(photo.exif.orientation, u, v);
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: *pos,
-            uv: egui::pos2(su, sv),
-            color: tint,
-        });
-    }
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-/// Maps a normalized oriented display position to the normalized unoriented (sensor) UV.
-fn oriented_norm_to_unoriented(orientation: u16, u: f32, v: f32) -> (f32, f32) {
-    match orientation {
-        2 => (1.0 - u, v),
-        3 => (1.0 - u, 1.0 - v),
-        4 => (u, 1.0 - v),
-        5 => (v, u),
-        6 => (v, 1.0 - u),
-        7 => (1.0 - v, 1.0 - u),
-        8 => (1.0 - v, u),
-        _ => (u, v),
     }
 }
 
@@ -13869,7 +13811,6 @@ fn gpu_upload_loop(
                                     focus_computed: false,
                                     focus_attempted: false,
                                     cells: Vec::new(),
-                                    focus_overlay_tex: None,
                                 };
                                 let _ = evt_tx.send(WorkerEvent::GpuRawReady(Box::new(
                                     GpuRawReadyPayload {
@@ -14023,7 +13964,6 @@ fn gpu_upload_loop(
                                     focus_computed: false,
                                     focus_attempted: false,
                                     cells: Vec::new(),
-                                    focus_overlay_tex: None,
                                 };
                                 let _ = evt_tx.send(WorkerEvent::GpuRawPrefetchReady(Box::new(
                                     GpuRawReadyPayload {
@@ -14089,6 +14029,7 @@ fn worker_loop(
     decode_pool: Arc<DecodePool>,
 ) {
     let mut focus_params = FocusParams::default();
+    focus_params.cell_size_half_res = HEATMAP_CELL_SIZE_HALF_RES;
     focus_params.default_order = Order::G;
     focus_params.gate_k = 7.0;
     focus_params.gate_n_min = 2;
@@ -14275,33 +14216,6 @@ fn worker_loop(
                         Ok(an) => {
                             let (af_ln_r, af_clipped_warn, low_snr, cells) =
                                 focus_results_from_analysis(&an);
-                            let overlay = decode_pool.get_or_decode_sync(&path).ok().and_then(
-                                |dec| {
-                                    let ov_cells: Vec<focus_overlay::OverlayCell> = cells
-                                        .iter()
-                                        .filter(|c| c.se_cov <= HEATMAP_SE_GATED)
-                                        .map(|c| focus_overlay::OverlayCell {
-                                            x0: c.x0,
-                                            y0: c.y0,
-                                            pct: c.pct,
-                                            in_focus: c.in_focus,
-                                        })
-                                        .collect();
-                                    let cell_px = cells.first().map(|c| c.w_px).unwrap_or(64);
-                                    focus_overlay::build_focus_overlay(
-                                        &dec.pixels,
-                                        dec.width,
-                                        dec.height,
-                                        dec.dev_params.layout,
-                                        dec.dev_params.black_bayer,
-                                        dec.crop_rect,
-                                        &ov_cells,
-                                        cell_px.max(1),
-                                        FOCUS_OVERLAY_LONG_EDGE,
-                                        focus_overlay::OOF_DIM_BRIGHTNESS,
-                                    )
-                                },
-                            );
                             if latest_job_id.load(Ordering::Relaxed) != job_id {
                                 continue;
                             }
@@ -14313,7 +14227,6 @@ fn worker_loop(
                                 af_clipped_warn,
                                 low_snr,
                                 cells,
-                                overlay,
                             });
                             egui_ctx.request_repaint();
                         }
@@ -15119,6 +15032,11 @@ fn optics_category_badge_style(
     }
 }
 
+fn normalized_lens_port_key(lens_model: Option<&str>) -> Option<String> {
+    let trimmed = lens_model?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn port_combo_selected_text(
     port: optics::OpticalPort,
     category: optics::LensCategory,
@@ -15142,6 +15060,7 @@ fn port_combo_selected_text(
                     format!("Auto ({diameter_mm:.0}mm)")
                 }
             }
+            optics::ResolvedPort::WwlC => "Auto (WWL-C)".to_owned(),
             optics::ResolvedPort::FlatUnderwater => "Auto (Flat)".to_owned(),
             optics::ResolvedPort::Air => "Auto (Air)".to_owned(),
         },
@@ -15174,7 +15093,9 @@ fn format_metric_m(m: f64) -> String {
 fn format_wide_focus_tile(w: &optics::WideDofReport) -> OpticsMetricTile {
     let label = match w.port {
         optics::ResolvedPort::Air => "Focus Dist.",
-        optics::ResolvedPort::Dome { .. } | optics::ResolvedPort::FlatUnderwater => "UW Dist.",
+        optics::ResolvedPort::Dome { .. }
+        | optics::ResolvedPort::WwlC
+        | optics::ResolvedPort::FlatUnderwater => "UW Dist.",
     };
     let (value, color) = match w.focus_distance {
         Some(optics::WideFocusDistance::FiniteM(d)) => {
@@ -15231,6 +15152,21 @@ fn format_wide_focus_tile(w: &optics::WideDofReport) -> OpticsMetricTile {
                     lines.push("Focus distance not recorded in EXIF".to_owned());
                 }
                 _ => {}
+            }
+        }
+        optics::ResolvedPort::WwlC => {
+            lines.push(format!(
+                "WWL-C estimated underwater distance (M={:.2}x, n={:.3})",
+                optics::WWL_C_MAGNIFICATION,
+                optics::WATER_REFRACTIVE_INDEX
+            ));
+            if let Some(d_air) = w.virtual_image_sensor_m {
+                lines.push(format!(
+                    "Lens air FocusDistance: {d_air:.2} m from sensor"
+                ));
+            }
+            if w.focus_distance.is_none() {
+                lines.push("Focus distance not recorded in EXIF".to_owned());
             }
         }
         optics::ResolvedPort::FlatUnderwater => {
@@ -15315,7 +15251,12 @@ fn format_wide_dof_range_tile(
         w.port.label(),
         auto_tag
     ));
-    lines.push(if w.used_lens_table {
+    lines.push(if w.port == optics::ResolvedPort::WwlC {
+        format!(
+            "Optics: WWL-C afocal wide-converter estimate (M={:.2}x)",
+            optics::WWL_C_MAGNIFICATION
+        )
+    } else if w.used_lens_table {
         "Optics: lens-table pupil & HH' geometry".to_owned()
     } else {
         "Optics: generic pupil & HH' estimate".to_owned()
@@ -16173,6 +16114,43 @@ mod tests {
         assert_eq!(air_tiles[0].label, "Focus Dist.");
         assert_eq!(air_tiles[0].value, "~0.27 m");
         assert!(air_tiles[1].tooltip.as_deref().unwrap().contains("Port: Air"));
+
+        // 5b. WWL-C
+        let wwl_rep = optics::analyze_optics(&optics::OpticsInput {
+            lens_model: Some("NIKKOR Z 24-50mm f/4-6.3"),
+            f_number: Some(11.0),
+            focal_length_mm: Some(24.0),
+            focal_length_35mm: Some(24.0),
+            focus_distance_m: Some(1.0),
+            port: Some(optics::OpticalPort::WwlC),
+            ..base
+        })
+        .expect("wwl-c");
+        let wwl_tiles = build_optics_metric_tiles(&wwl_rep, optics::WetLensDiopter::None);
+        assert_eq!(wwl_tiles[0].label, "UW Dist.");
+        assert_eq!(wwl_tiles[0].value, "~0.42 m");
+        assert!(wwl_tiles[0]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("WWL-C estimated underwater distance"));
+        assert!(wwl_tiles[1]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("Port: WWL-C"));
+        assert!(wwl_tiles[1]
+            .tooltip
+            .as_deref()
+            .unwrap()
+            .contains("WWL-C afocal wide-converter"));
+        assert_eq!(
+            port_combo_selected_text(
+                optics::OpticalPort::WwlC,
+                optics::LensCategory::Wide { is_fisheye: false }
+            ),
+            "WWL-C"
+        );
 
         // 6. Standard (Auto -> Flat UW)
         let std_rep = optics::analyze_optics(&optics::OpticsInput {
